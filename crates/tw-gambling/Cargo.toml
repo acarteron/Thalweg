@@ -1,0 +1,9 @@
+[package]
+name = "tw-gambling"
+version = "0.1.0"
+edition = "2024"
+description = "Gambling domain: the reference Domain implementation for tw-core."
+
+[dependencies]
+tw-core = { path = "../tw-core" }
+tw-eval = { path = "../tw-eval" }

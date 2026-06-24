@@ -1,0 +1,94 @@
+# Thalweg rule pack - gambling (reference domain)
+# Surface: English. Markers resolve against tw-gambling indicators (see GamblingRegistry).
+# high = value >= 0.35, strong = value >= 0.70. Thresholds are evidence-directed defaults,
+# UNCALIBRATED: an expert may read and change them; a screen label validates them.
+#
+# The SIMPLE rules below (a single marker threshold + `add`) reproduce the hand-written
+# tw_gambling::rules::default_pack BYTE FOR BYTE (id, threshold, bonus, reason) plus the bonus
+# cap - proven by tw-gambling's `dsl_simple_rules_match_default_pack` test, which is why the
+# hand-written pack is now redundant. The compound rules and the level-only dampener are the
+# DSL-only tail (compiled, tree-walked); the dampener reproduces domain.rs's corroboration gate
+# exactly (proven by `dsl_level_only_matches_corroboration_gate`).
+
+bonus cap 22
+
+# Marker groups for the corroboration gate. These mirror domain.rs::is_trajectory exactly:
+# trajectory/escalation markers (a CHANGE in the account) vs static level markers (a steady
+# playing style a stable player saturates without worsening).
+group trajectory = [rapid-losses, repeated-deposits, intensity, drift, stake-variability, moderation, declined-deposits]
+group level      = [frequency, multi-product, deposit-withdrawal]
+
+# --- simple rules: exactly default_pack() ---------------------------------------------------
+
+rule acute_loss:
+  when rapid-losses above 0.70
+  then add 9 points
+  because "Today's loss far above the account's usual level."
+
+rule repeated_deposits:
+  when repeated-deposits above 0.60
+  then add 9 points
+  because "Repeated deposits within the day (likely chasing)."
+
+rule established_drift:
+  when drift above 0.55
+  then add 7 points
+  because "Loss drift established over several weeks."
+
+rule multi_product:
+  when multi-product above 0.66
+  then add 3 points
+  because "Spreading across several gambling products."
+
+rule moderation_use:
+  when moderation above 0.50
+  then add 8 points
+  because "Recent use of moderation tools or self-exclusion (RG-difficulty signal)."
+
+# --- compound rules: the DSL-only tail (not in default_pack) ---------------------------------
+
+rule loss_chasing:
+  when repeated-deposits above 0.60
+   and (rapid-losses high or drift rising)
+   and not moderation high
+  then add 12 points
+  because "Repeated deposits while losses climb, with no moderation use, suggests chasing."
+
+rule sustained_escalation:
+  when intensity high sustained over 5 days
+   and drift rising
+  then add 8 points
+  because "Play intensity has stayed elevated for a week while losses trend up."
+
+# Level-only corroboration gate (domain.rs LEVEL_ONLY_FACTOR). A day whose ONLY elevated
+# (>= 0.40) markers are static level markers, with NO trajectory marker elevated, is damped into
+# "watch" rather than "actionable" (a stable heavy player is a profile, not a problem). Written
+# with explicit `above 0.40` predicates rather than the 0.35 `is high` aggregator so it matches
+# CORROBORATION_FLOOR exactly. A lone trajectory spike is deliberately NOT damped.
+rule level_only:
+  when (frequency above 0.40 or multi-product above 0.40 or deposit-withdrawal above 0.40)
+   and not (rapid-losses above 0.40 or repeated-deposits above 0.40 or intensity above 0.40
+            or drift above 0.40 or stake-variability above 0.40 or moderation above 0.40
+            or declined-deposits above 0.40)
+  then dampen by 0.7
+  because "Signal carried only by stable traits, not a deterioration."
+
+# --- channels: a forward-looking design surface (NOT yet wired to the runtime) ---------------
+# The drift channel's weights are the live behavioural() drift vector and its actionable rule is
+# the live drift band (level 2 ~= score 45, sustained 3 days). The exposure channel is a SKETCH:
+# the runtime computes absolute terms (avg stake vs a money reference) that are not yet exposed
+# as registry markers, so this approximates them with relative markers. Channels parse + resolve
+# (weights sum to 1.0); they are not claimed equal to the runtime two-channel split.
+
+channel drift:
+  weights { rapid-losses 0.15, repeated-deposits 0.11, intensity 0.10, drift 0.13,
+            frequency 0.09, stake-variability 0.18, multi-product 0.05, moderation 0.08,
+            declined-deposits 0.06, deposit-withdrawal 0.05 }
+  actionable when score >= 45 sustained over 3 days
+
+channel exposure:
+  weights { intensity 0.40, stake-variability 0.25, frequency 0.20, multi-product 0.15 }
+  actionable when score above population quantile 0.95 sustained over 3 days
+
+alert = drift or exposure
+present separately

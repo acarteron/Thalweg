@@ -1,0 +1,628 @@
+//! The gambling [`Domain`] implementation. This is where everything the core deliberately
+//! does not know lives: bucketing the timestamped stream into days, accumulating per-day
+//! features, and on each day close computing indicators, drift, the weighted score and the
+//! message. It composes the core's domain-agnostic primitives (Page-Hinkley, EMA, the rule
+//! engine, level banding) but owns the meaning and the flow.
+
+use crate::assessment::{Assessment, Contribution};
+use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+use crate::features::DailyFeatures;
+use crate::indicators::{self, Indicator, IndicatorVector};
+use crate::{messages, rules};
+use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
+use tw_core::{fuse, Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger};
+use std::collections::VecDeque;
+
+const HISTORY_CAP: usize = 180;
+
+/// Recent per-day indicator snapshots kept for the DSL's windowed rules (`... sustained over N
+/// days`). A few weeks is ample for the gambling rule pack; capped so state stays bounded.
+const DSL_WINDOW_CAP: usize = 32;
+
+/// An indicator value at or above this counts as "elevated" for the corroboration gate.
+const CORROBORATION_FLOOR: f64 = 0.40;
+
+/// Consecutive active days the exposure band must stay at/above actionable before the chronic-
+/// exposure channel raises a SUSTAINED alert. Chronic exposure is by definition not a one-day
+/// event, so a single crossing does not flag it. Matches the default sustain length used by the
+/// per-user report; uncalibrated.
+const EXPOSURE_SUSTAIN: u32 = 3;
+
+/// Score multiplier applied when the elevated indicators are ALL static "level" markers (how
+/// much / how broadly the account plays) with no trajectory/escalation marker among them. A
+/// heavy-but-stable recreational player saturates the level markers (frequent, broad,
+/// irregular stakes) indefinitely without any worsening; that is a profile, not a problem.
+/// The project thesis is "rules for the acute, per-individual DRIFT for the slow" - so an
+/// actionable signal should be carried by a change/escalation marker, not by level alone. The
+/// literature agrees no single marker is predictive of problem gambling on its own - only
+/// combinations are (Braverman & Shaffer 2012, bwin).
+///
+/// This is the ONLY corroboration case that is unambiguously recall-protective: a level-only
+/// elevation cannot be an acute event (an acute loss / deposit chase, or a rising drift, all
+/// light a TRAJECTORY marker), so damping it never delays a genuine acute or escalating
+/// detection. (We deliberately do NOT damp a lone TRAJECTORY spike: a chaser's first big-loss
+/// day is exactly a lone `Losses` spike we want to catch fast.) Kept just under the 45/20 band
+/// ratio so a level-only signal lands in "watch" rather than "actionable".
+const LEVEL_ONLY_FACTOR: f64 = 0.7;
+
+/// True for the trajectory / escalation / direct-RG markers, whose elevation indicates a
+/// CHANGE in (or an explicit signal about) the account rather than a steady playing style.
+/// The complement - Frequency, MultiProduct, DepositWithdrawalRatio - are static "level" markers
+/// that a stable player saturates without any worsening (a high deposit-to-withdrawal imbalance
+/// is a standing money-management pattern, not a change, so it corroborates rather than fires
+/// alone). Variability now sits in the trajectory set: it is computed
+/// baseline-relative (a RISE in irregularity above the account's own norm), so a chronically
+/// irregular-but-stable player no longer saturates it - the same reasoning that put Intensity
+/// on this side. DeclinedDeposit is a trajectory marker as well: a decline is an acute event
+/// (funds exhausted while trying to keep playing), not a steady style, so it must be able to
+/// carry an alert on its own rather than be damped by the level-only gate.
+fn is_trajectory(ind: Indicator) -> bool {
+    matches!(
+        ind,
+        Indicator::Losses
+            | Indicator::Deposits
+            | Indicator::Intensity
+            | Indicator::Drift
+            | Indicator::Variability
+            | Indicator::Moderator
+            | Indicator::DeclinedDeposit
+    )
+}
+
+/// Corroboration gate (see [`LEVEL_ONLY_FACTOR`]). Returns a score multiplier from the shape of
+/// the elevated (>= [`CORROBORATION_FLOOR`]) indicator set: if at least one indicator is elevated
+/// but they are ALL static level markers (no trajectory marker among them), the score is damped;
+/// otherwise it is untouched. A support of 0 with an actionable score means many sub-floor signals
+/// (itself a breadth of corroboration), so it is left alone - only the level-only case is damped.
+fn corroboration_factor(values: &[(Indicator, f64)]) -> f64 {
+    let mut any_elevated = false;
+    let mut any_trajectory = false;
+    for &(k, v) in values {
+        if v >= CORROBORATION_FLOOR {
+            any_elevated = true;
+            any_trajectory |= is_trajectory(k);
+        }
+    }
+    if any_elevated && !any_trajectory {
+        LEVEL_ONLY_FACTOR
+    } else {
+        1.0
+    }
+}
+
+/// The DSL evaluation context for one closed day: today's marker values plus the rolling window
+/// of recent days (for `sustained over N days` rules) and the drift-detector state. Reads only
+/// already-computed values - the DSL never recomputes a marker.
+struct DslCtx<'a> {
+    markers: [f64; 10],
+    drift_rising: bool,
+    window: &'a [Snapshot],
+    seconds: i64,
+}
+
+impl EvalCtx for DslCtx<'_> {
+    fn marker(&self, idx: usize) -> f64 {
+        self.markers.get(idx).copied().unwrap_or(0.0)
+    }
+    fn drift_rising(&self) -> bool {
+        self.drift_rising
+    }
+    fn window(&self) -> &[Snapshot] {
+        self.window
+    }
+    fn now_seconds(&self) -> i64 {
+        self.seconds
+    }
+}
+
+/// Everything the gambling domain remembers per account. The core stores it opaquely;
+/// callers read the public fields (e.g. `first_flag_day`) via `Engine::state`.
+#[derive(Default)]
+pub struct GamblingState {
+    pub history: VecDeque<DailyFeatures>,
+    pub drift: PageHinkley,
+    pub ema: Ema,
+    pub self_excluded: bool,
+    /// Ground-truth intervention day (for backtests), set by an `RgIntervention` event.
+    pub intervention_day: Option<i64>,
+    /// First day the account reached an actionable DRIFT level (unchanged meaning: the drift
+    /// channel only). The exposure channel and the combined alert are tracked separately below.
+    pub first_flag_day: Option<i64>,
+    /// First day the chronic-exposure channel raised a SUSTAINED actionable alert (the exposure
+    /// band held for [`EXPOSURE_SUSTAIN`] consecutive active days - see `close_and_assess`).
+    pub first_exposure_day: Option<i64>,
+    /// First day EITHER channel reached actionable (the combined alert: drift OR exposure).
+    pub first_alert_day: Option<i64>,
+    /// Consecutive active days the exposure band has been at/above actionable (for the sustained
+    /// alert). Reset to 0 on any active day below the band.
+    exposure_run: u32,
+    /// Recent per-day indicator snapshots, for the DSL's windowed rules. Only populated when the
+    /// domain is DSL-driven; the hand-written path does not use it.
+    dsl_window: VecDeque<Snapshot>,
+    account: String,
+    cur_day: Option<i64>,
+    acc: DailyFeatures,
+}
+
+/// Tunable engine configuration: the indicator weight vector and the EMA smoothing. Held
+/// separately (like the fraud domain's `FraudConfig`) so a calibration pass can vary it
+/// without touching the scoring code, and so a caller can pick a named weighting profile.
+#[derive(Clone, Debug)]
+pub struct GamblingConfig {
+    /// Weights per indicator, indexed by `Indicator::idx()`. Should sum to 1.0.
+    pub weights: [f64; 10],
+    /// EMA smoothing applied to the per-day raw score.
+    pub ema_alpha: f64,
+}
+
+impl GamblingConfig {
+    /// Behavioural-led profile (the logged 2026-06 revision, the project default). Evidence-
+    /// DIRECTED, not validated: every number still needs calibration against a real proxy
+    /// label. The literature is consistent that behavioral pattern markers outweigh raw
+    /// monetary magnitude:
+    ///   - Hopfgartner/Auer/Griffiths/Helic 2022 (n=25,720, 6 countries): amounts
+    ///     bet/lost/deposited lose statistical significance once behavioral features are
+    ///     present; deposits-per-session and game-type breadth carry the signal.
+    ///   - Finkenwirth et al. 2021 (PlayNow.com RF): variance in money bet per session was
+    ///     the single most important feature -> Variability at 0.20.
+    ///   - Braverman & Shaffer 2012 (bwin, 30-day window): frequency, intensity, variability
+    ///     and trajectory (= Drift) are the core markers; none predictive alone.
+    ///
+    /// Financial (Losses + the deposit channel) sums to ~0.37; Losses stays moderate and ONLY
+    /// because it is baseline-relative (the form regulators recommend), not an absolute amount.
+    /// Moderator (moderation-tool use / self-exclusion history) gets a modest 0.08. The original
+    /// deposit budget (0.22) is now DECOMPOSED into three orthogonal deposit-channel markers that
+    /// still sum to 0.22: the deposit COUNT (Deposits 0.11), declined attempts (DeclinedDeposit
+    /// 0.06) and the deposit-to-withdrawal imbalance (DepositWithdrawalRatio 0.05), the latter two
+    /// from Ghaharian et al. 2023. Decomposing rather than adding keeps the vector summing to 1.0,
+    /// and since ALL THREE are inert on the deposit-less bwin table (value 0), it is byte-identical
+    /// there - bwin scores are unaffected (only the six bwin-live weights matter, and they are
+    /// unchanged).
+    pub fn behavioural() -> Self {
+        //                Losses Depos Inten Drift Freq  Var   Multi Moder Declined DWRatio
+        GamblingConfig {
+            weights: [0.15, 0.11, 0.10, 0.13, 0.09, 0.18, 0.05, 0.08, 0.06, 0.05],
+            ema_alpha: 0.45,
+        }
+    }
+
+    /// ANJ-aligned profile. The French regulator's 2024-25 detection algorithm (validated
+    /// against the ICJE / Canadian Problem Gambling Index) weights FINANCIAL MOVEMENTS
+    /// (frequent deposits + rapid losses) at about TWO-THIRDS of the score, with the
+    /// remaining third on gaming activity, frequency and trajectory. Its four risk bands
+    /// (recreational / moderately at-risk / excessive / manifestly excessive) map onto
+    /// levels 0..3. CAVEAT: the ANJ publishes the 2/3 split and the indicator GROUPS but NOT
+    /// a per-indicator weight vector, so the split WITHIN each group below is an evidence-
+    /// directed engineering allocation, not an ANJ-published number. Financial (Losses + the
+    /// deposit channel) = 0.66; the deposit budget (0.30) is decomposed into count (Deposits
+    /// 0.19), declined attempts (DeclinedDeposit 0.06) and deposit-withdrawal imbalance
+    /// (DepositWithdrawalRatio 0.05), all financial movements (byte-identical on bwin, where all
+    /// three are inert).
+    pub fn anj() -> Self {
+        //                Losses Depos Inten Drift Freq  Var   Multi Moder Declined DWRatio
+        GamblingConfig {
+            weights: [0.30, 0.19, 0.06, 0.07, 0.06, 0.03, 0.03, 0.15, 0.06, 0.05],
+            ema_alpha: 0.45,
+        }
+    }
+}
+
+impl Default for GamblingConfig {
+    fn default() -> Self {
+        Self::behavioural()
+    }
+}
+
+/// The gambling domain. Holds the config (weights, rules, smoothing) and plugs into
+/// [`tw_core::Engine`]. In production these would be loaded from a versioned config.
+pub struct Gambling {
+    rules: RulePack<Indicator>,
+    /// Optional DSL-compiled pack. When set, scoring uses it (bonus + dampen via the tree-walker)
+    /// instead of the hand-written `rules` + the hard-coded corroboration gate. `None` reproduces
+    /// the original behaviour byte for byte; this is the runtime rule-loading path.
+    dsl: Option<CompiledPack>,
+    weights: [f64; 10],
+    ema_alpha: f64,
+}
+
+impl Gambling {
+    pub fn new() -> Self {
+        Self::from_config(GamblingConfig::default())
+    }
+
+    pub fn from_config(cfg: GamblingConfig) -> Self {
+        Gambling {
+            rules: rules::default_pack(),
+            dsl: None,
+            weights: cfg.weights,
+            ema_alpha: cfg.ema_alpha,
+        }
+    }
+
+    /// Builds a domain that scores via a DSL-compiled rule pack (e.g. compiled from
+    /// `rules/gambling.rules`) rather than the hand-written `default_pack` + corroboration gate.
+    pub fn from_dsl(cfg: GamblingConfig, pack: CompiledPack) -> Self {
+        Gambling {
+            dsl: Some(pack),
+            ..Self::from_config(cfg)
+        }
+    }
+
+    /// Compiles DSL source against the gambling indicator registry and builds a DSL-driven domain.
+    /// This is the runtime rule-loading entry point: hand it rule text read at runtime.
+    pub fn from_dsl_str(
+        cfg: GamblingConfig,
+        src: &str,
+    ) -> Result<Self, tw_core::dsl::CompileDslError> {
+        let pack = tw_core::dsl::compile_str(src, &rules::GamblingRegistry)?;
+        Ok(Self::from_dsl(cfg, pack))
+    }
+
+    fn start_day(&self, st: &mut GamblingState, day: i64) {
+        st.cur_day = Some(day);
+        st.acc = DailyFeatures::default();
+    }
+
+    fn fold(&self, st: &mut GamblingState, ev: &PlayerEvent) {
+        if let Some(p) = &ev.product {
+            st.acc.day_products.insert(p.clone());
+        }
+        match &ev.kind {
+            EventKind::BetPlaced { stake } => {
+                st.acc.stake += stake.as_units();
+                // Committed stake counted as a loss; a winning settlement refunds it.
+                st.acc.loss += stake.as_units();
+                st.acc.bets += 1;
+            }
+            EventKind::BetWon { payout } => {
+                // The payout reduces the day's net loss (can make it negative).
+                st.acc.loss -= payout.as_units();
+            }
+            EventKind::BetLost => {} // the stake was already counted at placement
+            EventKind::Deposit { .. } => st.acc.deposits += 1,
+            EventKind::Withdrawal { .. } => st.acc.withdrawals += 1,
+            EventKind::DepositDeclined { .. } => st.acc.declined_deposits += 1,
+            EventKind::DailyActivity {
+                stake,
+                loss,
+                bets,
+                deposits,
+                products,
+            } => {
+                st.acc.stake = stake.as_units();
+                st.acc.loss = loss.as_units();
+                st.acc.bets = *bets;
+                st.acc.deposits = *deposits;
+                st.acc.products = *products;
+            }
+            EventKind::SelfExclusion => {
+                st.self_excluded = true;
+                st.acc.moderator += 1; // self-exclusion is also a moderation signal
+            }
+            EventKind::LimitChange { tightened } => {
+                if *tightened {
+                    st.acc.moderator += 1;
+                }
+            }
+            EventKind::RgIntervention { .. } => st.intervention_day = Some(ev.day()),
+            EventKind::SessionStart | EventKind::SessionEnd => {}
+        }
+    }
+
+    /// Scores the current day, returning the decision score, the weighted parts (for the
+    /// explanation) and the fired triggers. Two paths, selected by whether a DSL pack is loaded:
+    ///
+    /// - hand-written (`dsl` is `None`): the original behaviour - [`fuse`] over [`RulePack`],
+    ///   then the hard-coded corroboration gate ([`corroboration_factor`]). Byte-identical to
+    ///   before this method existed.
+    /// - DSL-driven (`dsl` is `Some`): the same weighted base, but the bonus AND the dampener
+    ///   come from the compiled pack's tree-walker over an [`EvalCtx`] (the `level_only` rule IS
+    ///   the corroboration gate). Both compose the same way: `raw = base*100 + bonus`, EMA-smooth,
+    ///   then multiply by the dampener - so the only difference is the extra DSL-only rules.
+    fn score_day(
+        &self,
+        st: &mut GamblingState,
+        iv: &IndicatorVector,
+        day: i64,
+        drift_day: Option<i64>,
+    ) -> (f64, Vec<Part<Indicator>>, Vec<RuleTrigger<Indicator>>) {
+        match &self.dsl {
+            None => {
+                let fused = fuse(
+                    &iv.values,
+                    |ind| self.weights[ind.idx()],
+                    &self.rules,
+                    &mut st.ema,
+                    self.ema_alpha,
+                );
+                // Corroboration gate: a lone elevated level signal is damped so it cannot alone
+                // reach the actionable level. Applied to the smoothed score, NOT the EMA state, so
+                // the trajectory keeps tracking the raw signal.
+                let score = fused.score * corroboration_factor(&iv.values);
+                (score, fused.parts, fused.triggers)
+            }
+            Some(pack) => {
+                // Weighted base + parts (identical to fuse's base computation).
+                let mut markers = [0.0_f64; 10];
+                let mut parts = Vec::with_capacity(iv.values.len());
+                let mut base = 0.0;
+                for &(ind, value) in &iv.values {
+                    let weight = self.weights[ind.idx()];
+                    markers[ind.idx()] = value;
+                    base += value * weight;
+                    parts.push(Part {
+                        key: ind,
+                        value,
+                        weight,
+                        contribution: value * weight,
+                    });
+                }
+                // Push today's snapshot (so a `sustained over N days` window includes today), then
+                // evaluate the pack: bonus feeds the score, dampen replaces the gate.
+                let drift_rising = drift_day == Some(day);
+                let seconds = day * SECONDS_PER_DAY;
+                st.dsl_window.push_back(Snapshot {
+                    seconds,
+                    markers: markers.to_vec(),
+                    drift_rising,
+                });
+                while st.dsl_window.len() > DSL_WINDOW_CAP {
+                    st.dsl_window.pop_front();
+                }
+                let window: Vec<Snapshot> = st.dsl_window.iter().cloned().collect();
+                let ctx = DslCtx {
+                    markers,
+                    drift_rising,
+                    window: &window,
+                    seconds,
+                };
+                let out = pack.evaluate(&ctx);
+                let raw = (base * 100.0 + out.bonus).min(100.0);
+                let score = st.ema.update(raw, self.ema_alpha) * out.dampen;
+                // Triggers (keyed explanation) stay empty on the DSL path: a compound rule is not
+                // keyed by a single indicator. The score and the weighted parts are unaffected.
+                (score, parts, Vec::new())
+            }
+        }
+    }
+
+    /// Closes the open day, pushes it into the history, and runs detection on it.
+    fn close_and_assess(&self, st: &mut GamblingState) -> Assessment {
+        let day = st.cur_day.take().unwrap();
+        let mut feat = std::mem::take(&mut st.acc);
+        let set_products = feat.day_products.len() as u8;
+        feat.products = feat.products.max(set_products);
+        feat.day_products.clear();
+        st.history.push_back(feat.clone());
+        if st.history.len() > HISTORY_CAP {
+            st.history.pop_front();
+        }
+
+        let iv = indicators::compute(&st.history);
+        st.drift.update(feat.loss, day);
+        let drift_day = st.drift.last_signal_day;
+
+        let (score, parts, triggers) = self.score_day(st, &iv, day, drift_day);
+        let contributions = parts
+            .iter()
+            .map(|p| Contribution {
+                indicator: p.key,
+                value: p.value,
+                weight: p.weight,
+                contribution: p.contribution,
+                financial: p.key.financial(),
+                reason: if p.value >= 0.35 {
+                    Some(p.key.reason())
+                } else {
+                    None
+                },
+            })
+            .collect();
+        let level = tw_core::level_of(score);
+        if level >= 2 && st.first_flag_day.is_none() {
+            st.first_flag_day = Some(day);
+        }
+
+        // Exposure channel: the absolute-level read, scored and banded independently of the
+        // drift score. It does not pass through the corroboration gate (that gate guards the
+        // drift channel; surfacing chronic exposure is exactly what it must NOT damp here).
+        let exposure = indicators::compute_exposure(&st.history) * 100.0;
+        let exposure_level = tw_core::level_of(exposure);
+        // The exposure ALERT is SUSTAINED: chronic exposure is by definition not a one-day event,
+        // so a single crossing should not flag it (that would be noise, and would re-introduce
+        // the false alarms on heavy controls). The band must hold for EXPOSURE_SUSTAIN consecutive
+        // active days. The per-day `exposure_level` (for display / message) stays instantaneous.
+        if exposure_level >= 2 {
+            st.exposure_run += 1;
+        } else {
+            st.exposure_run = 0;
+        }
+        let exposure_sustained = st.exposure_run >= EXPOSURE_SUSTAIN;
+        if exposure_sustained && st.first_exposure_day.is_none() {
+            st.first_exposure_day = Some(day);
+        }
+        if (level >= 2 || exposure_sustained) && st.first_alert_day.is_none() {
+            st.first_alert_day = Some(day);
+        }
+
+        Assessment {
+            account: st.account.clone(),
+            day,
+            score,
+            level,
+            exposure,
+            exposure_level,
+            contributions,
+            triggers,
+            drift_day,
+            message: messages::message_for(level),
+            exposure_message: messages::exposure_message_for(exposure_level),
+        }
+    }
+}
+
+impl Default for Gambling {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Domain for Gambling {
+    type Event = PlayerEvent;
+    type State = GamblingState;
+    type Assessment = Assessment;
+
+    fn ingest(&self, st: &mut GamblingState, ev: &PlayerEvent) -> Option<Assessment> {
+        if st.account.is_empty() {
+            st.account = ev.account.clone();
+        }
+        let day = ev.day();
+        let mut out = None;
+        match st.cur_day {
+            Some(d) if day > d => {
+                out = Some(self.close_and_assess(st));
+                self.start_day(st, day);
+            }
+            None => self.start_day(st, day),
+            _ => {}
+        }
+        self.fold(st, ev);
+        out
+    }
+
+    fn flush(&self, st: &mut GamblingState) -> Option<Assessment> {
+        if st.cur_day.is_some() {
+            Some(self.close_and_assess(st))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corroboration_damps_level_only_but_spares_trajectory() {
+        // Nothing elevated: untouched (the score is already low).
+        assert_eq!(corroboration_factor(&[(Indicator::Frequency, 0.2)]), 1.0);
+
+        // Elevated set is ALL static level markers (a heavy-but-stable player: broad, frequent,
+        // no worsening) -> damped, so it cannot alone reach the actionable level. Variability is
+        // no longer a level marker (it is baseline-relative now), so the level-only case is
+        // carried by Frequency + MultiProduct.
+        let level_only = [
+            (Indicator::Frequency, 0.8),
+            (Indicator::MultiProduct, 0.7),
+            (Indicator::Drift, 0.1),
+            (Indicator::Losses, 0.2),
+        ];
+        assert_eq!(corroboration_factor(&level_only), LEVEL_ONLY_FACTOR);
+
+        // A single TRAJECTORY marker elevated (e.g. a chaser's first big-loss day) is NOT damped:
+        // the acute pathway must stay fast.
+        assert_eq!(corroboration_factor(&[(Indicator::Losses, 0.8)]), 1.0);
+
+        // A lone elevated Variability is now a trajectory marker (rising irregularity), so it is
+        // NOT damped either.
+        assert_eq!(corroboration_factor(&[(Indicator::Variability, 0.8)]), 1.0);
+
+        // Level markers PLUS a trajectory marker (a genuine escalation) -> untouched.
+        let escalating = [
+            (Indicator::Frequency, 0.8),
+            (Indicator::MultiProduct, 0.7),
+            (Indicator::Drift, 0.6),
+        ];
+        assert_eq!(corroboration_factor(&escalating), 1.0);
+    }
+
+    #[test]
+    fn dsl_level_only_matches_corroboration_gate() {
+        // The DSL's `level_only` rule (a Dampen effect) must reproduce the hard-coded
+        // corroboration gate exactly: the same multiplier on the same indicator vectors. This is
+        // the "gate re-expressed in the DSL, verified equal" proof.
+        use crate::rules::{GamblingRegistry, DSL_SOURCE};
+        use tw_core::dsl::{compile_str, EvalCtx};
+
+        struct VecCtx([f64; 10]);
+        impl EvalCtx for VecCtx {
+            fn marker(&self, idx: usize) -> f64 {
+                self.0[idx]
+            }
+        }
+
+        let pack = compile_str(DSL_SOURCE, &GamblingRegistry).unwrap();
+
+        // Representative vectors spanning the gate's cases: nothing elevated, level-only,
+        // lone-trajectory, trajectory+level, and a value sitting on the 0.40 floor.
+        let cases: &[&[(Indicator, f64)]] = &[
+            &[(Indicator::Frequency, 0.2)],
+            &[
+                (Indicator::Frequency, 0.8),
+                (Indicator::MultiProduct, 0.7),
+                (Indicator::Drift, 0.1),
+            ],
+            &[(Indicator::Losses, 0.8)],
+            &[(Indicator::Variability, 0.8)],
+            &[
+                (Indicator::Frequency, 0.8),
+                (Indicator::MultiProduct, 0.7),
+                (Indicator::Drift, 0.6),
+            ],
+            &[(Indicator::DepositWithdrawalRatio, 0.40)], // exactly on the floor (level marker)
+            &[(Indicator::Drift, 0.40)],                  // exactly on the floor (trajectory)
+        ];
+
+        for case in cases {
+            let mut markers = [0.0; 10];
+            for &(ind, v) in *case {
+                markers[ind.idx()] = v;
+            }
+            let dsl_factor = pack.evaluate(&VecCtx(markers)).dampen;
+            let gate_factor = corroboration_factor(case);
+            assert_eq!(
+                dsl_factor, gate_factor,
+                "DSL level_only must match the gate for {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exposure_alert_is_sustained() {
+        use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+        use crate::money::Money;
+        use tw_core::Domain;
+
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        // A heavy, broad player: exposure is actionable from the very first closed day (large
+        // volume + product breadth), so this isolates the SUSTAINED-run requirement.
+        let mk = |d: i64| PlayerEvent {
+            account: "u".into(),
+            ts: d * SECONDS_PER_DAY,
+            product: None,
+            kind: EventKind::DailyActivity {
+                stake: Money::from_units(2000.0),
+                loss: Money::from_units(200.0),
+                bets: 40,
+                deposits: 0,
+                products: 4,
+            },
+        };
+        // Each new day closes (and scores) the prior one. After day 1 and day 2 are closed the
+        // exposure band has held only 2 consecutive days: below EXPOSURE_SUSTAIN (3), no alert.
+        dom.ingest(&mut st, &mk(1));
+        dom.ingest(&mut st, &mk(2)); // closes day 1 (run -> 1)
+        dom.ingest(&mut st, &mk(3)); // closes day 2 (run -> 2)
+        assert_eq!(
+            st.first_exposure_day, None,
+            "two consecutive days is not yet a sustained chronic-exposure alert"
+        );
+        dom.ingest(&mut st, &mk(4)); // closes day 3 (run -> 3 = sustained)
+        assert!(
+            st.first_exposure_day.is_some(),
+            "three consecutive actionable-exposure days must raise the sustained alert"
+        );
+    }
+}

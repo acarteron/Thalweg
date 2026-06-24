@@ -1,0 +1,14 @@
+{
+  "provenance": "EXAMPLE / placeholder values only - this public repo ships no real numbers. The real validation.json (recomputed by the engine on the cleaned-label bwin cohort) lives in the private studies repo. Regenerate a real one there with tw-studies --emit-dashboard-json.",
+  "example": true,
+  "clean": {"auc": 0.000, "precision": 0.000, "recall": 0.000, "fpr": 0.000},
+  "fix": [
+    {"k":"AUC","before":"-","after":"-","delta":"example","cls":""}
+  ],
+  "strata": [
+    {"nm":"example stratum","n":0,"auc":0.000,"fin":false,"small":true}
+  ],
+  "confound": [
+    {"q":"Q1","expo":0.000,"drift":0.000,"size":0.000}
+  ]
+}

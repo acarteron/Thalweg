@@ -1,0 +1,78 @@
+<svg viewBox="0 0 340 520" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <defs>
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=Jost:wght@400;500&amp;family=JetBrains+Mono:wght@400&amp;display=swap');
+      .wm{font-family:'Jost','Century Gothic',sans-serif;font-weight:500;font-size:50px;letter-spacing:0.5px}
+      .idx{font-family:'JetBrains Mono',monospace;font-size:10px;fill:#B6BCC4;letter-spacing:1px}
+      .cap{font-family:'JetBrains Mono',monospace;font-size:8px;fill:#8A929C;letter-spacing:0.5px}
+      .hdr{font-family:'Jost','Century Gothic',sans-serif;font-weight:600;font-size:13px;fill:#262A38}
+    </style>
+    <g id="ct" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M62 196 C 104 192, 150 200, 175 198" stroke="#F6C4A6" stroke-width="58"/>
+      <path d="M175 198 C 214 196, 258 190, 296 188" stroke="#F6C4A6" stroke-width="58"/>
+      <path d="M175 120 L175 198" stroke="#F6C4A6" stroke-width="64"/>
+      <path d="M175 198 L175 468" stroke="#E8765A" stroke-width="64"/>
+      <path d="M175 468 C 175 506, 206 526, 248 514" stroke="#E8765A" stroke-width="64"/>
+    </g>
+    <g id="ctm" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M62 196 C 104 192, 150 200, 175 198" stroke="#262A38" stroke-width="58"/>
+      <path d="M175 198 C 214 196, 258 190, 296 188" stroke="#262A38" stroke-width="58"/>
+      <path d="M175 120 L175 198" stroke="#262A38" stroke-width="64"/>
+      <path d="M175 198 L175 468" stroke="#262A38" stroke-width="64"/>
+      <path d="M175 468 C 175 506, 206 526, 248 514" stroke="#262A38" stroke-width="64"/>
+    </g>
+    <g id="ctc" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M62 196 C 104 192, 150 200, 175 198" stroke="#FFEDE1" stroke-width="58"/>
+      <path d="M175 198 C 214 196, 258 190, 296 188" stroke="#FFEDE1" stroke-width="58"/>
+      <path d="M175 120 L175 198" stroke="#FFEDE1" stroke-width="64"/>
+      <path d="M175 198 L175 468" stroke="#FFEDE1" stroke-width="64"/>
+      <path d="M175 468 C 175 506, 206 526, 248 514" stroke="#FFEDE1" stroke-width="64"/>
+    </g>
+  </defs>
+  <rect width="340" height="520" fill="#FFFFFF"/>
+  <text x="20" y="26" class="hdr">Thalweg, identite complete (t remonte de 5 px)</text>
+  <line x1="20" y1="38" x2="320" y2="38" stroke="#E9EBEF"/>
+
+  <!-- wordmark color light -->
+  <use xlink:href="#ct" transform="translate(31.4,38.65) scale(0.0854)"/>
+  <text x="66" y="84" class="wm" fill="#262A38">halweg</text>
+  <!-- wordmark color dark -->
+  <rect x="20" y="100" width="232" height="66" rx="15" fill="#262A38"/>
+  <use xlink:href="#ct" transform="translate(31.4,98.65) scale(0.0854)"/>
+  <text x="66" y="144" class="wm" fill="#FFEDE1">halweg</text>
+  <!-- wordmark mono navy -->
+  <use xlink:href="#ctm" transform="translate(31.4,164.65) scale(0.0854)"/>
+  <text x="66" y="210" class="wm" fill="#262A38">halweg</text>
+
+  <line x1="20" y1="232" x2="320" y2="232" stroke="#F0F2F4"/>
+  <text x="20" y="256" class="idx">ICONES D'APP : SOMBRE · CLAIR · MONO CLAIR · MONO SOMBRE</text>
+  <rect x="20" y="268" width="64" height="64" rx="14" fill="#262A38"/>
+  <use xlink:href="#ct" transform="translate(36.1,271.7) scale(0.0888)"/>
+  <rect x="98" y="268" width="64" height="64" rx="14" fill="#FFFFFF" stroke="#E9EBEF"/>
+  <use xlink:href="#ct" transform="translate(114.1,271.7) scale(0.0888)"/>
+  <rect x="176" y="268" width="64" height="64" rx="14" fill="#FFFFFF" stroke="#E9EBEF"/>
+  <use xlink:href="#ctm" transform="translate(192.1,271.7) scale(0.0888)"/>
+  <rect x="254" y="268" width="64" height="64" rx="14" fill="#262A38"/>
+  <use xlink:href="#ctc" transform="translate(270.1,271.7) scale(0.0888)"/>
+  <text x="20" y="346" class="cap">NAVY</text>
+  <text x="98" y="346" class="cap">CLAIR</text>
+  <text x="176" y="346" class="cap">MONO CLAIR</text>
+  <text x="254" y="346" class="cap">MONO SOMBRE</text>
+
+  <line x1="20" y1="366" x2="320" y2="366" stroke="#F0F2F4"/>
+  <text x="20" y="390" class="idx">FAVICON, TAILLE REELLE, CLAIR ET SOMBRE</text>
+  <rect x="20" y="402" width="32" height="32" rx="7" fill="#262A38"/>
+  <use xlink:href="#ct" transform="translate(28.05,403.85) scale(0.0444)"/>
+  <rect x="64" y="402" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#E9EBEF"/>
+  <use xlink:href="#ct" transform="translate(72.05,403.85) scale(0.0444)"/>
+  <rect x="112" y="402" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#E9EBEF"/>
+  <use xlink:href="#ctm" transform="translate(120.05,403.85) scale(0.0444)"/>
+  <rect x="160" y="408" width="16" height="16" rx="4" fill="#262A38"/>
+  <use xlink:href="#ct" transform="translate(164.03,408.92) scale(0.0222)"/>
+  <rect x="184" y="408" width="16" height="16" rx="4" fill="#FFFFFF" stroke="#E9EBEF"/>
+  <use xlink:href="#ctm" transform="translate(188.03,408.92) scale(0.0222)"/>
+  <text x="20" y="452" class="cap">32 NAVY · 32 CLAIR · 32 MONO · 16 NAVY · 16 MONO CLAIR</text>
+
+  <line x1="20" y1="470" x2="320" y2="470" stroke="#F0F2F4"/>
+  <text x="20" y="494" class="cap">Couleurs Voicetastic. Le t custom et le mot partagent une seule source de traces.</text>
+</svg>

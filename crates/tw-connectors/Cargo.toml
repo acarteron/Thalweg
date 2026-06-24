@@ -1,0 +1,10 @@
+[package]
+name = "tw-connectors"
+version = "0.1.0"
+edition = "2024"
+description = "Source adapters to the canonical event model."
+
+[dependencies]
+tw-core = { path = "../tw-core" }
+tw-gambling = { path = "../tw-gambling" }
+tw-fraud = { path = "../tw-fraud" }
