@@ -1,0 +1,132 @@
+//! End-to-end behaviour of the gambling domain through the generic engine.
+
+use tw_core::Engine;
+use tw_gambling::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+use tw_gambling::{Gambling, Money};
+
+fn daily(day: i64, stake: f64, loss: f64, bets: u32, deposits: u32, products: u8) -> PlayerEvent {
+    PlayerEvent {
+        account: "t".to_string(),
+        ts: day * SECONDS_PER_DAY,
+        product: None,
+        kind: EventKind::DailyActivity {
+            stake: Money::from_units(stake),
+            loss: Money::from_units(loss),
+            bets,
+            deposits,
+            products,
+        },
+    }
+}
+
+#[test]
+fn stable_recreational_player_never_flags() {
+    let mut engine = Engine::new(Gambling::new());
+    for day in 1..=90 {
+        let active = day % 2 == 0;
+        let ev = if active {
+            daily(day, 10.0, 4.0, 3, 0, 1)
+        } else {
+            daily(day, 0.0, 0.0, 0, 0, 0)
+        };
+        engine.ingest(ev);
+    }
+    engine.flush("t");
+    assert!(
+        engine.state("t").and_then(|s| s.first_flag_day).is_none(),
+        "a stable recreational player must not be flagged"
+    );
+}
+
+#[test]
+fn escalating_player_flags_before_the_end() {
+    let mut engine = Engine::new(Gambling::new());
+    let n = 80;
+    for day in 1..=n {
+        let t = day as f64 / n as f64;
+        // increasing stakes and losses
+        let stake = 10.0 + t * t * 120.0;
+        let loss = stake * 0.7;
+        let deposits = (t * 3.0) as u32;
+        engine.ingest(daily(
+            day,
+            stake,
+            loss,
+            5 + (t * 15.0) as u32,
+            deposits,
+            1 + (t * 3.0) as u8,
+        ));
+    }
+    engine.flush("t");
+    let flag = engine.state("t").and_then(|s| s.first_flag_day);
+    assert!(
+        flag.is_some(),
+        "escalation must produce an actionable signal"
+    );
+    assert!(flag.unwrap() < n, "the signal must arrive before the end");
+}
+
+#[test]
+fn moderation_tool_use_raises_the_moderator_indicator_and_score() {
+    use tw_gambling::Indicator;
+
+    // Two identical light-betting players; one also tightens a limit and self-excludes. The
+    // moderator player must show a non-zero Moderator contribution and a higher peak score.
+    fn run(with_moderation: bool) -> (f64, f64) {
+        let mut engine = Engine::new(Gambling::new());
+        let mut peak = 0.0_f64;
+        let mut moderator_value = 0.0_f64;
+        for day in 1..=40 {
+            engine.ingest(daily(day, 12.0, 6.0, 4, 0, 1));
+            if with_moderation && (day == 30 || day == 31) {
+                engine.ingest(PlayerEvent {
+                    account: "t".to_string(),
+                    ts: day * SECONDS_PER_DAY + 3600,
+                    product: None,
+                    kind: EventKind::LimitChange { tightened: true },
+                });
+            }
+        }
+        if let Some(a) = engine.flush("t") {
+            peak = peak.max(a.score);
+            moderator_value = a
+                .contributions
+                .iter()
+                .find(|c| c.indicator == Indicator::Moderator)
+                .map(|c| c.value)
+                .unwrap_or(0.0);
+        }
+        (peak, moderator_value)
+    }
+
+    let (peak_plain, mod_plain) = run(false);
+    let (peak_mod, mod_mod) = run(true);
+    assert_eq!(
+        mod_plain, 0.0,
+        "no moderation events -> Moderator indicator stays 0"
+    );
+    assert!(
+        mod_mod > 0.0,
+        "moderation-tool use must light up the Moderator indicator"
+    );
+    assert!(
+        peak_mod > peak_plain,
+        "the moderation signal must raise the score ({peak_mod} vs {peak_plain})"
+    );
+}
+
+#[test]
+fn intervention_day_is_recorded_in_aux() {
+    let mut engine = Engine::new(Gambling::new());
+    engine.ingest(daily(1, 10.0, 4.0, 3, 0, 1));
+    engine.ingest(PlayerEvent {
+        account: "t".to_string(),
+        ts: 5 * SECONDS_PER_DAY,
+        product: None,
+        kind: EventKind::RgIntervention {
+            reason: "alert".to_string(),
+        },
+    });
+    engine.flush("t");
+    assert_eq!(engine.state("t").and_then(|s| s.intervention_day), Some(5));
+}

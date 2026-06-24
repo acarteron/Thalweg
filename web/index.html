@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Thalweg - explainable risk detection (public demo)</title>
+<style>
+  body { font: 15px/1.6 system-ui, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; }
+  code { background: #f3f3f3; padding: 1px 5px; border-radius: 4px; }
+  .note { background: #fff8e1; border: 1px solid #ffe082; padding: 12px 16px; border-radius: 8px; }
+  pre { background: #f3f3f3; padding: 12px; border-radius: 8px; overflow:auto; }
+</style>
+</head>
+<body>
+<img src="thalweg-identity-v2.svg" alt="Thalweg" style="height:120px;display:block;margin-bottom:8px" />
+<h1>Thalweg - public dashboard</h1>
+
+<p>This is the <b>public, mechanism-only</b> dashboard. It runs the real detection core
+(<code>tw-core</code> + <code>tw-gambling</code>) compiled to WASM in your browser, over a
+<b>synthetic</b> trajectory - the demo-equals-prod proof. It ships <b>no real data and no
+real validation numbers</b>.</p>
+
+<div class="note">
+<b>Example data only.</b> The aggregate panels read <code>web/validation.json</code>, which in
+this public repo contains <b>placeholder values</b> (see <code>"example": true</code>). The real
+validation numbers, the pitch/prospect dashboard, and the connectors that produce them live in
+the private studies repo and are never published here.
+</div>
+
+<h2>Run it</h2>
+<pre>wasm-pack build crates/tw-wasm --target web --out-dir ../../web/pkg
+python3 -m http.server -d web 8000   # then open http://localhost:8000</pre>
+
+<p>The WASM entry point is <code>run_trajectory(events_json) -> String</code>: it replays
+<code>Engine&lt;Gambling&gt;</code> on one per-day trajectory and returns one assessment per
+closed day. See <code>crates/tw-wasm</code> and <code>docs/</code>.</p>
+
+<p><i>TODO (pre-public): build out the live synthetic risk-scope UI here and wire it to
+<code>web/pkg</code> + the example <code>validation.json</code>. The previous full dashboard
+was a real-results prospect artifact and stays private.</i></p>
+
+<script type="module">
+  // Public stub: fetch the EXAMPLE aggregate panels (placeholder values; never real numbers).
+  try {
+    const r = await fetch('validation.json');
+    if (r.ok) {
+      const data = await r.json();
+      console.log('loaded example validation.json (example=' + data.example + ')', data);
+    }
+  } catch (e) { console.warn('no validation.json', e); }
+  // The live WASM scope (web/pkg/) is wired here in the full build-out (see TODO above).
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+[package]
+name = "tw-eval"
+version = "0.1.0"
+edition = "2024"
+description = "Domain-parametric detection-evaluation harness: replay a stream, score subjects, report metrics. No data, no I/O beyond stdout."
+
+[dependencies]
+tw-core = { path = "../tw-core" }

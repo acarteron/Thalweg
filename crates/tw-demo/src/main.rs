@@ -1,0 +1,145 @@
+//! tw-demo: the public demonstration on SYNTHETIC trajectories. Two layers:
+//!   1. A rich, domain-specific narrative for the gambling synthetic profiles (lead vs the
+//!      incident, the drift signal, the message and the top contributions).
+//!   2. The domain-PARAMETRIC harness (`tw_eval::evaluate`) that runs ANY `Domain` and reports
+//!      a confusion matrix, median lead and an operating point under a false-positive budget.
+//!      It is driven here for BOTH the gambling and the fraud domains.
+//!
+//! The engine is pure, so this replay runs the same logic as a production stream and as the
+//! private study runners (`tw-studies`); only the data differs. No real data here: real
+//! datasets, the validation numbers and the validated rule packs live in `tw-studies`.
+
+use tw_connectors::synthetic::Profile;
+use tw_connectors::{EventSource, SyntheticSource};
+use tw_core::{Engine, level_label};
+use tw_eval::print_metrics;
+use tw_fraud::{Fraud, Transaction};
+use tw_gambling::event::PlayerEvent;
+use tw_gambling::{Assessment, Gambling};
+
+/// Layer 1: the gambling narrative (domain-specific explainability).
+fn narrate(profile: Profile) {
+    let events = SyntheticSource(profile).into_events();
+    let mut engine = Engine::new(Gambling::new());
+
+    let mut assessments: Vec<Assessment> = Vec::new();
+    for ev in events {
+        if let Some(a) = engine.ingest(ev) {
+            assessments.push(a);
+        }
+    }
+    if let Some(a) = engine.flush("demo") {
+        assessments.push(a);
+    }
+
+    println!("\n------------------------------------------------------------------");
+    println!("Profile: {}", profile.label());
+    println!("------------------------------------------------------------------");
+
+    print!("drift  ");
+    for a in assessments.iter().step_by(7) {
+        print!("{:>3.0}|", a.score);
+    }
+    println!();
+    print!("expos  ");
+    for a in assessments.iter().step_by(7) {
+        print!("{:>3.0}|", a.exposure);
+    }
+    println!();
+
+    let first_flag = engine.state("demo").and_then(|s| s.first_flag_day);
+    let incident = engine.state("demo").and_then(|s| s.intervention_day);
+    let last = assessments.last().expect("at least one assessment");
+
+    match (first_flag, incident) {
+        (Some(f), Some(i)) => println!(
+            "First actionable signal: day {} | incident: day {} | lead: {} days",
+            f,
+            i,
+            i - f
+        ),
+        (Some(f), None) => println!("First actionable signal: day {} | no incident", f),
+        (None, _) => println!("No actionable signal. Continued monitoring, no all-clear."),
+    }
+
+    println!(
+        "Last day: score {:.0} ({})",
+        last.score,
+        level_label(last.level)
+    );
+    if let Some(d) = last.drift_day {
+        println!("Drift (Page-Hinkley) detected on day {}", d);
+    }
+    println!("Message: {}", last.message.headline);
+    if let Some(h) = last.message.help {
+        println!("Help   : {}", h);
+    }
+    print!("Why    : ");
+    let top: Vec<String> = last
+        .top_contributions()
+        .into_iter()
+        .take(3)
+        .map(|c| format!("{} {:.0}%", c.indicator.label(), c.value * 100.0))
+        .collect();
+    println!("{}", top.join(" \u{b7} "));
+}
+
+/// The three gambling profiles as three distinct subjects in one stream.
+fn gambling_population() -> Vec<PlayerEvent> {
+    let mut out = Vec::new();
+    for p in [
+        Profile::StableRecreational,
+        Profile::ChasingAfterLoss,
+        Profile::ProgressiveEscalation,
+    ] {
+        let id = p.label().replace(' ', "_");
+        for mut e in SyntheticSource(p).into_events() {
+            e.account = id.clone();
+            out.push(e);
+        }
+    }
+    out.sort_by_key(|e| e.ts);
+    out
+}
+
+/// A small fraud population: several steady legitimate cards and a few compromised ones,
+/// each a distinct subject. (Real PaySim / Sparkov data is the meaningful test, in
+/// `tw-studies`; this only sanity-checks the harness over many subjects.)
+fn fraud_population() -> Vec<Transaction> {
+    use tw_fraud::synthetic::{Profile as F, generate};
+    let mut out = Vec::new();
+    for i in 0..8 {
+        for mut e in generate(F::Legit) {
+            e.card = format!("legit_{i:02}");
+            out.push(e);
+        }
+    }
+    for i in 0..4 {
+        for mut e in generate(F::Fraud) {
+            e.card = format!("fraud_{i:02}");
+            out.push(e);
+        }
+    }
+    out.sort_by_key(|e| e.ts);
+    out
+}
+
+fn main() {
+    println!("tw-demo: demonstration on synthetic trajectories");
+    println!("(synthetic data; validates the logic, not the clinical relevance)");
+
+    println!("\n=== Gambling: per-profile narrative =============================");
+    narrate(Profile::StableRecreational);
+    narrate(Profile::ChasingAfterLoss);
+    narrate(Profile::ProgressiveEscalation);
+
+    println!("\n=== Domain-parametric metrics (one harness, two domains) ========");
+    let g = tw_eval::evaluate(Gambling::new(), gambling_population());
+    print_metrics("Gambling (synthetic, 3 subjects)", &g, "days", 1.0);
+    let f = tw_eval::evaluate(Fraud::new(), fraud_population());
+    print_metrics("Fraud (synthetic, 12 subjects)", &f, "hours", 1.0 / 3600.0);
+
+    println!(
+        "\n(real datasets, the validation numbers and the validated rule packs live in the\n private tw-studies crate; this demo is synthetic only)"
+    );
+}

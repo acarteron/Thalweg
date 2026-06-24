@@ -1,0 +1,92 @@
+//! Canonical gambling event model. Every connector normalises to this type; the core
+//! sees it only through the [`tw_core::Event`] trait (`account` + `timestamp`).
+//!
+//! Events are timestamped to the second (`ts`). Bucketing into days is this domain's
+//! concern: `day()` derives the epoch-day from the timestamp.
+
+use crate::money::Money;
+use tw_core::Event;
+
+pub type AccountId = String;
+pub type ProductId = String;
+
+/// Seconds in a day, used to derive the (domain-specific) day index from a timestamp.
+pub const SECONDS_PER_DAY: i64 = 86_400;
+
+#[derive(Clone, Debug)]
+pub struct PlayerEvent {
+    /// Pseudonymous account id (never any cleartext identity).
+    pub account: AccountId,
+    /// Event timestamp, in epoch seconds (UTC).
+    pub ts: i64,
+    pub product: Option<ProductId>,
+    pub kind: EventKind,
+}
+
+impl PlayerEvent {
+    /// Day index (epoch-day), derived from the timestamp. A gambling-domain notion: the
+    /// core deals only in timestamps.
+    pub fn day(&self) -> i64 {
+        self.ts.div_euclid(SECONDS_PER_DAY)
+    }
+}
+
+impl Event for PlayerEvent {
+    fn account(&self) -> &str {
+        &self.account
+    }
+    fn timestamp(&self) -> i64 {
+        self.ts
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum EventKind {
+    /// Bet placed: the stake is committed (rich real-time source).
+    BetPlaced {
+        stake: Money,
+    },
+    /// Winning settlement of a bet: `payout` credited.
+    BetWon {
+        payout: Money,
+    },
+    /// Losing settlement of a bet: the committed stake is lost, no payout.
+    BetLost,
+    Deposit {
+        amount: Money,
+    },
+    Withdrawal {
+        amount: Money,
+    },
+    /// A deposit attempt that was DECLINED (insufficient funds at the funding source, a card
+    /// block, a limit hit). No money moved, so it is not a `Deposit`; but it is a behavioural
+    /// signal in its own right. Problem gamblers describe declines as a marker of losing
+    /// control (funds exhausted, still trying to reload to keep playing), and a high declined-
+    /// transaction count distinguishes an at-risk payment cluster in the literature (Ghaharian
+    /// et al. 2023). Carried separately so the [`crate::indicators::Indicator::DeclinedDeposit`]
+    /// signal can read it. Inert on sources that do not record decline status.
+    DepositDeclined {
+        amount: Money,
+    },
+    /// Pre-aggregated day (player GDPR export, public datasets such as the Transparency Project).
+    DailyActivity {
+        stake: Money,
+        loss: Money,
+        bets: u32,
+        deposits: u32,
+        products: u8,
+    },
+    SessionStart,
+    SessionEnd,
+    SelfExclusion,
+    /// Player use of a moderation tool (a "gaming moderator" in ANJ terms): tightening or
+    /// loosening a deposit/loss/time limit. `tightened` = the player made the limit stricter
+    /// (or hit/declined a raise), which the literature treats as a difficulty signal.
+    LimitChange {
+        tightened: bool,
+    },
+    /// Ground truth for the backtest: responsible-gambling alert / intervention.
+    RgIntervention {
+        reason: String,
+    },
+}

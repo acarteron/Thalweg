@@ -1,0 +1,250 @@
+//! Name resolution: binds the parser's textual names to indices against a domain's indicator
+//! registry, inlines groups to their member indices, and validates channel weights. An unknown
+//! marker or group name is a COMPILE ERROR, not a silent miss. Output is a [`Program<Resolved>`]
+//! the evaluator can walk without further lookups.
+
+use super::ast::*;
+use std::collections::HashMap;
+
+/// The domain's contract for the resolver: map a marker NAME (kebab, as written in the DSL) to
+/// its stable index, and report how many markers exist. Each domain implements this over its
+/// own indicator set (e.g. `rapid-losses` -> `Indicator::Losses.idx()`).
+pub trait IndicatorRegistry {
+    /// The index of `name`, or `None` if the domain has no such marker.
+    fn marker_index(&self, name: &str) -> Option<usize>;
+    /// The number of markers (the width of an indicator vector / a snapshot).
+    fn marker_count(&self) -> usize;
+}
+
+/// A resolution failure, with a message suitable for showing the rule author.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CompileError {
+    UnknownMarker(String),
+    UnknownGroup(String),
+    DuplicateGroup(String),
+    /// A channel's weights did not sum to 1.0 (within tolerance).
+    BadChannelWeights {
+        channel: String,
+        sum: f64,
+    },
+    /// An alert referenced a channel that was never declared.
+    UnknownChannel(String),
+}
+
+impl core::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CompileError::UnknownMarker(m) => write!(f, "unknown marker '{m}'"),
+            CompileError::UnknownGroup(g) => write!(f, "unknown group '{g}'"),
+            CompileError::DuplicateGroup(g) => write!(f, "group '{g}' declared twice"),
+            CompileError::BadChannelWeights { channel, sum } => write!(
+                f,
+                "channel '{channel}' weights sum to {sum:.4}, must sum to 1.0"
+            ),
+            CompileError::UnknownChannel(c) => write!(f, "alert references unknown channel '{c}'"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+/// Tolerance for the channel weight-sum check.
+const WEIGHT_SUM_TOL: f64 = 1e-6;
+
+/// Resolves a parsed program against `reg`. Returns the resolved program or the first error.
+pub fn resolve(
+    prog: &Program<Parsed>,
+    reg: &dyn IndicatorRegistry,
+) -> Result<Program<Resolved>, CompileError> {
+    // Build the group table (name -> member indices), erroring on a duplicate name or an
+    // unknown member marker.
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for g in &prog.groups {
+        if groups.contains_key(&g.name) {
+            return Err(CompileError::DuplicateGroup(g.name.clone()));
+        }
+        let mut members = Vec::with_capacity(g.members.len());
+        for m in &g.members {
+            members.push(marker(reg, m)?);
+        }
+        groups.insert(g.name.clone(), members);
+    }
+
+    let rules = prog
+        .rules
+        .iter()
+        .map(|r| {
+            Ok(Rule {
+                id: r.id.clone(),
+                when: resolve_condition(&r.when, reg, &groups)?,
+                then: r.then.clone(),
+                because: r.because.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let channels = prog
+        .channels
+        .iter()
+        .map(|c| {
+            let mut weights = Vec::with_capacity(c.weights.len());
+            let mut sum = 0.0;
+            for (name, w) in &c.weights {
+                weights.push((marker(reg, name)?, *w));
+                sum += *w;
+            }
+            if (sum - 1.0).abs() > WEIGHT_SUM_TOL {
+                return Err(CompileError::BadChannelWeights {
+                    channel: c.id.clone(),
+                    sum,
+                });
+            }
+            Ok(Channel {
+                id: c.id.clone(),
+                weights,
+                actionable: resolve_condition(&c.actionable, reg, &groups)?,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if let Some(alert) = &prog.alert {
+        for ch in &alert.channels {
+            if !channels.iter().any(|c| &c.id == ch) {
+                return Err(CompileError::UnknownChannel(ch.clone()));
+            }
+        }
+    }
+
+    Ok(Program {
+        groups: prog.groups.clone(),
+        rules,
+        channels,
+        alert: prog.alert.clone(),
+        bonus_cap: prog.bonus_cap,
+    })
+}
+
+fn marker(reg: &dyn IndicatorRegistry, name: &str) -> Result<usize, CompileError> {
+    reg.marker_index(name)
+        .ok_or_else(|| CompileError::UnknownMarker(name.to_string()))
+}
+
+fn group(groups: &HashMap<String, Vec<usize>>, name: &str) -> Result<Vec<usize>, CompileError> {
+    groups
+        .get(name)
+        .cloned()
+        .ok_or_else(|| CompileError::UnknownGroup(name.to_string()))
+}
+
+fn resolve_condition(
+    c: &Condition<Parsed>,
+    reg: &dyn IndicatorRegistry,
+    groups: &HashMap<String, Vec<usize>>,
+) -> Result<Condition<Resolved>, CompileError> {
+    Ok(match c {
+        Condition::All(v) => Condition::All(
+            v.iter()
+                .map(|c| resolve_condition(c, reg, groups))
+                .collect::<Result<_, _>>()?,
+        ),
+        Condition::Any(v) => Condition::Any(
+            v.iter()
+                .map(|c| resolve_condition(c, reg, groups))
+                .collect::<Result<_, _>>()?,
+        ),
+        Condition::Not(inner) => Condition::Not(Box::new(resolve_condition(inner, reg, groups)?)),
+        Condition::Windowed { inner, span } => Condition::Windowed {
+            inner: Box::new(resolve_condition(inner, reg, groups)?),
+            span: *span,
+        },
+        Condition::Pred(p) => Condition::Pred(resolve_predicate(p, reg, groups)?),
+    })
+}
+
+fn resolve_predicate(
+    p: &Predicate<Parsed>,
+    reg: &dyn IndicatorRegistry,
+    groups: &HashMap<String, Vec<usize>>,
+) -> Result<Predicate<Resolved>, CompileError> {
+    Ok(match p {
+        Predicate::Marker { marker: m, cmp } => Predicate::Marker {
+            marker: marker(reg, m)?,
+            cmp: *cmp,
+        },
+        Predicate::AnyHigh(g) => Predicate::AnyHigh(group(groups, g)?),
+        Predicate::AllHigh(g) => Predicate::AllHigh(group(groups, g)?),
+        Predicate::NoneHigh(g) => Predicate::NoneHigh(group(groups, g)?),
+        Predicate::DriftRising => Predicate::DriftRising,
+        Predicate::AbovePopQuantile { marker: m, q } => Predicate::AbovePopQuantile {
+            marker: marker(reg, m)?,
+            q: *q,
+        },
+        Predicate::ScoreAtLeast(n) => Predicate::ScoreAtLeast(*n),
+        Predicate::ScoreAbovePopQuantile(q) => Predicate::ScoreAbovePopQuantile(*q),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::parser::parse;
+
+    /// A toy two-marker registry: `a` -> 0, `b` -> 1.
+    struct Toy;
+    impl IndicatorRegistry for Toy {
+        fn marker_index(&self, name: &str) -> Option<usize> {
+            match name {
+                "a" => Some(0),
+                "b" => Some(1),
+                _ => None,
+            }
+        }
+        fn marker_count(&self) -> usize {
+            2
+        }
+    }
+
+    #[test]
+    fn resolves_markers_and_groups() {
+        let prog = parse(
+            "group g = [a, b]\nrule r:\n  when any of g is high and a above 0.5\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap();
+        let r = resolve(&prog, &Toy).unwrap();
+        match &r.rules[0].when {
+            Condition::All(items) => {
+                assert!(
+                    matches!(items[0], Condition::Pred(Predicate::AnyHigh(ref v)) if v == &vec![0, 1])
+                );
+                assert!(matches!(
+                    items[1],
+                    Condition::Pred(Predicate::Marker { marker: 0, .. })
+                ));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_marker_is_a_compile_error() {
+        let prog =
+            parse("rule r:\n  when zzz above 0.5\n  then add 1 points\n  because \"x\"\n").unwrap();
+        assert_eq!(
+            resolve(&prog, &Toy).err(),
+            Some(CompileError::UnknownMarker("zzz".into()))
+        );
+    }
+
+    #[test]
+    fn channel_weights_must_sum_to_one() {
+        let prog = parse("channel c:\n  weights { a 0.6, b 0.3 }\n  actionable when score >= 45\n")
+            .unwrap();
+        match resolve(&prog, &Toy) {
+            Err(CompileError::BadChannelWeights { channel, sum }) => {
+                assert_eq!(channel, "c");
+                assert!((sum - 0.9).abs() < 1e-9);
+            }
+            other => panic!("expected weight-sum error, got {other:?}"),
+        }
+    }
+}

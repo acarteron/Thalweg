@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tw-core",
+    "crates/tw-eval",
+    "crates/tw-gambling",
+    "crates/tw-fraud",
+    "crates/tw-connectors",
+    "crates/tw-demo",
+    "crates/tw-wasm",
+]
