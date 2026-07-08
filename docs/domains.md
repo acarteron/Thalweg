@@ -157,7 +157,7 @@ connector so the domain stays light and the core stays I/O-free.
   fraud). The full `Assessment` / `Contribution` stay domain-local: they diverge
   (gambling's carries `financial`, fraud's carries `tx_index`, the message types differ).
   Revisit only if three or more domains converge on an identical assessment shape.
-- `rg-backtest` generalizes to be domain-parametric, or one small backtest binary per
+- `tw-demo` generalizes to be domain-parametric, or one small backtest binary per
   domain.
 - `tw-connectors` is now multi-domain: `EventSource` is generic over its `Event` type, so
   gambling sources yield `PlayerEvent`s and fraud sources yield `Transaction`s. The real
