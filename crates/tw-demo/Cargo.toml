@@ -2,6 +2,7 @@
 name = "tw-demo"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Public demo: replays the engine over SYNTHETIC trajectories and shows the per-profile narrative plus the domain-parametric metrics. No real data."
 
 [[bin]]

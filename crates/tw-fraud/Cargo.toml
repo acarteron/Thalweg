@@ -2,6 +2,7 @@
 name = "tw-fraud"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Payment-fraud domain: per-transaction Domain implementation for tw-core."
 
 [dependencies]

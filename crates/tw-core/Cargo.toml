@@ -2,6 +2,7 @@
 name = "tw-core"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Explainable risky-gambling detection core. Pure, deterministic, no I/O."
 
 [dependencies]
