@@ -2,6 +2,7 @@
 name = "tw-gambling"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Gambling domain: the reference Domain implementation for tw-core."
 
 [dependencies]

@@ -9,3 +9,6 @@ members = [
     "crates/tw-demo",
     "crates/tw-wasm",
 ]
+
+[workspace.package]
+license = "GPL-3.0-or-later"
