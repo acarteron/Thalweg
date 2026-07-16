@@ -468,7 +468,12 @@ fn cond_run_start(
 
 /// The length in seconds of the contiguous run of `cond` (the raw level, ignoring any duration
 /// filter) ending at tick `t`: `seconds[t] - seconds[run_start]`. Assumes `cond` holds at `t`.
-fn cond_run_secs(cond: &Condition<Resolved>, w: &[Snapshot], t: usize, parent: &dyn EvalCtx) -> i64 {
+fn cond_run_secs(
+    cond: &Condition<Resolved>,
+    w: &[Snapshot],
+    t: usize,
+    parent: &dyn EvalCtx,
+) -> i64 {
     w[t].seconds - w[cond_run_start(cond, w, t, parent)].seconds
 }
 
@@ -633,7 +638,7 @@ fn eval_overlapping(
     }
     let t1 = state_run_start(first, w, now - 1, ctx); // first ran [t1, now-1]
     let t2 = state_run_start(second, w, now, ctx); // second runs [t2, now]
-                                                   // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
+    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
     if t2 <= t1 {
         return false;
     }
