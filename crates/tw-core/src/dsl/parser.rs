@@ -5,7 +5,7 @@
 //! after a keyword still parses because the parser disambiguates by lookahead.
 
 use super::ast::*;
-use super::lexer::{Tok, Token, lex};
+use super::lexer::{lex, Tok, Token};
 
 /// A parse failure with the offending source line.
 #[derive(Clone, Debug)]
@@ -284,8 +284,8 @@ impl Parser {
     /// combine parenthesised conditions with `and`/`or`) are unaffected: only an event keyword at
     /// the start (`becomes` / `{`) or a temporal infix after the condition selects the event layer.
     fn trigger(&mut self) -> Result<Trigger<Parsed>, ParseError> {
-        // Event-led: `becomes ...`, `{ ... }`.
-        if self.at_word("becomes") || self.peek() == Some(&Tok::LBrace) {
+        // Event-led: `becomes ...`, `no ... during ...`, `{ ... }`.
+        if self.at_word("becomes") || self.at_absence() || self.peek() == Some(&Tok::LBrace) {
             let op = self.operand()?;
             return Ok(Trigger::Event(self.as_event(op)?));
         }
@@ -311,6 +311,18 @@ impl Parser {
             self.peek_word(),
             Some("precedes" | "during" | "overlapping" | "occurs")
         )
+    }
+
+    /// Is the next token the absence prefix `no` LEADING an event (`no becomes ...`, `no { ... }`,
+    /// `no ( ... )`)? The lookahead keeps `no` unreserved: a marker literally named `no` still
+    /// parses as an ordinary level predicate (`no high`), since that is not followed by an event.
+    fn at_absence(&self) -> bool {
+        self.at_word("no")
+            && (self.word_at(1) == Some("becomes")
+                || matches!(
+                    self.toks.get(self.pos + 1).map(|t| &t.tok),
+                    Some(Tok::LBrace | Tok::LParen)
+                ))
     }
 
     /// An OPERAND (event or state) followed by any temporal infix operators.
@@ -375,9 +387,22 @@ impl Parser {
         Ok(lhs)
     }
 
-    /// A primary operand: a parenthesised operand, an `{ or / and }` event group, a `becomes
-    /// <state>` event, or a bare state (level condition + optional duration filter).
+    /// A primary operand: an absence (`no <event> during <state>`), a parenthesised operand, an
+    /// `{ or / and }` event group, a `becomes <state>` event, or a bare state (level condition +
+    /// optional duration filter).
     fn operand_primary(&mut self) -> Result<Operand, ParseError> {
+        if self.at_absence() {
+            self.pos += 1; // `no`
+            let inner = self.operand_primary()?;
+            let event = self.as_event(inner)?;
+            self.expect_word("during")?;
+            let rhs = self.operand_primary()?;
+            let state = self.as_state(rhs)?;
+            return Ok(Operand::Ev(EventExpr::Absent {
+                event: Box::new(event),
+                state,
+            }));
+        }
         if self.peek() == Some(&Tok::LParen) {
             self.pos += 1;
             let inner = self.operand()?;
@@ -815,6 +840,32 @@ mod tests {
         for (src, name, ok) in cases {
             assert!(ok, "{name} did not parse to the expected shape: {src}");
         }
+    }
+
+    /// `no <event> during <state>` parses to the absence operator, and a trailing `for at least N`
+    /// binds to the STATE (its duration filter), not to a bound.
+    #[test]
+    fn parses_absence() {
+        let prog = parse(
+            "rule s:\n  when no becomes a high during b high for at least 3 seconds\n  then dampen by 0.5\n  because \"x\"\n",
+        )
+        .unwrap();
+        match &prog.rules[0].when {
+            Trigger::Event(EventExpr::Absent { event, state }) => {
+                assert!(matches!(**event, EventExpr::Becomes(_)));
+                assert_eq!(state.duration, Some(Duration::AtLeast(3)));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// The lookahead keeps `no` unreserved: not followed by an event, it is an ordinary marker name
+    /// (here it fails later, on the missing comparator, NOT as an absence operator).
+    #[test]
+    fn no_stays_a_marker_when_not_leading_an_event() {
+        let e = parse("rule r:\n  when no during b high\n  then add 1 points\n  because \"x\"\n")
+            .unwrap_err();
+        assert!(e.msg.contains("comparator"), "{}", e.msg);
     }
 
     #[test]

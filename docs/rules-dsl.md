@@ -1,35 +1,99 @@
 # Rules DSL
 
-A small declarative language for the combination layer of Thalweg. It does not compute over
-time and it is not a second engine: it is a front end that parses to an AST and reduces onto
-the existing `RulePack<K>` plus a tiny tree-walker in `tw-core`. It ships in WASM with the
-core, so the visualization tool can parse and evaluate a rule live in the browser.
+A small declarative language for the combination layer of Thalweg. It does not recompute the
+indicator time-series (that stays in the domain layer, in Rust) and it is not a second engine:
+it is a front end that parses to an AST and reduces onto the existing `RulePack<K>` plus a tiny
+tree-walker in `tw-core`. It ships in WASM with the core, so the visualization tool can parse and
+evaluate a rule live in the browser.
 
-This is the Maloya lineage, kept deliberately minimal. Resist growing it into a full CEP
-language: if a rule needs to reason over raw event order/absence, that is a separate, later
-extension (sequence/window/absence operators), not this layer.
+This is the Maloya lineage. It has two layers over ONE grammar, parser, resolver and evaluator:
+
+- a LEVEL layer (the classic one): a rule fires WHILE a boolean/windowed combination of markers
+  holds. This is all the reference packs use, and it is unchanged.
+- a TEMPORAL layer (Maloya, added 2026-07-16): a rule fires ON THE INSTANT a Maloya EVENT fires,
+  where events are built from operators derived from Allen's interval algebra (`becomes`,
+  `occurs while`, `during`, `no ... during` (absence), `precedes`, `overlapping`, `{ or }`,
+  `{ and }`).
+
+The temporal layer does NOT break the "no CEP over raw events" principle. It reasons over the
+timeline of already-computed marker STATES (the snapshot window of ticks), never over raw domain
+events. A STATE is a level condition over markers (something that HOLDS over an interval); an
+EVENT is an instant derived from how those states start, stop and superpose across ticks. So the
+DSL still only combines already-computed scalars - it now also expresses their temporal structure.
+The two sorts (state vs event) are distinct in the AST and checked at parse/resolve time, so an
+operator fed the wrong sort (a state where it needs an event, or vice versa) is a compile error.
 
 ## What it is and is not
 
 - It references MARKERS by name. Markers are the per-tick outputs of a domain's indicators
   (`rapid-losses`, `drift`, `amount-anomaly`, ...). The DSL never recomputes them.
-- All temporal logic (rolling windows, baselines, slope, Page-Hinkley) stays in the domain
-  indicator layer, in Rust. The DSL only combines already-computed scalars.
-- It is domain-agnostic. Gambling and fraud use the SAME grammar, parser, evaluator and AST.
-  Only marker names, the time unit, and the optional channel/alert blocks differ. See
-  `rules/gambling.rules` and `rules/fraud.rules`.
+- Indicator maths (rolling windows, baselines, slope, Page-Hinkley) stays in the domain layer,
+  in Rust. The DSL combines already-computed scalars, and (temporal layer) their history across
+  ticks - it never touches a raw domain event.
+- It is domain-agnostic. Gambling and fraud use the SAME grammar, parser, resolver, evaluator
+  and AST. Only marker names, the time unit, and the optional channel/alert blocks differ. See
+  `rules/gambling.rules` and `rules/fraud.rules`. Both reference packs are level-only today; the
+  temporal layer is real and tested, but no shipped pack uses it yet.
+
+## CEP boundary (what this is not, and will not become)
+
+The temporal layer looks CEP-shaped, so the boundary is worth stating outright: this is a
+temporal COMBINATION layer over pre-computed markers, not a complex-event-processing engine, and
+it is not meant to grow into one.
+
+The dividing line is the INPUT. A CEP engine matches patterns directly over a stream of typed
+events with attributes (`Deposit`, `BetLost { stake }`, ...). This layer only ever sees a per-tick
+vector of already-computed scalar MARKERS (`Snapshot { seconds, markers, drift_rising }`), at the
+domain's tick grain (a closed day for gambling - `tw-gambling`'s DSL path pushes one `Snapshot` per
+closed day). The domain folds raw events into features and indicators BEFORE the DSL runs, so a rule
+can say "drift rising while intensity high" but never "a `Deposit` then three `BetLost` of
+increasing stake". That blindness is the point: it is what keeps the language domain-agnostic and
+every fired point explainable.
+
+What a real CEP adds and this does NOT have:
+
+- Event model: typed events with named attributes; sub-tick ordering; BINDINGS across matched
+  events (`A.amount < B.amount`, "same card"). The DSL sees anonymous scalars - none of this is
+  expressible.
+- Pattern operators: Kleene / repetition (`A{2,5}`, `A+`), relaxed vs strict contiguity
+  (`followedBy` vs `next`), configurable skip/consumption policies, and absence over the RAW event
+  stream ("event A not followed by event B within T"). Here: binary Allen operators plus `and`/`or`,
+  and one absence operator (`no E during S`) - but over the marker-STATE timeline, not raw events,
+  and with no repetition, contiguity modes or skip policies.
+- Windows and aggregation IN the language: sliding / tumbling / session windows, `count/sum/avg
+  within T`. Here all aggregation lives in the domain indicators, in Rust.
+- Time semantics: timers that fire on time passing with no event ("A not followed by B within 5
+  min"); event-time vs processing-time; out-of-order arrival, watermarks, late data. Evaluation is
+  tick-driven and assumes ordered replay.
+- Partitioning / correlation: a DSL-level `partition by`, and JOINS across subjects (fraud rings,
+  collusion). The engine partitions per subject; the DSL cannot see across subjects.
+- Execution: incremental NFA evaluation with bounded partial-match state, instead of re-walking the
+  retained snapshot window each tick.
+
+The decision: do NOT chase these. Full CEP is a different engine with different guarantees, and it
+would cost this core its defining properties - deterministic replay, per-point explainability, the
+domain-agnostic marker abstraction, and the no-dependency WASM build. The sanctioned escape hatch is
+unchanged: raw-event order/absence logic lives in a domain INDICATOR (Rust), which exposes its
+result as one more marker the DSL combines. If in-DSL raw-event patterns ever become a real
+requirement, the bounded move is typed events + a small per-partition NFA (quantifiers, absence)
+whose match still emits a marker/bonus into the same `fuse` (so explainability survives) - not the
+adoption of a general CEP runtime.
 
 ## Grammar (EBNF)
 
-```
-program    = { group | rule | channel | alert } ;
+```ebnf
+program    = { "bonus" "cap" number | group | rule | channel | alert } ;
 group      = "group" ident "=" "[" ident { "," ident } "]" ;
-rule       = "rule" ident ":" "when" condition "then" effect "because" string ;
+rule       = "rule" ident ":" "when" trigger "then" effect "because" string ;
 channel    = "channel" ident ":" "weights" "{" weight { "," weight } "}"
                                  "actionable" "when" condition ;
 weight     = ident number ;
 alert      = "alert" "=" ident { "or" ident } [ "present separately" ] ;
 
+(* a rule fires WHILE a level condition holds, OR on the INSTANT a Maloya event fires *)
+trigger    = event | condition ;
+
+(* ---- LEVEL layer (classic; unchanged) ---- *)
 condition  = disj ;
 disj       = conj { "or" conj } ;
 conj       = term { "and" term } ;
@@ -45,18 +109,58 @@ predicate  = marker comparator
            | "all of" ident "are high"
            | "none of" ident "is high"
            | "drift rising"
-           | ident "above population quantile" number ;
+           | marker "above population quantile" number
+           | "score" ">=" number                     (* channel score, not a marker *)
+           | "score above population quantile" number ;
 comparator = "high" | "strong" | "above" number ;
 effect     = "add" number "points" | "dampen by" number | "flag on" ident ;
+
+(* ---- TEMPORAL layer (Maloya / Allen); operators are left-associative ---- *)
+state      = condition [ duration ] ;                 (* something that HOLDS over an interval *)
+duration   = "for at least" span | "less than" span ; (* run-length filter on the state *)
+event      = "becomes" state                          (* rising edge of a state -> an instant  *)
+           | event "occurs" [ bound ] "while" state   (* first tick event fires within a state run *)
+           | state "occurs" [ bound ] "while" state   (* first partial superposition of two states *)
+           | event "during"      state                (* EACH time event fires while state holds *)
+           | "no" event "during" state                (* absence: event fires at NO tick of the run *)
+           | event "precedes"    [ bound ] event      (* first immediately precedes then *)
+           | state "overlapping" [ bound ] state      (* first starts, second starts during it, ... *)
+           | "{" event { "or" event } "}"             (* fires when any sub-event fires *)
+           | "{" event { "and" event } "}"            (* fires once every sub-event has fired *)
+           | "(" event ")" ;
+bound      = "within" span                            (* upper bound on the composition span *)
+           | "by" span                                (* precedes: lower bound on the gap *)
+           | "for" span ;                             (* overlapping / occurs: lower bound *)
+span       = number ( "seconds" | "minutes" | "hours" ) ;
 ```
 
 `high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70. The two
 window forms parse to the same node; `sustained over N days` is gambling-friendly sugar for
 `over the last N days`.
 
+The temporal operators are SORT-CONSTRAINED: `precedes` takes (event, event), `during` takes
+(event, state), `overlapping` takes (state, state), and `occurs while` takes (event-or-state,
+state) - the state-left form is the two-state superposition, the event-left form is
+"event within a run". A mismatch (e.g. `a high precedes becomes b high`, feeding `precedes` a
+state) is a parse error, not a silent miss. `becomes <state>` is the one state -> event lift.
+The lower-bound keyword differs per operator (`by` for `precedes`, `for` for `overlapping` /
+`occurs`); `within` is always the upper bound.
+
+`no <event> during <state>` is the ABSENCE operator, the dual of `during` (same (event, state)
+sort): it fires WHILE the state holds and the event fired at NO tick of the state's current run.
+The window inspected is the state's RAW level run (from onset), so a `for at least N seconds`
+filter on the state gates WHEN absence may fire without shrinking that window. This is absence of
+an OCCURRENCE (the derived event never fired across the interval), which a level rule cannot state:
+a marker staying low is absence of MAGNITUDE, not of occurrence. It still combines only
+already-computed scalars and their history - it never inspects a raw domain event - so the
+no-CEP-over-raw-events principle holds. The `no` keyword stays unreserved (a marker named `no`
+parses as a predicate): it is read as the operator only when an event follows (`no becomes ...`).
+
 ## AST (Rust, in `tw-core::dsl::ast`)
 
-Domain-agnostic; markers and groups are names, resolved later against the domain registry.
+Domain-agnostic; markers and groups are names, resolved later against the domain registry. The
+real types are generic over a `Names` stage (`Parsed` = text, `Resolved` = a marker is a `usize`
+index and a group its `Vec<usize>` members); the parameter is elided below for readability.
 
 ```rust
 pub struct Program {
@@ -64,11 +168,17 @@ pub struct Program {
     pub rules:    Vec<Rule>,
     pub channels: Vec<Channel>,
     pub alert:    Option<Alert>,
+    pub bonus_cap: f64,                               // the `bonus cap N` directive; INFINITY if absent
 }
 pub struct Group   { pub name: String, pub members: Vec<String> }
-pub struct Rule    { pub id: String, pub when: Condition, pub then: Effect, pub because: String }
+pub struct Rule    { pub id: String, pub when: Trigger, pub then: Effect, pub because: String }
 pub struct Channel { pub id: String, pub weights: Vec<(String, f64)>, pub actionable: Condition }
 pub struct Alert   { pub channels: Vec<String>, pub present_separately: bool }
+
+// What a rule's `when` is: a LEVEL condition (fires WHILE it holds - the classic behaviour) or
+// a Maloya EVENT (fires on the INSTANT it fires). A pack using no temporal keyword yields only
+// Trigger::Level, so existing domains are unchanged.
+pub enum Trigger { Level(Condition), Event(EventExpr) }
 
 pub enum Condition {
     All(Vec<Condition>),
@@ -86,34 +196,79 @@ pub enum Predicate {
     NoneHigh(String),
     DriftRising,
     AbovePopQuantile { marker: String, q: f64 },
+    ScoreAtLeast(f64),                                // "score >= N" (a channel's banded score)
+    ScoreAbovePopQuantile(f64),                       // "score above population quantile Q"
 }
 pub enum Comparator { High, Strong, Above(f64) }       // High=>=0.35, Strong=>=0.70
 pub enum Effect { Add(f64), Dampen(f64), Flag(String) }
+
+// ---- temporal layer (Maloya / Allen) ----
+
+// A STATE: a level condition, optionally filtered by how long its current run has lasted.
+pub struct StateExpr { pub cond: Condition, pub duration: Option<Duration> }
+pub enum Duration { AtLeast(u32), LessThan(u32) }      // seconds; "for at least t" / "less than t"
+
+// A per-operator temporal bound (seconds). `within t` (<= t) is the upper bound; the lower bound
+// is `by t` for precedes, `for t` for overlapping/occurs.
+pub enum Bound { Within(u32), AtLeast(u32) }
+
+// An EVENT: something that fires at an INSTANT. Sort-distinct from StateExpr (see the grammar).
+pub enum EventExpr {
+    Becomes(StateExpr),                                                    // rising edge of a state
+    Occurs      { event: Box<EventExpr>, state: StateExpr },               // first fire within a run
+    OccursState { first: StateExpr, second: StateExpr, bound: Option<Bound> }, // first superposition
+    During      { event: Box<EventExpr>, state: StateExpr },               // each fire while state holds
+    Absent      { event: Box<EventExpr>, state: StateExpr },               // "no E during S": event absent over the run
+    Precedes    { first: Box<EventExpr>, then: Box<EventExpr>, bound: Option<Bound> },
+    Overlapping { first: StateExpr, second: StateExpr, bound: Option<Bound> },
+    Or(Vec<EventExpr>),                                                    // any sub-event fires
+    And(Vec<EventExpr>),                                                   // all have fired, first such tick
+}
 ```
 
-The one generalization from the gambling-only sketch is `Windowed { span }` replacing a
-`days`-only node. `span` is what makes the same language fit a per-day domain (gambling) and
-a per-transaction domain (fraud): the domain declares its tick, the DSL only expresses it.
+Two generalizations from the gambling-only sketch. First, `Windowed { span }` replaced a
+`days`-only node: `span` is what makes the same language fit a per-day domain (gambling) and a
+per-transaction domain (fraud) - the domain declares its tick, the DSL only expresses it. Second,
+`Trigger` lifts a rule's `when` from a bare `Condition` to "level OR event", which is how the
+temporal layer bolts on without disturbing the level packs (they are all `Trigger::Level`).
 
 ## Evaluation context
 
 The evaluator reads only already-computed values through this trait; each method names a
-mechanism the engine already has.
+mechanism the engine already has. Every method except `marker` has a default, so a domain that
+uses no windowed/temporal/channel rules implements only `marker`.
 
 ```rust
 pub trait EvalCtx {
-    fn marker(&self, marker_idx: usize) -> f64;            // today's / this event's indicator
-    fn drift_rising(&self) -> bool;                         // Page-Hinkley state
-    fn quantile(&self, marker_idx: usize, q: f64) -> f64;   // calibrated table (unlabelled data)
-    fn window(&self) -> &[Snapshot];                        // recent ticks, for Windowed
-    fn tick_seconds(&self, snap: &Snapshot) -> i64;         // for Days/Seconds spans
+    fn marker(&self, idx: usize) -> f64;                    // this tick's indicator value
+    fn drift_rising(&self) -> bool { false }                // Page-Hinkley state
+    fn quantile(&self, idx: usize, q: f64) -> f64 { INF }   // calibrated table (unlabelled data)
+    fn window(&self) -> &[Snapshot] { &[] }                 // recent ticks, most recent LAST
+    fn now_seconds(&self) -> i64 { 0 }                      // current tick's epoch seconds
+    fn score(&self) -> f64 { 0.0 }                          // a channel's banded score
+    fn score_quantile(&self, q: f64) -> f64 { INF }         // population quantile of the score
+}
+
+// One tick's already-computed values, built by the domain from its indicator vector + history.
+pub struct Snapshot {
+    pub seconds: i64,        // epoch seconds for this tick (Span::Seconds windows, witness time)
+    pub markers: Vec<f64>,   // marker values, indexed exactly as the registry indexes them
+    pub drift_rising: bool,  // the drift detector's state at this tick
 }
 ```
 
 `Windowed { inner, span }` re-evaluates `inner` over the snapshots covered by `span` and
 requires it to hold across them (consecutive ticks for `Events`/`Days`, within the duration
 for `Seconds`). This reuses the existing sustained mechanism. `DriftRising` reads the
-detector. `AbovePopQuantile` reads the loaded table.
+detector. `AbovePopQuantile` reads the loaded table. `ScoreAtLeast` / `ScoreAbovePopQuantile`
+read `score` / `score_quantile`.
+
+The TEMPORAL layer (`eval_event`) walks `window()` - the timeline of `Snapshot`s - and reports
+whether the event fires at the current (last) tick. A `state` is `inner` re-evaluated per
+snapshot; `becomes` compares the previous tick to the current; `precedes` / `overlapping` /
+`occurs` / `during` / `absent` locate the relevant instants across the window and apply any
+`Bound` (`absent` fires while the state holds and its event fired at no tick of the run). It
+touches only the marker values already in each snapshot, never a raw domain event.
 
 ## Effect composition (defined order, per tick)
 
@@ -125,6 +280,28 @@ detector. `AbovePopQuantile` reads the loaded table.
 
 This order is load-bearing: a `level-only` dampener must apply AFTER the bonus, matching the
 current hard-coded corroboration gate.
+
+`CompiledPack::evaluate` returns an `Outcome { bonus, dampen, fired, flags }`: the capped bonus,
+the dampen product, the list of fired rules, and the flag labels. The caller composes steps 2-4
+from `bonus` and `dampen`.
+
+## Provenance (why a rule fired)
+
+Each fired rule reports one level below its `because` text: which operand/branch actually matched
+and at what instant. This is built ONLY for rules that fired, so the boolean evaluation path is
+untouched.
+
+```rust
+pub struct Fired   { pub id: String, pub reason: String, pub witness: Option<Witness> }
+pub struct Witness { pub detail: String, pub at_seconds: Option<i64> }
+```
+
+`detail` is a compact structural render of the matched (sub-)expression - for an `or`/`and` it
+names the branch that fired (e.g. `or#1(becomes m1 >= 0.35)`); leaves use marker INDICES (there
+is no name table at eval time - the rule's `id`/`reason` carry the human meaning, the witness
+carries the WHERE). `at_seconds` is the current tick's timestamp, or `None` if the domain keeps
+no window. So a temporal rule's explanation is `rule R fired because <branch> at <t>`, not just
+`rule R fired`.
 
 ## Resolution rules (compile time)
 
@@ -143,13 +320,13 @@ current hard-coded corroboration gate.
 
 ## Compilation target
 
-- A rule whose condition is a single `Pred(Marker { cmp: Above(t) })` with an `Add(n)` effect
-  IS an entry in the existing `RulePack<K>` (`{id, indicator, threshold, bonus, reason}`).
-  These compile onto the current fast path unchanged.
-- Everything else (booleans, `Not`, `Windowed`, group aggregators, `AbovePopQuantile`,
-  `Dampen`, `Flag`) compiles to a `CompiledRule { when, then, because }` evaluated by the
-  tree-walker. `RulePack<K>` becomes `{ simple: Vec<SimpleRule>, compiled: Vec<CompiledRule> }`
-  and `fuse<K>` consumes both. This is an extension of the engine, not a parallel one.
+- A rule whose `when` is `Trigger::Level(Pred(Marker { cmp }))` (any comparator - its numeric
+  threshold is `cmp.threshold()`) with an `Add(n)` effect IS an entry in the existing `RulePack<K>`
+  (`{id, indicator, threshold, bonus, reason}`). These compile onto the current fast path unchanged.
+- Everything else (booleans, `Not`, `Windowed`, group aggregators, `AbovePopQuantile`, score
+  predicates, ANY event trigger, `Dampen`, `Flag`) compiles to a `CompiledRule { when, then, because }`
+  evaluated by the tree-walker. `CompiledPack` is `{ simple: Vec<SimpleRule>, compiled: Vec<CompiledRule>,
+  bonus_cap }`, and `evaluate` runs both. This is an extension of the engine, not a parallel one.
 
 ---
 
@@ -182,8 +359,10 @@ Acceptance criteria:
 - `cargo test --workspace` green.
 
 Non-goals (do not build now):
-- Sequence/absence operators over raw events (the Allen-style layer). Not needed until a rule
-  must express "A then B with no C in between" on raw events.
+- ~~Sequence/absence operators over raw events (the Allen-style layer).~~ DONE (2026-07-16), but
+  over the marker-STATE timeline, not raw events - see the temporal layer above. Full CEP over the
+  raw DOMAIN event stream stays a non-goal; the "CEP boundary" section states the line and why we
+  do not cross it.
 - A serialization format decision. The AST is the runtime artifact; if packs are stored as
   TOML/JSON later, that is an envelope, not the evaluated form. Do not evaluate TOML at runtime.
 
@@ -231,3 +410,30 @@ proven-equivalent alongside it):
   `exposure` channel in `gambling.rules` is a forward-looking sketch over relative markers.
 - Population-quantile evaluation reads `EvalCtx::quantile`, which defaults to no table; a real
   calibrated table is still offline/future work.
+
+## Implementation status (temporal layer + provenance, as built 2026-07-16)
+
+The Maloya TEMPORAL layer landed on top of the level layer, in the same `tw-core::dsl` crate,
+std-only and WASM-safe. A rule's `when` is now a `Trigger` (`Level(Condition)` | `Event(EventExpr)`);
+`StateExpr` / `EventExpr` carry the Allen operators (`Becomes`, `Occurs`, `OccursState`, `During`,
+`Absent`, `Precedes`, `Overlapping`, `Or`, `And` - `Absent` being `no E during S`, the one operator
+over an event's ABSENCE across an interval) with optional `Duration` run-length filters and
+per-operator `Bound`s. The parser sort-checks state vs event at parse time; `resolve` binds names through the
+temporal tree unchanged; `eval_event` walks the `Snapshot` window and reports firing at the current
+tick. Provenance: `evaluate` now returns `Fired { id, reason, witness: Option<Witness> }`, the
+witness a structural render of the matched branch plus its instant, built only for rules that fired.
+
+What is NOT touched (so no regression): the level layer, the two reference packs (both still
+level-only), the byte-for-byte `default_pack()` equivalence, the corroboration-gate equivalence,
+and the live scoring path. The temporal layer is a tested capability with no shipped pack using it
+yet; its coverage is the parser/eval unit tests: parse-side (`parses_becomes_and_occurs_while`,
+`parses_occurs_of_two_states`, `precedes_rejects_a_state_operand`, `parses_the_operator_family`)
+and eval-side, one per operator plus the run-length filter and both provenance renders
+(`becomes_fires_only_on_the_rising_edge`, `occurs_while_fires_on_the_first_event_of_the_state_run`,
+`during_fires_every_time_not_just_first`, `occurs_of_two_states_fires_at_overlap_onset`,
+`overlapping_fires_when_first_ends_inside_second`, `precedes_immediate_with_gap_bound`,
+`state_duration_filter_gates_a_during`, `or_fires_on_any_and_and_on_completion`,
+`absent_fires_when_the_event_never_occurs_in_the_bounded_state_run`,
+`absent_without_bound_holds_from_onset_until_the_event_occurs`,
+`provenance_names_the_matched_branch_and_time`) plus the `parses_absence` parse test. Bringing a
+temporal rule into a real pack is a domain calibration decision, deliberately deferred.
