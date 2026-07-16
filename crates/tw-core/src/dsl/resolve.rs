@@ -76,7 +76,7 @@ pub fn resolve(
         .map(|r| {
             Ok(Rule {
                 id: r.id.clone(),
-                when: resolve_condition(&r.when, reg, &groups)?,
+                when: resolve_trigger(&r.when, reg, &groups)?,
                 then: r.then.clone(),
                 because: r.because.clone(),
             })
@@ -161,6 +161,42 @@ fn resolve_condition(
     })
 }
 
+/// Resolves a rule's trigger: a level condition, or a Maloya event expression.
+fn resolve_trigger(
+    t: &Trigger<Parsed>,
+    reg: &dyn IndicatorRegistry,
+    groups: &HashMap<String, Vec<usize>>,
+) -> Result<Trigger<Resolved>, CompileError> {
+    Ok(match t {
+        Trigger::Level(c) => Trigger::Level(resolve_condition(c, reg, groups)?),
+        Trigger::Event(e) => Trigger::Event(resolve_event(e, reg, groups)?),
+    })
+}
+
+fn resolve_event(
+    e: &EventExpr<Parsed>,
+    reg: &dyn IndicatorRegistry,
+    groups: &HashMap<String, Vec<usize>>,
+) -> Result<EventExpr<Resolved>, CompileError> {
+    Ok(match e {
+        EventExpr::Becomes(s) => EventExpr::Becomes(resolve_state(s, reg, groups)?),
+        EventExpr::Occurs { event, state } => EventExpr::Occurs {
+            event: Box::new(resolve_event(event, reg, groups)?),
+            state: resolve_state(state, reg, groups)?,
+        },
+    })
+}
+
+fn resolve_state(
+    s: &StateExpr<Parsed>,
+    reg: &dyn IndicatorRegistry,
+    groups: &HashMap<String, Vec<usize>>,
+) -> Result<StateExpr<Resolved>, CompileError> {
+    Ok(StateExpr {
+        cond: resolve_condition(&s.cond, reg, groups)?,
+    })
+}
+
 fn resolve_predicate(
     p: &Predicate<Parsed>,
     reg: &dyn IndicatorRegistry,
@@ -212,7 +248,7 @@ mod tests {
         .unwrap();
         let r = resolve(&prog, &Toy).unwrap();
         match &r.rules[0].when {
-            Condition::All(items) => {
+            Trigger::Level(Condition::All(items)) => {
                 assert!(
                     matches!(items[0], Condition::Pred(Predicate::AnyHigh(ref v)) if v == &vec![0, 1])
                 );

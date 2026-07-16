@@ -22,12 +22,14 @@ pub mod lexer;
 pub mod parser;
 pub mod resolve;
 
-pub use ast::{Comparator, Condition, Effect, Predicate, Program, Span};
-pub use eval::{
-    compile, CompiledPack, CompiledRule, EvalCtx, Fired, Outcome, SimpleRule, Snapshot,
+pub use ast::{
+    Comparator, Condition, Effect, EventExpr, Predicate, Program, Span, StateExpr, Trigger,
 };
-pub use parser::{parse, ParseError};
-pub use resolve::{resolve, CompileError, IndicatorRegistry};
+pub use eval::{
+    CompiledPack, CompiledRule, EvalCtx, Fired, Outcome, SimpleRule, Snapshot, compile,
+};
+pub use parser::{ParseError, parse};
+pub use resolve::{CompileError, IndicatorRegistry, resolve};
 
 /// Parse + resolve + compile in one step against a registry. The common entry point for a domain
 /// turning DSL text into an evaluable pack.
