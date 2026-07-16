@@ -9,9 +9,9 @@ use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
 use crate::features::DailyFeatures;
 use crate::indicators::{self, Indicator, IndicatorVector};
 use crate::{messages, rules};
-use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
-use tw_core::{fuse, Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger};
 use std::collections::VecDeque;
+use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
+use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse};
 
 const HISTORY_CAP: usize = 180;
 
@@ -542,8 +542,8 @@ mod tests {
         // The DSL's `level_only` rule (a Dampen effect) must reproduce the hard-coded
         // corroboration gate exactly: the same multiplier on the same indicator vectors. This is
         // the "gate re-expressed in the DSL, verified equal" proof.
-        use crate::rules::{GamblingRegistry, DSL_SOURCE};
-        use tw_core::dsl::{compile_str, EvalCtx};
+        use crate::rules::{DSL_SOURCE, GamblingRegistry};
+        use tw_core::dsl::{EvalCtx, compile_str};
 
         struct VecCtx([f64; 10]);
         impl EvalCtx for VecCtx {

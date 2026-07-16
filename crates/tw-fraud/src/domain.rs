@@ -9,8 +9,8 @@ use crate::event::{Transaction, TxKind};
 use crate::features::TxRecord;
 use crate::indicators::{self, Indicator};
 use crate::{messages, rules};
-use tw_core::{Domain, Ema, PageHinkley, RulePack, fuse};
 use std::collections::VecDeque;
+use tw_core::{Domain, Ema, PageHinkley, RulePack, fuse};
 
 const WINDOW_CAP: usize = 50;
 
