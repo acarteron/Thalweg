@@ -272,7 +272,11 @@ fn eval_becomes(state: &StateExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
 /// `event occurs while state`: fires on the FIRST tick, within the current contiguous run of
 /// `state`, at which `event` fires (cf. the thesis `Occurs(e, s)`). Requires: `state` holds now,
 /// `event` fires now, and `event` did NOT fire at any earlier tick of the current `state` run.
-fn eval_occurs(event: &EventExpr<Resolved>, state: &StateExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
+fn eval_occurs(
+    event: &EventExpr<Resolved>,
+    state: &StateExpr<Resolved>,
+    ctx: &dyn EvalCtx,
+) -> bool {
     let w = ctx.window();
     let Some(now) = w.len().checked_sub(1) else {
         return false;
@@ -441,8 +445,10 @@ mod tests {
         );
         assert_eq!(p.simple.len(), 1);
         assert_eq!(p.compiled.len(), 1);
-        let mut ctx = Toy::default();
-        ctx.markers = vec![0.9, 0.9, 0.0];
+        let ctx = Toy {
+            markers: vec![0.9, 0.9, 0.0],
+            ..Default::default()
+        };
         let out = p.evaluate(&ctx);
         // 8 (simple) + 8 (compound) = 16, capped to 10.
         assert_eq!(out.bonus, 10.0);
@@ -455,8 +461,10 @@ mod tests {
             "rule d:\n when any of g is high and none of t is high\n then dampen by 0.7\n because \"level only\"\n\
              group g = [a, b]\ngroup t = [c]\n",
         );
-        let mut ctx = Toy::default();
-        ctx.markers = vec![0.8, 0.0, 0.1]; // a high (level), c low (trajectory) -> level only
+        let mut ctx = Toy {
+            markers: vec![0.8, 0.0, 0.1], // a high (level), c low (trajectory) -> level only
+            ..Default::default()
+        };
         let out = p.evaluate(&ctx);
         assert_eq!(out.dampen, 0.7);
         // A trajectory marker present -> not damped.
@@ -504,9 +512,11 @@ mod tests {
     #[test]
     fn becomes_fires_only_on_the_rising_edge() {
         let p = pack("rule e:\n when becomes a high\n then add 3 points\n because \"edge\"\n");
-        let mut ctx = Toy::default();
         // low -> high: rising edge, fires.
-        ctx.window = vec![snap3(0.1, 0.0, 0.0), snap3(0.9, 0.0, 0.0)];
+        let mut ctx = Toy {
+            window: vec![snap3(0.1, 0.0, 0.0), snap3(0.9, 0.0, 0.0)],
+            ..Default::default()
+        };
         assert_eq!(p.evaluate(&ctx).bonus, 3.0);
         // high -> high: no edge.
         ctx.window = vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.0, 0.0)];
@@ -528,14 +538,15 @@ mod tests {
         let p = pack(
             "rule o:\n when becomes b high occurs while a high\n then add 5 points\n because \"shot during search\"\n",
         );
-        let mut ctx = Toy::default();
-
         // a-high runs across three ticks; b rises (0->1) at the last tick: first occurrence -> fires.
-        ctx.window = vec![
-            snap3(0.9, 0.0, 0.0),
-            snap3(0.9, 0.0, 0.0),
-            snap3(0.9, 0.9, 0.0),
-        ];
+        let mut ctx = Toy {
+            window: vec![
+                snap3(0.9, 0.0, 0.0),
+                snap3(0.9, 0.0, 0.0),
+                snap3(0.9, 0.9, 0.0),
+            ],
+            ..Default::default()
+        };
         assert_eq!(p.evaluate(&ctx).bonus, 5.0);
 
         // b already rose earlier in the SAME a-run (tick1) then rises again (tick3): not the first.

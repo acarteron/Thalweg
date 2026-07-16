@@ -5,7 +5,7 @@
 //! after a keyword still parses because the parser disambiguates by lookahead.
 
 use super::ast::*;
-use super::lexer::{lex, Tok, Token};
+use super::lexer::{Tok, Token, lex};
 
 /// A parse failure with the offending source line.
 #[derive(Clone, Debug)]
@@ -547,11 +547,17 @@ mod tests {
             Trigger::Event(EventExpr::Occurs { event, state }) => {
                 match &**event {
                     EventExpr::Becomes(inner) => {
-                        assert!(matches!(inner.cond, Condition::Pred(Predicate::Marker { .. })))
+                        assert!(matches!(
+                            inner.cond,
+                            Condition::Pred(Predicate::Marker { .. })
+                        ))
                     }
                     other => panic!("event should be a becomes: {other:?}"),
                 }
-                assert!(matches!(state.cond, Condition::Pred(Predicate::Marker { .. })));
+                assert!(matches!(
+                    state.cond,
+                    Condition::Pred(Predicate::Marker { .. })
+                ));
             }
             other => panic!("unexpected: {other:?}"),
         }

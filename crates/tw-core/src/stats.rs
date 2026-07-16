@@ -4,8 +4,8 @@
 
 use std::collections::VecDeque;
 
+#[allow(clippy::manual_clamp)] // Deliberately max-then-min rather than f64::clamp: NaN-safe (returns 0.0 for NaN).
 pub fn clamp01(x: f64) -> f64 {
-    // Deliberately max-then-min rather than f64::clamp: NaN-safe (returns 0.0 for NaN).
     x.max(0.0).min(1.0)
 }
 
