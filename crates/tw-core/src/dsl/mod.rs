@@ -23,7 +23,8 @@ pub mod parser;
 pub mod resolve;
 
 pub use ast::{
-    Comparator, Condition, Effect, EventExpr, Predicate, Program, Span, StateExpr, Trigger,
+    Bound, Comparator, Condition, Duration, Effect, EventExpr, Predicate, Program, Span, StateExpr,
+    Trigger,
 };
 pub use eval::{
     CompiledPack, CompiledRule, EvalCtx, Fired, Outcome, SimpleRule, Snapshot, compile,

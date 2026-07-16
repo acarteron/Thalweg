@@ -35,6 +35,13 @@ struct Parser {
     pos: usize,
 }
 
+/// A parsed operand of a temporal operator, tagged with its SORT so the infix dispatch can enforce
+/// well-formedness (e.g. `precedes` needs two events, `overlapping` two states).
+enum Operand {
+    Ev(EventExpr<Parsed>),
+    St(StateExpr<Parsed>),
+}
+
 impl Parser {
     fn line(&self) -> usize {
         self.toks
@@ -272,51 +279,231 @@ impl Parser {
 
     // ---- conditions ---------------------------------------------------------------------
 
-    /// A rule's `when`: a Maloya EVENT (starts with a temporal keyword) or a LEVEL condition. The
-    /// sorts are kept separate here: `occurs while` to the left of a level condition is rejected
-    /// (its left operand must be an event).
+    /// A rule's `when`: a Maloya EVENT (built with the temporal operators) or a LEVEL condition
+    /// (the classic trigger, fires while it holds). We parse LEVEL-FIRST so classic packs (which
+    /// combine parenthesised conditions with `and`/`or`) are unaffected: only an event keyword at
+    /// the start (`becomes` / `{`) or a temporal infix after the condition selects the event layer.
     fn trigger(&mut self) -> Result<Trigger<Parsed>, ParseError> {
-        if self.at_word("becomes") {
-            return Ok(Trigger::Event(self.event()?));
+        // Event-led: `becomes ...`, `{ ... }`.
+        if self.at_word("becomes") || self.peek() == Some(&Tok::LBrace) {
+            let op = self.operand()?;
+            return Ok(Trigger::Event(self.as_event(op)?));
         }
+        // Otherwise a level condition, which may be the STATE left operand of a temporal operator.
         let cond = self.condition()?;
-        if self.at_word("occurs") {
-            return self.err("the left of 'occurs while' must be an event, e.g. 'becomes <state>'");
+        let duration = self.duration_filter()?;
+        if self.at_temporal_infix() {
+            let seed = Operand::St(StateExpr { cond, duration });
+            let op = self.operand_infix(seed)?;
+            return Ok(Trigger::Event(self.as_event(op)?));
+        }
+        if duration.is_some() {
+            return self.err(
+                "a duration-filtered state must feed a temporal operator (e.g. 'occurs while', 'overlapping')",
+            );
         }
         Ok(Trigger::Level(cond))
     }
 
-    /// An EVENT expression. Phase 1: `becomes <state>`, optionally continued by `occurs while
-    /// <state>` (the Maloya `Occurs`). Later phases add `precedes` / `during` / `overlapping`.
-    fn event(&mut self) -> Result<EventExpr<Parsed>, ParseError> {
-        self.expect_word("becomes")?;
-        let base = EventExpr::Becomes(self.state()?);
-        if self.eat_word("occurs") {
-            self.expect_word("while")?;
-            let state = self.state()?;
-            return Ok(EventExpr::Occurs {
-                event: Box::new(base),
-                state,
-            });
-        }
-        Ok(base)
+    /// Is the next token a temporal infix operator keyword?
+    fn at_temporal_infix(&self) -> bool {
+        matches!(
+            self.peek_word(),
+            Some("precedes" | "during" | "overlapping" | "occurs")
+        )
     }
 
-    /// A STATE expression. Phase 1: a level condition (duration filters `for at least` / `less
-    /// than` come in a later phase).
-    fn state(&mut self) -> Result<StateExpr<Parsed>, ParseError> {
-        Ok(StateExpr {
-            cond: self.condition()?,
+    /// An OPERAND (event or state) followed by any temporal infix operators.
+    fn operand(&mut self) -> Result<Operand, ParseError> {
+        let primary = self.operand_primary()?;
+        self.operand_infix(primary)
+    }
+
+    /// The temporal infix loop (left-associative), seeded with an already-parsed left operand. The
+    /// sorts constrain each operator: `precedes` (event, event), `during` (event, state),
+    /// `overlapping` (state, state), `occurs while` (event-or-state, state).
+    fn operand_infix(&mut self, mut lhs: Operand) -> Result<Operand, ParseError> {
+        loop {
+            if self.eat_word("precedes") {
+                let bound = self.bound("by")?; // `within t` | `by t`
+                let first = self.as_event(lhs)?;
+                let rhs = self.operand_primary()?;
+                let then = self.as_event(rhs)?;
+                lhs = Operand::Ev(EventExpr::Precedes {
+                    first: Box::new(first),
+                    then: Box::new(then),
+                    bound,
+                });
+            } else if self.eat_word("during") {
+                let event = self.as_event(lhs)?;
+                let rhs = self.operand_primary()?;
+                let state = self.as_state(rhs)?;
+                lhs = Operand::Ev(EventExpr::During {
+                    event: Box::new(event),
+                    state,
+                });
+            } else if self.eat_word("overlapping") {
+                let bound = self.bound("for")?; // `within t` | `for t`
+                let first = self.as_state(lhs)?;
+                let rhs = self.operand_primary()?;
+                let second = self.as_state(rhs)?;
+                lhs = Operand::Ev(EventExpr::Overlapping {
+                    first,
+                    second,
+                    bound,
+                });
+            } else if self.eat_word("occurs") {
+                let bound = self.bound("for")?; // `within t` | `for t`, before `while`
+                self.expect_word("while")?;
+                let rhs = self.operand_primary()?;
+                let state = self.as_state(rhs)?;
+                lhs = match lhs {
+                    Operand::Ev(event) => Operand::Ev(EventExpr::Occurs {
+                        event: Box::new(event),
+                        state,
+                    }),
+                    Operand::St(first) => Operand::Ev(EventExpr::OccursState {
+                        first,
+                        second: state,
+                        bound,
+                    }),
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    /// A primary operand: a parenthesised operand, an `{ or / and }` event group, a `becomes
+    /// <state>` event, or a bare state (level condition + optional duration filter).
+    fn operand_primary(&mut self) -> Result<Operand, ParseError> {
+        if self.peek() == Some(&Tok::LParen) {
+            self.pos += 1;
+            let inner = self.operand()?;
+            self.expect_tok(Tok::RParen, ")")?;
+            return Ok(inner);
+        }
+        if self.peek() == Some(&Tok::LBrace) {
+            return Ok(Operand::Ev(self.event_group()?));
+        }
+        if self.eat_word("becomes") {
+            return Ok(Operand::Ev(EventExpr::Becomes(self.state()?)));
+        }
+        Ok(Operand::St(self.state()?))
+    }
+
+    /// `{ <event> ( or <event> )* }` or `{ <event> ( and <event> )* }`.
+    fn event_group(&mut self) -> Result<EventExpr<Parsed>, ParseError> {
+        self.expect_tok(Tok::LBrace, "{")?;
+        let first = self.operand()?;
+        let mut items = vec![self.as_event(first)?];
+        let and = if self.at_word("or") {
+            false
+        } else if self.at_word("and") {
+            true
+        } else {
+            // A single-element group is just that event.
+            self.expect_tok(Tok::RBrace, "}")?;
+            return Ok(items.pop().unwrap());
+        };
+        let sep = if and { "and" } else { "or" };
+        while self.eat_word(sep) {
+            let item = self.operand()?;
+            items.push(self.as_event(item)?);
+        }
+        self.expect_tok(Tok::RBrace, "}")?;
+        Ok(if and {
+            EventExpr::And(items)
+        } else {
+            EventExpr::Or(items)
         })
+    }
+
+    /// Requires an operand to be an EVENT (sort check).
+    fn as_event(&self, op: Operand) -> Result<EventExpr<Parsed>, ParseError> {
+        match op {
+            Operand::Ev(e) => Ok(e),
+            Operand::St(_) => {
+                self.err("expected an event here (e.g. 'becomes <state>'), found a state")
+            }
+        }
+    }
+
+    /// Requires an operand to be a STATE (sort check).
+    fn as_state(&self, op: Operand) -> Result<StateExpr<Parsed>, ParseError> {
+        match op {
+            Operand::St(s) => Ok(s),
+            Operand::Ev(_) => {
+                self.err("expected a state here (e.g. '<marker> high'), found an event")
+            }
+        }
+    }
+
+    /// An optional operator bound: `within <t>` (upper, [`Bound::Within`]) or `<lower_kw> <t>`
+    /// (lower, [`Bound::AtLeast`]) - `lower_kw` is `by` for precedes, `for` for overlapping/occurs.
+    fn bound(&mut self, lower_kw: &str) -> Result<Option<Bound>, ParseError> {
+        if self.eat_word("within") {
+            Ok(Some(Bound::Within(self.secs()?)))
+        } else if self.eat_word(lower_kw) {
+            Ok(Some(Bound::AtLeast(self.secs()?)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// A duration in seconds: `<n> ( second[s] | minute[s] | hour[s] )`.
+    fn secs(&mut self) -> Result<u32, ParseError> {
+        let n = self.number()? as u32;
+        match self.bump() {
+            Some(Tok::Word(w)) => match w.as_str() {
+                "second" | "seconds" => Ok(n),
+                "minute" | "minutes" => Ok(n * 60),
+                "hour" | "hours" => Ok(n * 3600),
+                other => self.err(format!("unknown duration unit '{other}'")),
+            },
+            _ => self.err("expected a duration unit (seconds / minutes / hours)"),
+        }
+    }
+
+    fn state(&mut self) -> Result<StateExpr<Parsed>, ParseError> {
+        let cond = self.condition()?;
+        let duration = self.duration_filter()?;
+        Ok(StateExpr { cond, duration })
+    }
+
+    /// An optional state duration filter: `for at least <t>` / `less than <t>`.
+    fn duration_filter(&mut self) -> Result<Option<Duration>, ParseError> {
+        if self.at_word("for") && self.word_at(1) == Some("at") {
+            self.pos += 2; // `for` `at`
+            self.expect_word("least")?;
+            Ok(Some(Duration::AtLeast(self.secs()?)))
+        } else if self.at_word("less") {
+            self.pos += 1;
+            self.expect_word("than")?;
+            Ok(Some(Duration::LessThan(self.secs()?)))
+        } else {
+            Ok(None)
+        }
     }
 
     fn condition(&mut self) -> Result<Condition<Parsed>, ParseError> {
         self.disjunction()
     }
 
+    /// A level `or`/`and` connector is only consumed if what follows is another LEVEL operand, not
+    /// the start of an EVENT (`becomes` / `{`). This lets an event group `{ becomes a or becomes b }`
+    /// keep its separators instead of the inner state's condition swallowing them. A level operand
+    /// never starts with a temporal keyword, so classic packs are unaffected.
+    fn next_starts_event(&self) -> bool {
+        self.word_at(1) == Some("becomes")
+            || self.toks.get(self.pos + 1).map(|t| &t.tok) == Some(&Tok::LBrace)
+    }
+
     fn disjunction(&mut self) -> Result<Condition<Parsed>, ParseError> {
         let mut items = vec![self.conjunction()?];
-        while self.eat_word("or") {
+        while self.at_word("or") && !self.next_starts_event() {
+            self.pos += 1;
             items.push(self.conjunction()?);
         }
         Ok(if items.len() == 1 {
@@ -328,7 +515,8 @@ impl Parser {
 
     fn conjunction(&mut self) -> Result<Condition<Parsed>, ParseError> {
         let mut items = vec![self.term()?];
-        while self.eat_word("and") {
+        while self.at_word("and") && !self.next_starts_event() {
+            self.pos += 1;
             items.push(self.term()?);
         }
         Ok(if items.len() == 1 {
@@ -563,15 +751,70 @@ mod tests {
         }
     }
 
-    /// The left of `occurs while` must be an EVENT (`becomes ...`), not a level condition: the sort
-    /// check rejects it at parse time.
+    /// `<state> occurs while <state>` is the two-state `Occurs` (partial superposition), distinct
+    /// from the event-left form.
     #[test]
-    fn occurs_while_rejects_a_level_left_operand() {
+    fn parses_occurs_of_two_states() {
+        let prog = parse(
+            "rule o:\n  when searching high occurs while shot high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            prog.rules[0].when,
+            Trigger::Event(EventExpr::OccursState { .. })
+        ));
+    }
+
+    /// The sort check rejects `precedes` fed a state (it needs two events).
+    #[test]
+    fn precedes_rejects_a_state_operand() {
         let e = parse(
-            "rule bad:\n  when searching high occurs while shot high\n  then add 1 points\n  because \"x\"\n",
+            "rule bad:\n  when a high precedes becomes b high\n  then add 1 points\n  because \"x\"\n",
         )
         .unwrap_err();
-        assert!(e.msg.contains("must be an event"), "{}", e.msg);
+        assert!(e.msg.contains("expected an event"), "{}", e.msg);
+    }
+
+    /// The operators and their bounds parse into the expected shapes.
+    #[test]
+    fn parses_the_operator_family() {
+        let cases = [
+            (
+                "becomes a high during b high",
+                "During",
+                matches!(
+                    parse("rule r:\n when becomes a high during b high\n then add 1 points\n because \"x\"\n").unwrap().rules[0].when,
+                    Trigger::Event(EventExpr::During { .. })
+                ),
+            ),
+            (
+                "b high overlapping within 5 minutes c high",
+                "Overlapping+bound",
+                matches!(
+                    parse("rule r:\n when b high overlapping within 5 minutes c high\n then add 1 points\n because \"x\"\n").unwrap().rules[0].when,
+                    Trigger::Event(EventExpr::Overlapping { bound: Some(Bound::Within(300)), .. })
+                ),
+            ),
+            (
+                "becomes a high precedes by 2 seconds becomes b high",
+                "Precedes+by",
+                matches!(
+                    parse("rule r:\n when becomes a high precedes by 2 seconds becomes b high\n then add 1 points\n because \"x\"\n").unwrap().rules[0].when,
+                    Trigger::Event(EventExpr::Precedes { bound: Some(Bound::AtLeast(2)), .. })
+                ),
+            ),
+            (
+                "{ becomes a high or becomes b high }",
+                "Or",
+                matches!(
+                    parse("rule r:\n when { becomes a high or becomes b high }\n then add 1 points\n because \"x\"\n").unwrap().rules[0].when,
+                    Trigger::Event(EventExpr::Or(_))
+                ),
+            ),
+        ];
+        for (src, name, ok) in cases {
+            assert!(ok, "{name} did not parse to the expected shape: {src}");
+        }
     }
 
     #[test]

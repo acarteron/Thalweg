@@ -192,11 +192,26 @@ pub fn eval_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx) -> bool {
     }
 }
 
-/// Evaluates a Maloya event expression against `ctx` (over the snapshot window).
+/// Evaluates a Maloya event expression against `ctx` (over the snapshot window). "Fires at the
+/// current tick" (the last snapshot) - the operators derive from Allen's interval algebra.
 pub fn eval_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
     match e {
         EventExpr::Becomes(state) => eval_becomes(state, ctx),
         EventExpr::Occurs { event, state } => eval_occurs(event, state, ctx),
+        EventExpr::OccursState {
+            first,
+            second,
+            bound,
+        } => eval_occurs_state(first, second, *bound, ctx),
+        EventExpr::During { event, state } => eval_during(event, state, ctx),
+        EventExpr::Precedes { first, then, bound } => eval_precedes(first, then, *bound, ctx),
+        EventExpr::Overlapping {
+            first,
+            second,
+            bound,
+        } => eval_overlapping(first, second, *bound, ctx),
+        EventExpr::Or(items) => items.iter().any(|e| eval_event(e, ctx)),
+        EventExpr::And(items) => eval_and(items, ctx),
     }
 }
 
@@ -245,9 +260,66 @@ impl EvalCtx for PrefixCtx<'_> {
     }
 }
 
-/// Evaluates a STATE as-of tick `t` of window `w` (see [`PrefixCtx`]): does its level condition hold?
+/// Evaluates a STATE as-of tick `t` of window `w` (see [`PrefixCtx`]): its level condition holds
+/// AND (if a duration filter is set) its current run satisfies the filter (`for at least t` = run
+/// length >= t; `less than t` = run length < t). Run length is measured from snapshot `seconds`.
 fn eval_state_at(s: &StateExpr<Resolved>, w: &[Snapshot], t: usize, parent: &dyn EvalCtx) -> bool {
-    eval_condition(&s.cond, &PrefixCtx { w, t, parent })
+    if !eval_condition(&s.cond, &PrefixCtx { w, t, parent }) {
+        return false;
+    }
+    match s.duration {
+        None => true,
+        Some(Duration::AtLeast(secs)) => cond_run_secs(&s.cond, w, t, parent) >= secs as i64,
+        Some(Duration::LessThan(secs)) => cond_run_secs(&s.cond, w, t, parent) < secs as i64,
+    }
+}
+
+/// The length in seconds of the contiguous run of `cond` (the raw level, ignoring any duration
+/// filter) ending at tick `t`: `seconds[t] - seconds[run_start]`. Assumes `cond` holds at `t`.
+fn cond_run_secs(
+    cond: &Condition<Resolved>,
+    w: &[Snapshot],
+    t: usize,
+    parent: &dyn EvalCtx,
+) -> i64 {
+    let mut start = t;
+    while start > 0
+        && eval_condition(
+            cond,
+            &PrefixCtx {
+                w,
+                t: start - 1,
+                parent,
+            },
+        )
+    {
+        start -= 1;
+    }
+    w[t].seconds - w[start].seconds
+}
+
+/// The start index of the contiguous run of state `s` (with its filter) ending at `t`. Assumes `s`
+/// holds at `t`.
+fn state_run_start(
+    s: &StateExpr<Resolved>,
+    w: &[Snapshot],
+    t: usize,
+    parent: &dyn EvalCtx,
+) -> usize {
+    let mut start = t;
+    while start > 0 && eval_state_at(s, w, start - 1, parent) {
+        start -= 1;
+    }
+    start
+}
+
+/// Does `dur_secs` satisfy an optional bound? `Within(t)` = `<= t`; `AtLeast(t)` = `>= t`.
+fn bound_ok(bound: Option<Bound>, dur_secs: i64) -> bool {
+    match bound {
+        None => true,
+        Some(Bound::Within(t)) => dur_secs <= t as i64,
+        Some(Bound::AtLeast(t)) => dur_secs >= t as i64,
+    }
 }
 
 /// Evaluates an EVENT as-of tick `t` of window `w`: does it fire at that tick?
@@ -294,6 +366,120 @@ fn eval_occurs(
         }
     }
     true
+}
+
+/// `event during state` (`During`): fires EACH tick `event` fires while `state` holds (no "first"
+/// restriction, unlike `Occurs`).
+fn eval_during(
+    event: &EventExpr<Resolved>,
+    state: &StateExpr<Resolved>,
+    ctx: &dyn EvalCtx,
+) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    eval_state_at(state, w, now, ctx) && eval_event_at(event, w, now, ctx)
+}
+
+/// `first occurs while second` with two STATES (`Occurs(s1, s2)`): the FIRST tick of the current
+/// mutual-overlap run at which the bound is met. Bound applies to the overlap length so far
+/// (`for t` = fire once it reaches t; `within t` = fire at onset while <= t; none = onset).
+fn eval_occurs_state(
+    first: &StateExpr<Resolved>,
+    second: &StateExpr<Resolved>,
+    bound: Option<Bound>,
+    ctx: &dyn EvalCtx,
+) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    let both = |i: usize| eval_state_at(first, w, i, ctx) && eval_state_at(second, w, i, ctx);
+    if !both(now) {
+        return false;
+    }
+    // Onset of the current mutual-overlap run.
+    let mut start = now;
+    while start > 0 && both(start - 1) {
+        start -= 1;
+    }
+    let ok_at = |i: usize| bound_ok(bound, w[i].seconds - w[start].seconds);
+    // First tick of the run at which the bound holds.
+    ok_at(now) && !(now > start && (start..now).any(ok_at))
+}
+
+/// `first overlapping second` (`Overlapping`): fires when `first` ENDS while `second` still holds,
+/// `second` having started strictly after `first`. Optional bound on the overlap length.
+fn eval_overlapping(
+    first: &StateExpr<Resolved>,
+    second: &StateExpr<Resolved>,
+    bound: Option<Bound>,
+    ctx: &dyn EvalCtx,
+) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    // `first` just ended (held at now-1, not at now) and `second` holds now.
+    if now == 0
+        || eval_state_at(first, w, now, ctx)
+        || !eval_state_at(first, w, now - 1, ctx)
+        || !eval_state_at(second, w, now, ctx)
+    {
+        return false;
+    }
+    let t1 = state_run_start(first, w, now - 1, ctx); // first ran [t1, now-1]
+    let t2 = state_run_start(second, w, now, ctx); // second runs [t2, now]
+    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
+    if t2 <= t1 {
+        return false;
+    }
+    // Overlap = [t2, now-1]; its length in seconds.
+    bound_ok(bound, w[now - 1].seconds - w[t2].seconds)
+}
+
+/// `first precedes then` (`Precedes`): `then` fires now and the most recent earlier firing of
+/// either event was a `first` (immediate precedence). Optional bound on the gap.
+fn eval_precedes(
+    first: &EventExpr<Resolved>,
+    then: &EventExpr<Resolved>,
+    bound: Option<Bound>,
+    ctx: &dyn EvalCtx,
+) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    if !eval_event_at(then, w, now, ctx) {
+        return false;
+    }
+    let mut i = now;
+    while i > 0 {
+        i -= 1;
+        let f1 = eval_event_at(first, w, i, ctx);
+        let f2 = eval_event_at(then, w, i, ctx);
+        if f1 || f2 {
+            // Most recent earlier firing: it must be `first` for immediate precedence.
+            return f1 && bound_ok(bound, w[now].seconds - w[i].seconds);
+        }
+    }
+    false // no earlier event: nothing preceded
+}
+
+/// `{ e1 and ... and en }` (`And`): fires the first tick at which every sub-event has fired at
+/// least once within the retained window.
+fn eval_and(items: &[EventExpr<Resolved>], ctx: &dyn EvalCtx) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    let all_fired_by = |upto: usize| {
+        items
+            .iter()
+            .all(|e| (0..=upto).any(|k| eval_event_at(e, w, k, ctx)))
+    };
+    all_fired_by(now) && (now == 0 || !all_fired_by(now - 1))
 }
 
 fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
@@ -498,6 +684,167 @@ mod tests {
         assert_eq!(p.evaluate(&ctx).bonus, 0.0);
         ctx.drift = true;
         assert_eq!(p.evaluate(&ctx).bonus, 2.0);
+    }
+
+    /// A snapshot with an explicit timestamp and markers `a`, `b`, `c`.
+    fn snap_s(sec: i64, a: f64, b: f64, c: f64) -> Snapshot {
+        Snapshot {
+            seconds: sec,
+            markers: vec![a, b, c],
+            drift_rising: false,
+        }
+    }
+    fn win(window: Vec<Snapshot>) -> Toy {
+        Toy {
+            window,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn during_fires_every_time_not_just_first() {
+        let p = pack(
+            "rule d:\n when becomes b high during a high\n then add 4 points\n because \"x\"\n",
+        );
+        // a holds throughout; b edges at tick 1 and again at tick 3 -> During fires on the SECOND
+        // edge too (Occurs would not).
+        let ctx = win(vec![
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 4.0);
+        // a not holding now -> no fire even though b edges.
+        let ctx = win(vec![snap3(0.9, 0.0, 0.0), snap3(0.1, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn occurs_of_two_states_fires_at_overlap_onset() {
+        let p =
+            pack("rule o:\n when a high occurs while b high\n then add 3 points\n because \"x\"\n");
+        // Onset of the mutual overlap (a already held, b just joined).
+        let ctx = win(vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 3.0);
+        // Already overlapping at the previous tick -> not the onset.
+        let ctx = win(vec![
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.9, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn occurs_of_two_states_with_min_overlap_bound() {
+        let p = pack(
+            "rule o:\n when a high occurs for 2 seconds while b high\n then add 3 points\n because \"x\"\n",
+        );
+        // Overlap begins at 1 s; fires only once it has lasted >= 2 s (i.e. at 3 s).
+        let full = vec![
+            snap_s(0, 0.9, 0.0, 0.0),
+            snap_s(1, 0.9, 0.9, 0.0),
+            snap_s(2, 0.9, 0.9, 0.0),
+            snap_s(3, 0.9, 0.9, 0.0),
+        ];
+        assert_eq!(p.evaluate(&win(full.clone())).bonus, 3.0); // now = 3 s, overlap 2 s
+        assert_eq!(p.evaluate(&win(full[..3].to_vec())).bonus, 0.0); // now = 2 s, overlap 1 s
+    }
+
+    #[test]
+    fn overlapping_fires_when_first_ends_inside_second() {
+        let p =
+            pack("rule ov:\n when a high overlapping b high\n then add 5 points\n because \"x\"\n");
+        // a runs [0,1], b runs [1,2]: b started after a, a ends while b still holds -> fires at 2.
+        let ctx = win(vec![
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.0, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 5.0);
+        // b started with a (not strictly after) -> not an "overlaps" relation.
+        let ctx = win(vec![
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.0, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn precedes_immediate_with_gap_bound() {
+        let p = pack(
+            "rule pr:\n when becomes a high precedes within 5 seconds becomes b high\n then add 6 points\n because \"x\"\n",
+        );
+        // a edges at 1 s, b edges at 3 s: immediate, gap 2 s <= 5 s -> fires.
+        let ctx = win(vec![
+            snap_s(0, 0.0, 0.0, 0.0),
+            snap_s(1, 0.9, 0.0, 0.0),
+            snap_s(3, 0.0, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 6.0);
+        // Same order but b edges at 10 s: gap 9 s > 5 s -> the bound fails.
+        let ctx = win(vec![
+            snap_s(0, 0.0, 0.0, 0.0),
+            snap_s(1, 0.9, 0.0, 0.0),
+            snap_s(10, 0.0, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn state_duration_filter_gates_a_during() {
+        let p = pack(
+            "rule dur:\n when becomes b high during a high for at least 2 seconds\n then add 7 points\n because \"x\"\n",
+        );
+        // a has held 3 s when b edges -> the filtered state holds -> fires.
+        let ctx = win(vec![
+            snap_s(0, 0.9, 0.0, 0.0),
+            snap_s(1, 0.9, 0.0, 0.0),
+            snap_s(3, 0.9, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 7.0);
+        // a has held only 1 s -> the filtered state does NOT hold yet -> no fire.
+        let ctx = win(vec![snap_s(0, 0.9, 0.0, 0.0), snap_s(1, 0.9, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn or_fires_on_any_and_and_on_completion() {
+        let or = pack(
+            "rule o:\n when { becomes a high or becomes b high }\n then add 1 points\n because \"x\"\n",
+        );
+        assert_eq!(
+            or.evaluate(&win(vec![snap3(0.0, 0.0, 0.0), snap3(0.9, 0.0, 0.0)]))
+                .bonus,
+            1.0 // a edges now
+        );
+        assert_eq!(
+            or.evaluate(&win(vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.0, 0.0)]))
+                .bonus,
+            0.0 // no edge now
+        );
+
+        let and = pack(
+            "rule a:\n when { becomes a high and becomes b high }\n then add 2 points\n because \"x\"\n",
+        );
+        // a edges at tick 1, b at tick 2: And completes (and fires) at tick 2.
+        assert_eq!(
+            and.evaluate(&win(vec![
+                snap3(0.0, 0.0, 0.0),
+                snap3(0.9, 0.0, 0.0),
+                snap3(0.9, 0.9, 0.0),
+            ]))
+            .bonus,
+            2.0
+        );
+        // Only a has edged so far -> not complete.
+        assert_eq!(
+            and.evaluate(&win(vec![snap3(0.0, 0.0, 0.0), snap3(0.9, 0.0, 0.0)]))
+                .bonus,
+            0.0
+        );
     }
 
     /// A snapshot with markers `a`, `b`, `c` (indices 0, 1, 2).

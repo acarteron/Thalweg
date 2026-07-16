@@ -86,13 +86,32 @@ pub enum Condition<N: Names> {
     Pred(Predicate<N>),
 }
 
+/// A duration filter on a STATE (`is v for at least t` / `is v less than t`): the state is only
+/// considered to hold once its current run has lasted >= t (`AtLeast`), or while it is still < t
+/// (`LessThan`). Seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Duration {
+    AtLeast(u32),
+    LessThan(u32),
+}
+
+/// An optional temporal BOUND on a composite operator, in seconds. `Within` caps the composition's
+/// span at <= t (`within t`); `AtLeast` requires >= t (`by t` for precedes, `for t` for
+/// overlapping / occurs). What "span" means is per operator (gap for precedes, overlap length for
+/// overlapping / occurs-of-two-states).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Within(u32),
+    AtLeast(u32),
+}
+
 /// A STATE expression (Maloya `is`): something that HOLDS over an interval. In this core a state
 /// reuses the existing scalar/boolean [`Condition`] as its level language, so the classic packs are
-/// unaffected and the temporal layer sits on top. Duration filters (`for at least t` / `less than
-/// t`) are added by a later phase.
+/// unaffected and the temporal layer sits on top. `duration` is an optional run-length filter.
 #[derive(Clone, Debug)]
 pub struct StateExpr<N: Names> {
     pub cond: Condition<N>,
+    pub duration: Option<Duration>,
 }
 
 /// An EVENT expression (Maloya event): something that fires at an INSTANT. Either the rising edge of
@@ -104,12 +123,45 @@ pub enum EventExpr<N: Names> {
     /// `becomes <state>`: true only on the tick the state goes false (previous tick) -> true
     /// (current tick). Turns a STATE (a persisting level) into an EVENT (an instant).
     Becomes(StateExpr<N>),
-    /// `<event> occurs while <state>` (the Maloya `Occurs(e, s)` operator): fires on the FIRST tick,
-    /// within the current contiguous run of `state`, at which `event` fires.
+    /// `<event> occurs while <state>` (`Occurs(e, s)`): fires on the FIRST tick, within the current
+    /// contiguous run of `state`, at which `event` fires.
     Occurs {
         event: Box<EventExpr<N>>,
         state: StateExpr<N>,
     },
+    /// `<state> occurs while <state>` (`Occurs(s, s)`): the FIRST partial superposition of the two
+    /// state runs (whichever starts second, during the other). Optional bound on the overlap length.
+    OccursState {
+        first: StateExpr<N>,
+        second: StateExpr<N>,
+        bound: Option<Bound>,
+    },
+    /// `<event> during <state>` (`During`): fires EACH time `event` fires while `state` holds
+    /// (unlike `Occurs(e, s)`, which fires only the first time per run).
+    During {
+        event: Box<EventExpr<N>>,
+        state: StateExpr<N>,
+    },
+    /// `<event> precedes <event>` (`Precedes`): `first` immediately precedes `then` (no occurrence
+    /// of either between them). Optional bound on the gap (`within t` = gap <= t; `by t` = >= t).
+    Precedes {
+        first: Box<EventExpr<N>>,
+        then: Box<EventExpr<N>>,
+        bound: Option<Bound>,
+    },
+    /// `<state> overlapping <state>` (`Overlapping`): `first` starts, then `second` starts while
+    /// `first` still holds, then `first` ends while `second` still holds. Fires when `first` ends.
+    /// Optional bound on the overlap length (`within t` = <= t; `for t` = >= t).
+    Overlapping {
+        first: StateExpr<N>,
+        second: StateExpr<N>,
+        bound: Option<Bound>,
+    },
+    /// `{ <event> or ... or <event> }`: fires when any sub-event fires.
+    Or(Vec<EventExpr<N>>),
+    /// `{ <event> and ... and <event> }`: fires the first tick at which every sub-event has fired
+    /// at least once (within the retained window).
+    And(Vec<EventExpr<N>>),
 }
 
 /// What a rule's `when` is: a LEVEL trigger (fires WHILE a condition holds - the classic behaviour,

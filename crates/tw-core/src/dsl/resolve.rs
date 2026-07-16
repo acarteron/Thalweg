@@ -178,12 +178,43 @@ fn resolve_event(
     reg: &dyn IndicatorRegistry,
     groups: &HashMap<String, Vec<usize>>,
 ) -> Result<EventExpr<Resolved>, CompileError> {
+    let ev = |e: &EventExpr<Parsed>| resolve_event(e, reg, groups);
+    let st = |s: &StateExpr<Parsed>| resolve_state(s, reg, groups);
     Ok(match e {
-        EventExpr::Becomes(s) => EventExpr::Becomes(resolve_state(s, reg, groups)?),
+        EventExpr::Becomes(s) => EventExpr::Becomes(st(s)?),
         EventExpr::Occurs { event, state } => EventExpr::Occurs {
-            event: Box::new(resolve_event(event, reg, groups)?),
-            state: resolve_state(state, reg, groups)?,
+            event: Box::new(ev(event)?),
+            state: st(state)?,
         },
+        EventExpr::OccursState {
+            first,
+            second,
+            bound,
+        } => EventExpr::OccursState {
+            first: st(first)?,
+            second: st(second)?,
+            bound: *bound,
+        },
+        EventExpr::During { event, state } => EventExpr::During {
+            event: Box::new(ev(event)?),
+            state: st(state)?,
+        },
+        EventExpr::Precedes { first, then, bound } => EventExpr::Precedes {
+            first: Box::new(ev(first)?),
+            then: Box::new(ev(then)?),
+            bound: *bound,
+        },
+        EventExpr::Overlapping {
+            first,
+            second,
+            bound,
+        } => EventExpr::Overlapping {
+            first: st(first)?,
+            second: st(second)?,
+            bound: *bound,
+        },
+        EventExpr::Or(items) => EventExpr::Or(items.iter().map(&ev).collect::<Result<_, _>>()?),
+        EventExpr::And(items) => EventExpr::And(items.iter().map(&ev).collect::<Result<_, _>>()?),
     })
 }
 
@@ -194,6 +225,7 @@ fn resolve_state(
 ) -> Result<StateExpr<Resolved>, CompileError> {
     Ok(StateExpr {
         cond: resolve_condition(&s.cond, reg, groups)?,
+        duration: s.duration,
     })
 }
 
