@@ -5,7 +5,7 @@
 //! after a keyword still parses because the parser disambiguates by lookahead.
 
 use super::ast::*;
-use super::lexer::{lex, Tok, Token};
+use super::lexer::{Tok, Token, lex};
 
 /// A parse failure with the offending source line.
 #[derive(Clone, Debug)]
