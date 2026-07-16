@@ -4,8 +4,8 @@
 //! the literature (frequency, intensity, variability, trajectory).
 
 use crate::features::DailyFeatures;
-use tw_core::stats::{clamp01, last_k, mean, slope, std_dev};
 use std::collections::VecDeque;
+use tw_core::stats::{clamp01, last_k, mean, slope, std_dev};
 
 /// Active days of prior history an account needs before the baseline-relative indicators
 /// (Intensity, Variability) and the gated level indicators (Frequency, MultiProduct) are
@@ -418,7 +418,10 @@ mod tests {
             ..Default::default()
         });
         let imb = compute(&trapped).get(Indicator::DepositWithdrawalRatio);
-        assert!(imb > 0.9, "depositing without withdrawing must surface, got {imb}");
+        assert!(
+            imb > 0.9,
+            "depositing without withdrawing must surface, got {imb}"
+        );
 
         // Below the activity floor (one deposit, no withdrawal): noise, stays 0.
         let mut sparse: VecDeque<DailyFeatures> = VecDeque::new();

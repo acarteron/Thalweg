@@ -4,8 +4,8 @@
 //! so a high-spending card is not penalised for being a high-spending card.
 
 use crate::features::TxRecord;
-use tw_core::stats::{clamp01, mean, std_dev};
 use std::collections::VecDeque;
+use tw_core::stats::{clamp01, mean, std_dev};
 
 /// Window (seconds) for the short-term velocity / geo-velocity checks.
 const VELOCITY_WINDOW_S: i64 = 3600;

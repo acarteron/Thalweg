@@ -17,9 +17,19 @@ pub struct PageHinkley {
 
 impl PageHinkley {
     pub fn new() -> Self {
+        // Reference defaults, calibrated for large-magnitude series (e.g. daily net loss).
+        Self::with_params(0.5, 60.0)
+    }
+
+    /// Creates a detector with explicit sensitivity, for series whose scale differs from the
+    /// reference defaults. `delta` is the per-step slack the running mean is allowed before a
+    /// value counts as drift; `lambda` is the cumulative deviation that fires a change point.
+    /// Smaller `delta`/`lambda` make the detector more sensitive (fires on smaller, shorter
+    /// drifts) - appropriate for a bounded signal such as a `0..1` rate.
+    pub fn with_params(delta: f64, lambda: f64) -> Self {
         PageHinkley {
-            delta: 0.5,
-            lambda: 60.0,
+            delta,
+            lambda,
             mean: 0.0,
             cum: 0.0,
             min_cum: 0.0,

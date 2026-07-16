@@ -7,9 +7,9 @@
 //! The WASM boundary is deliberately one function (see docs/HANDOFF-wasm-dashboard.md). Resist
 //! exposing the engine itself to JS.
 
+use serde::{Deserialize, Serialize};
 use tw_core::Engine;
 use tw_gambling::{EventKind, Gambling, Money, PlayerEvent, SECONDS_PER_DAY};
-use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 /// One input day: a pre-aggregated `DailyActivity` (the player-export / public-dataset shape).

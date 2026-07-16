@@ -10,8 +10,8 @@
 //! implements them on its own `Assessment` / `State` (see `tw_gambling::eval`,
 //! `tw_fraud::eval`).
 
-use tw_core::{Domain, Engine, Event};
 use std::collections::{HashMap, HashSet};
+use tw_core::{Domain, Engine, Event};
 
 /// What the harness reads from a single emitted assessment.
 pub trait Outcome {
