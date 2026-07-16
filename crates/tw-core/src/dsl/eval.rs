@@ -77,7 +77,7 @@ pub struct SimpleRule {
 #[derive(Clone, Debug)]
 pub struct CompiledRule {
     pub id: String,
-    pub when: Condition<Resolved>,
+    pub when: Trigger<Resolved>,
     pub then: Effect,
     pub because: String,
 }
@@ -116,7 +116,10 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
     let mut compiled = Vec::new();
     for r in &prog.rules {
         match (&r.when, &r.then) {
-            (Condition::Pred(Predicate::Marker { marker, cmp }), Effect::Add(bonus)) => {
+            (
+                Trigger::Level(Condition::Pred(Predicate::Marker { marker, cmp })),
+                Effect::Add(bonus),
+            ) => {
                 simple.push(SimpleRule {
                     id: r.id.clone(),
                     marker: *marker,
@@ -158,7 +161,7 @@ impl CompiledPack {
             }
         }
         for r in &self.compiled {
-            if eval_condition(&r.when, ctx) {
+            if eval_trigger(&r.when, ctx) {
                 match &r.then {
                     Effect::Add(n) => bonus += n,
                     Effect::Dampen(f) => dampen *= f,
@@ -180,7 +183,24 @@ impl CompiledPack {
     }
 }
 
-/// Walks a resolved condition against `ctx`. Reads only already-computed values.
+/// Evaluates a rule's trigger: a level condition (fires WHILE it holds) or a Maloya event
+/// expression (fires on the INSTANT it fires).
+pub fn eval_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx) -> bool {
+    match t {
+        Trigger::Level(c) => eval_condition(c, ctx),
+        Trigger::Event(e) => eval_event(e, ctx),
+    }
+}
+
+/// Evaluates a Maloya event expression against `ctx` (over the snapshot window).
+pub fn eval_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
+    match e {
+        EventExpr::Becomes(state) => eval_becomes(state, ctx),
+        EventExpr::Occurs { event, state } => eval_occurs(event, state, ctx),
+    }
+}
+
+/// Walks a resolved (level) condition against `ctx`. Reads only already-computed values.
 pub fn eval_condition(c: &Condition<Resolved>, ctx: &dyn EvalCtx) -> bool {
     match c {
         Condition::All(v) => v.iter().all(|c| eval_condition(c, ctx)),
@@ -189,6 +209,87 @@ pub fn eval_condition(c: &Condition<Resolved>, ctx: &dyn EvalCtx) -> bool {
         Condition::Pred(p) => eval_predicate(p, ctx),
         Condition::Windowed { inner, span } => eval_windowed(inner, *span, ctx),
     }
+}
+
+/// A window-PREFIX view: evaluates a condition as-of tick `t`, so temporal sub-conditions
+/// ([`Condition::Windowed`], [`Condition::Becomes`], [`Condition::Occurs`]) see only the history
+/// up to that tick (`w[..=t]`) and read markers/drift from `w[t]`. This is what lets `becomes` and
+/// `occurs` be evaluated at an ARBITRARY past tick of the run, not just "now".
+struct PrefixCtx<'a> {
+    w: &'a [Snapshot],
+    t: usize,
+    parent: &'a dyn EvalCtx,
+}
+
+impl EvalCtx for PrefixCtx<'_> {
+    fn marker(&self, idx: usize) -> f64 {
+        self.w[self.t].markers.get(idx).copied().unwrap_or(0.0)
+    }
+    fn drift_rising(&self) -> bool {
+        self.w[self.t].drift_rising
+    }
+    fn quantile(&self, idx: usize, q: f64) -> f64 {
+        self.parent.quantile(idx, q)
+    }
+    fn window(&self) -> &[Snapshot] {
+        &self.w[..=self.t]
+    }
+    fn now_seconds(&self) -> i64 {
+        self.w[self.t].seconds
+    }
+    fn score(&self) -> f64 {
+        self.parent.score()
+    }
+    fn score_quantile(&self, q: f64) -> f64 {
+        self.parent.score_quantile(q)
+    }
+}
+
+/// Evaluates a STATE as-of tick `t` of window `w` (see [`PrefixCtx`]): does its level condition hold?
+fn eval_state_at(s: &StateExpr<Resolved>, w: &[Snapshot], t: usize, parent: &dyn EvalCtx) -> bool {
+    eval_condition(&s.cond, &PrefixCtx { w, t, parent })
+}
+
+/// Evaluates an EVENT as-of tick `t` of window `w`: does it fire at that tick?
+fn eval_event_at(e: &EventExpr<Resolved>, w: &[Snapshot], t: usize, parent: &dyn EvalCtx) -> bool {
+    eval_event(e, &PrefixCtx { w, t, parent })
+}
+
+/// `becomes state`: the rising edge. True iff `state` holds at the current tick (the last snapshot)
+/// and did NOT hold at the previous tick. With a single snapshot (no predecessor) a holding `state`
+/// counts as an edge (undefined -> true). Empty window -> false. The window is most-recent-last, as
+/// the domain builds it (the current tick is its last entry, matching `eval_windowed`).
+fn eval_becomes(state: &StateExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    let holds_now = eval_state_at(state, w, now, ctx);
+    let holds_prev = now > 0 && eval_state_at(state, w, now - 1, ctx);
+    holds_now && !holds_prev
+}
+
+/// `event occurs while state`: fires on the FIRST tick, within the current contiguous run of
+/// `state`, at which `event` fires (cf. the thesis `Occurs(e, s)`). Requires: `state` holds now,
+/// `event` fires now, and `event` did NOT fire at any earlier tick of the current `state` run.
+fn eval_occurs(event: &EventExpr<Resolved>, state: &StateExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    if !eval_state_at(state, w, now, ctx) || !eval_event_at(event, w, now, ctx) {
+        return false;
+    }
+    // Walk back over the maximal run of `state` ending at `now`; if `event` already fired earlier
+    // in that run, `now` is not the first occurrence.
+    let mut i = now;
+    while i > 0 && eval_state_at(state, w, i - 1, ctx) {
+        i -= 1;
+        if eval_event_at(event, w, i, ctx) {
+            return false;
+        }
+    }
+    true
 }
 
 fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
@@ -389,5 +490,78 @@ mod tests {
         assert_eq!(p.evaluate(&ctx).bonus, 0.0);
         ctx.drift = true;
         assert_eq!(p.evaluate(&ctx).bonus, 2.0);
+    }
+
+    /// A snapshot with markers `a`, `b`, `c` (indices 0, 1, 2).
+    fn snap3(a: f64, b: f64, c: f64) -> Snapshot {
+        Snapshot {
+            seconds: 0,
+            markers: vec![a, b, c],
+            drift_rising: false,
+        }
+    }
+
+    #[test]
+    fn becomes_fires_only_on_the_rising_edge() {
+        let p = pack("rule e:\n when becomes a high\n then add 3 points\n because \"edge\"\n");
+        let mut ctx = Toy::default();
+        // low -> high: rising edge, fires.
+        ctx.window = vec![snap3(0.1, 0.0, 0.0), snap3(0.9, 0.0, 0.0)];
+        assert_eq!(p.evaluate(&ctx).bonus, 3.0);
+        // high -> high: no edge.
+        ctx.window = vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.0, 0.0)];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+        // low -> low: no edge.
+        ctx.window = vec![snap3(0.1, 0.0, 0.0), snap3(0.1, 0.0, 0.0)];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+        // first ever observation already high: undefined -> true counts as an edge.
+        ctx.window = vec![snap3(0.9, 0.0, 0.0)];
+        assert_eq!(p.evaluate(&ctx).bonus, 3.0);
+        // empty window: nothing to compare, no edge.
+        ctx.window = vec![];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn occurs_while_fires_on_the_first_event_of_the_state_run() {
+        // event = `becomes b high`, state = `a high`. (Cf. the tw-space "gunfire during search".)
+        let p = pack(
+            "rule o:\n when becomes b high occurs while a high\n then add 5 points\n because \"shot during search\"\n",
+        );
+        let mut ctx = Toy::default();
+
+        // a-high runs across three ticks; b rises (0->1) at the last tick: first occurrence -> fires.
+        ctx.window = vec![
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+        ];
+        assert_eq!(p.evaluate(&ctx).bonus, 5.0);
+
+        // b already rose earlier in the SAME a-run (tick1) then rises again (tick3): not the first.
+        ctx.window = vec![
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+        ];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+
+        // the earlier rise was in a PREVIOUS run (a fell in between): new run, fires again.
+        ctx.window = vec![
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.1, 0.0, 0.0),
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+        ];
+        assert_eq!(p.evaluate(&ctx).bonus, 5.0);
+
+        // state not holding now: no fire even though b rises.
+        ctx.window = vec![snap3(0.9, 0.0, 0.0), snap3(0.1, 0.9, 0.0)];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+
+        // event does not fire now (b steady high): no fire.
+        ctx.window = vec![snap3(0.9, 0.9, 0.0), snap3(0.9, 0.9, 0.0)];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
     }
 }

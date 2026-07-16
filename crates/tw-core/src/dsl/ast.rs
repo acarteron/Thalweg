@@ -46,11 +46,12 @@ pub struct Group {
     pub members: Vec<String>,
 }
 
-/// `rule <id>: when <condition> then <effect> because "<text>"`.
+/// `rule <id>: when <trigger> then <effect> because "<text>"`. `when` is a [`Trigger`]: a level
+/// condition (classic) or a Maloya event expression (temporal).
 #[derive(Clone, Debug)]
 pub struct Rule<N: Names> {
     pub id: String,
-    pub when: Condition<N>,
+    pub when: Trigger<N>,
     pub then: Effect,
     pub because: String,
 }
@@ -83,6 +84,42 @@ pub enum Condition<N: Names> {
         span: Span,
     },
     Pred(Predicate<N>),
+}
+
+/// A STATE expression (Maloya `is`): something that HOLDS over an interval. In this core a state
+/// reuses the existing scalar/boolean [`Condition`] as its level language, so the classic packs are
+/// unaffected and the temporal layer sits on top. Duration filters (`for at least t` / `less than
+/// t`) are added by a later phase.
+#[derive(Clone, Debug)]
+pub struct StateExpr<N: Names> {
+    pub cond: Condition<N>,
+}
+
+/// An EVENT expression (Maloya event): something that fires at an INSTANT. Either the rising edge of
+/// a state (`becomes <state>`) or the result of a temporal operator derived from Allen's interval
+/// algebra. Its sort is DISTINCT from [`StateExpr`] so ill-formed rules (an operator fed a state
+/// where it needs an event, or vice versa) are rejected at parse / resolve time, not silently.
+#[derive(Clone, Debug)]
+pub enum EventExpr<N: Names> {
+    /// `becomes <state>`: true only on the tick the state goes false (previous tick) -> true
+    /// (current tick). Turns a STATE (a persisting level) into an EVENT (an instant).
+    Becomes(StateExpr<N>),
+    /// `<event> occurs while <state>` (the Maloya `Occurs(e, s)` operator): fires on the FIRST tick,
+    /// within the current contiguous run of `state`, at which `event` fires.
+    Occurs {
+        event: Box<EventExpr<N>>,
+        state: StateExpr<N>,
+    },
+}
+
+/// What a rule's `when` is: a LEVEL trigger (fires WHILE a condition holds - the classic behaviour,
+/// used by the gambling/fraud packs) or an EVENT trigger (fires on the instant an event fires - the
+/// Maloya temporal layer). A pack that uses no temporal keyword yields only [`Trigger::Level`], so
+/// existing domains are unchanged.
+#[derive(Clone, Debug)]
+pub enum Trigger<N: Names> {
+    Level(Condition<N>),
+    Event(EventExpr<N>),
 }
 
 /// A window length. `hours`/`minutes` are lowered to [`Span::Seconds`] in the parser, so the

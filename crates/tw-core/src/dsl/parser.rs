@@ -190,7 +190,7 @@ impl Parser {
         let id = self.ident()?;
         self.expect_tok(Tok::Colon, ":")?;
         self.expect_word("when")?;
-        let when = self.condition()?;
+        let when = self.trigger()?;
         self.expect_word("then")?;
         let then = self.effect()?;
         self.expect_word("because")?;
@@ -271,6 +271,44 @@ impl Parser {
     }
 
     // ---- conditions ---------------------------------------------------------------------
+
+    /// A rule's `when`: a Maloya EVENT (starts with a temporal keyword) or a LEVEL condition. The
+    /// sorts are kept separate here: `occurs while` to the left of a level condition is rejected
+    /// (its left operand must be an event).
+    fn trigger(&mut self) -> Result<Trigger<Parsed>, ParseError> {
+        if self.at_word("becomes") {
+            return Ok(Trigger::Event(self.event()?));
+        }
+        let cond = self.condition()?;
+        if self.at_word("occurs") {
+            return self.err("the left of 'occurs while' must be an event, e.g. 'becomes <state>'");
+        }
+        Ok(Trigger::Level(cond))
+    }
+
+    /// An EVENT expression. Phase 1: `becomes <state>`, optionally continued by `occurs while
+    /// <state>` (the Maloya `Occurs`). Later phases add `precedes` / `during` / `overlapping`.
+    fn event(&mut self) -> Result<EventExpr<Parsed>, ParseError> {
+        self.expect_word("becomes")?;
+        let base = EventExpr::Becomes(self.state()?);
+        if self.eat_word("occurs") {
+            self.expect_word("while")?;
+            let state = self.state()?;
+            return Ok(EventExpr::Occurs {
+                event: Box::new(base),
+                state,
+            });
+        }
+        Ok(base)
+    }
+
+    /// A STATE expression. Phase 1: a level condition (duration filters `for at least` / `less
+    /// than` come in a later phase).
+    fn state(&mut self) -> Result<StateExpr<Parsed>, ParseError> {
+        Ok(StateExpr {
+            cond: self.condition()?,
+        })
+    }
 
     fn condition(&mut self) -> Result<Condition<Parsed>, ParseError> {
         self.disjunction()
@@ -450,7 +488,7 @@ mod tests {
         assert_eq!(r.then, Effect::Add(9.0));
         assert_eq!(r.because, "why");
         match &r.when {
-            Condition::Pred(Predicate::Marker { marker, cmp }) => {
+            Trigger::Level(Condition::Pred(Predicate::Marker { marker, cmp })) => {
                 assert_eq!(marker, "rapid-losses");
                 assert_eq!(*cmp, Comparator::Above(0.70));
             }
@@ -469,7 +507,7 @@ mod tests {
         assert_eq!(prog.groups[0].name, "level");
         assert_eq!(prog.rules.len(), 2);
         match &prog.rules[0].when {
-            Condition::All(items) => {
+            Trigger::Level(Condition::All(items)) => {
                 assert!(matches!(
                     items[0],
                     Condition::Windowed {
@@ -497,6 +535,37 @@ mod tests {
         let alert = prog.alert.unwrap();
         assert_eq!(alert.channels, vec!["drift", "exposure"]);
         assert!(alert.present_separately);
+    }
+
+    #[test]
+    fn parses_becomes_and_occurs_while() {
+        let prog = parse(
+            "rule realert:\n  when becomes shot high occurs while searching high\n  then add 5 points\n  because \"gunfire during search\"\n",
+        )
+        .unwrap();
+        match &prog.rules[0].when {
+            Trigger::Event(EventExpr::Occurs { event, state }) => {
+                match &**event {
+                    EventExpr::Becomes(inner) => {
+                        assert!(matches!(inner.cond, Condition::Pred(Predicate::Marker { .. })))
+                    }
+                    other => panic!("event should be a becomes: {other:?}"),
+                }
+                assert!(matches!(state.cond, Condition::Pred(Predicate::Marker { .. })));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// The left of `occurs while` must be an EVENT (`becomes ...`), not a level condition: the sort
+    /// check rejects it at parse time.
+    #[test]
+    fn occurs_while_rejects_a_level_left_operand() {
+        let e = parse(
+            "rule bad:\n  when searching high occurs while shot high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap_err();
+        assert!(e.msg.contains("must be an event"), "{}", e.msg);
     }
 
     #[test]
