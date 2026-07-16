@@ -227,6 +227,7 @@ pub fn eval_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
             bound,
         } => eval_occurs_state(first, second, *bound, ctx),
         EventExpr::During { event, state } => eval_during(event, state, ctx),
+        EventExpr::Absent { event, state } => eval_absent(event, state, ctx),
         EventExpr::Precedes { first, then, bound } => eval_precedes(first, then, *bound, ctx),
         EventExpr::Overlapping {
             first,
@@ -255,7 +256,11 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> String {
     match e {
         EventExpr::Becomes(s) => format!("becomes {}", render_state(s)),
         EventExpr::Occurs { event, state } => {
-            format!("{} occurs while {}", explain_event(event, ctx), render_state(state))
+            format!(
+                "{} occurs while {}",
+                explain_event(event, ctx),
+                render_state(state)
+            )
         }
         EventExpr::OccursState {
             first,
@@ -268,7 +273,18 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> String {
             render_state(second)
         ),
         EventExpr::During { event, state } => {
-            format!("{} during {}", explain_event(event, ctx), render_state(state))
+            format!(
+                "{} during {}",
+                explain_event(event, ctx),
+                render_state(state)
+            )
+        }
+        EventExpr::Absent { event, state } => {
+            format!(
+                "no {} during {}",
+                explain_event(event, ctx),
+                render_state(state)
+            )
         }
         EventExpr::Precedes { first, then, bound } => format!(
             "{} precedes{} {}",
@@ -310,11 +326,17 @@ fn render_condition(c: &Condition<Resolved>) -> String {
     match c {
         Condition::All(v) => format!(
             "({})",
-            v.iter().map(render_condition).collect::<Vec<_>>().join(" and ")
+            v.iter()
+                .map(render_condition)
+                .collect::<Vec<_>>()
+                .join(" and ")
         ),
         Condition::Any(v) => format!(
             "({})",
-            v.iter().map(render_condition).collect::<Vec<_>>().join(" or ")
+            v.iter()
+                .map(render_condition)
+                .collect::<Vec<_>>()
+                .join(" or ")
         ),
         Condition::Not(i) => format!("not {}", render_condition(i)),
         Condition::Windowed { inner, span } => {
@@ -420,14 +442,14 @@ fn eval_state_at(s: &StateExpr<Resolved>, w: &[Snapshot], t: usize, parent: &dyn
     }
 }
 
-/// The length in seconds of the contiguous run of `cond` (the raw level, ignoring any duration
-/// filter) ending at tick `t`: `seconds[t] - seconds[run_start]`. Assumes `cond` holds at `t`.
-fn cond_run_secs(
+/// The start index of the contiguous run of `cond` (the raw level, ignoring any duration filter)
+/// ending at tick `t`. Assumes `cond` holds at `t`.
+fn cond_run_start(
     cond: &Condition<Resolved>,
     w: &[Snapshot],
     t: usize,
     parent: &dyn EvalCtx,
-) -> i64 {
+) -> usize {
     let mut start = t;
     while start > 0
         && eval_condition(
@@ -441,7 +463,13 @@ fn cond_run_secs(
     {
         start -= 1;
     }
-    w[t].seconds - w[start].seconds
+    start
+}
+
+/// The length in seconds of the contiguous run of `cond` (the raw level, ignoring any duration
+/// filter) ending at tick `t`: `seconds[t] - seconds[run_start]`. Assumes `cond` holds at `t`.
+fn cond_run_secs(cond: &Condition<Resolved>, w: &[Snapshot], t: usize, parent: &dyn EvalCtx) -> i64 {
+    w[t].seconds - w[cond_run_start(cond, w, t, parent)].seconds
 }
 
 /// The start index of the contiguous run of state `s` (with its filter) ending at `t`. Assumes `s`
@@ -528,6 +556,34 @@ fn eval_during(
     eval_state_at(state, w, now, ctx) && eval_event_at(event, w, now, ctx)
 }
 
+/// `no event during state` (absence, the DUAL of `During`): fires while `state` holds (with its
+/// optional duration filter) and `event` fired at NO tick of `state`'s current run. Where `During`
+/// asks "did the event fire here while the state holds?", this asks "has the event stayed away for
+/// the whole run of the state so far?".
+///
+/// The absence is inspected over the state's RAW level run - `cond_run_start` walks back over the
+/// unfiltered `state.cond`, ignoring any duration filter - so `for at least N seconds` only gates
+/// WHEN the rule may fire (the state must have held that long) without shrinking the interval the
+/// event must be absent from. Fires on EVERY qualifying tick (like a level rule): absence is a
+/// durative property, and effects such as `dampen` are meant to hold for as long as it does.
+fn eval_absent(
+    event: &EventExpr<Resolved>,
+    state: &StateExpr<Resolved>,
+    ctx: &dyn EvalCtx,
+) -> bool {
+    let w = ctx.window();
+    let Some(now) = w.len().checked_sub(1) else {
+        return false;
+    };
+    // The (possibly duration-filtered) state gates whether we may fire at all.
+    if !eval_state_at(state, w, now, ctx) {
+        return false;
+    }
+    // Inspect the event over the whole raw run of the state's level, from its onset to now.
+    let start = cond_run_start(&state.cond, w, now, ctx);
+    !(start..=now).any(|i| eval_event_at(event, w, i, ctx))
+}
+
 /// `first occurs while second` with two STATES (`Occurs(s1, s2)`): the FIRST tick of the current
 /// mutual-overlap run at which the bound is met. Bound applies to the overlap length so far
 /// (`for t` = fire once it reaches t; `within t` = fire at onset while <= t; none = onset).
@@ -577,7 +633,7 @@ fn eval_overlapping(
     }
     let t1 = state_run_start(first, w, now - 1, ctx); // first ran [t1, now-1]
     let t2 = state_run_start(second, w, now, ctx); // second runs [t2, now]
-    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
+                                                   // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
     if t2 <= t1 {
         return false;
     }
@@ -1011,8 +1067,9 @@ mod tests {
     #[test]
     fn provenance_renders_the_operator_and_simple_marker() {
         // Compiled (temporal) rule: the witness renders the operator.
-        let d =
-            pack("rule d:\n when becomes b high during a high\n then add 4 points\n because \"x\"\n");
+        let d = pack(
+            "rule d:\n when becomes b high during a high\n then add 4 points\n because \"x\"\n",
+        );
         let ctx = win(vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.9, 0.0)]);
         let w = d.evaluate(&ctx).fired[0].witness.clone().unwrap();
         assert!(w.detail.contains("during"), "detail: {}", w.detail);
@@ -1102,5 +1159,69 @@ mod tests {
         // event does not fire now (b steady high): no fire.
         ctx.window = vec![snap3(0.9, 0.9, 0.0), snap3(0.9, 0.9, 0.0)];
         assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn absent_fires_when_the_event_never_occurs_in_the_bounded_state_run() {
+        // "b never edged while a has held for >= 2 s." (Cf. tw-space "no kill while under fire".)
+        let p = pack(
+            "rule s:\n when no becomes b high during a high for at least 2 seconds\n then add 5 points\n because \"suppressed\"\n",
+        );
+        // a holds from 0 s, b never rises; at 2 s the a-run has lasted 2 s with no b edge -> fires.
+        let full = vec![
+            snap_s(0, 0.9, 0.0, 0.0),
+            snap_s(1, 0.9, 0.0, 0.0),
+            snap_s(2, 0.9, 0.0, 0.0),
+        ];
+        assert_eq!(p.evaluate(&win(full.clone())).bonus, 5.0);
+        // Only 1 s of a so far: the duration filter gate is not met -> no fire.
+        assert_eq!(p.evaluate(&win(full[..2].to_vec())).bonus, 0.0);
+        // b DID edge inside the a-run (tick 1): absence broken over the whole run -> no fire,
+        // even though the gate (a held 2 s) is met and b is low again now.
+        let broken = vec![
+            snap_s(0, 0.9, 0.0, 0.0),
+            snap_s(1, 0.9, 0.9, 0.0),
+            snap_s(2, 0.9, 0.0, 0.0),
+        ];
+        assert_eq!(p.evaluate(&win(broken)).bonus, 0.0);
+    }
+
+    #[test]
+    fn absent_without_bound_holds_from_onset_until_the_event_occurs() {
+        let p = pack(
+            "rule s:\n when no becomes b high during a high\n then add 3 points\n because \"clean run\"\n",
+        );
+        // a holds, b has not edged in the run -> fires.
+        assert_eq!(
+            p.evaluate(&win(vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.0, 0.0)]))
+                .bonus,
+            3.0
+        );
+        // b edged earlier in the SAME a-run -> broken, no fire even though b is low now.
+        assert_eq!(
+            p.evaluate(&win(vec![
+                snap3(0.9, 0.0, 0.0),
+                snap3(0.9, 0.9, 0.0),
+                snap3(0.9, 0.0, 0.0),
+            ]))
+            .bonus,
+            0.0
+        );
+        // a not holding now: the gate fails, no fire.
+        assert_eq!(
+            p.evaluate(&win(vec![snap3(0.9, 0.0, 0.0), snap3(0.1, 0.0, 0.0)]))
+                .bonus,
+            0.0
+        );
+        // the b edge was in a PREVIOUS a-run (a fell in between): the current run is clean -> fires.
+        assert_eq!(
+            p.evaluate(&win(vec![
+                snap3(0.9, 0.9, 0.0),
+                snap3(0.1, 0.0, 0.0),
+                snap3(0.9, 0.0, 0.0),
+            ]))
+            .bonus,
+            3.0
+        );
     }
 }

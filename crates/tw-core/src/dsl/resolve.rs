@@ -199,6 +199,10 @@ fn resolve_event(
             event: Box::new(ev(event)?),
             state: st(state)?,
         },
+        EventExpr::Absent { event, state } => EventExpr::Absent {
+            event: Box::new(ev(event)?),
+            state: st(state)?,
+        },
         EventExpr::Precedes { first, then, bound } => EventExpr::Precedes {
             first: Box::new(ev(first)?),
             then: Box::new(ev(then)?),

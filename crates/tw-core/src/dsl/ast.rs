@@ -142,6 +142,16 @@ pub enum EventExpr<N: Names> {
         event: Box<EventExpr<N>>,
         state: StateExpr<N>,
     },
+    /// `no <event> during <state>` (absence, the DUAL of `During`): fires WHILE `state` holds (with
+    /// its optional duration filter) and `event` has fired at NO tick of `state`'s current run.
+    /// This is the one operator that reasons over the ABSENCE of an event across an interval - what
+    /// a level condition cannot express, since a marker staying low is absence of MAGNITUDE, not
+    /// absence of OCCURRENCE. The absence is checked over `state`'s RAW level run (from its onset),
+    /// so `for at least N seconds` gates WHEN it may fire without shrinking the inspected interval.
+    Absent {
+        event: Box<EventExpr<N>>,
+        state: StateExpr<N>,
+    },
     /// `<event> precedes <event>` (`Precedes`): `first` immediately precedes `then` (no occurrence
     /// of either between them). Optional bound on the gap (`within t` = gap <= t; `by t` = >= t).
     Precedes {
