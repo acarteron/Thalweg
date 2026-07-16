@@ -201,10 +201,11 @@ mod tests {
         let mut eng = Engine::new(Fraud::new());
         let mut flagged_ts: Option<i64> = None;
         for ev in synthetic::generate(Profile::Fraud) {
-            if let Some(a) = eng.ingest(ev) {
-                if a.level >= 2 && flagged_ts.is_none() {
-                    flagged_ts = Some(a.ts);
-                }
+            if let Some(a) = eng.ingest(ev)
+                && a.level >= 2
+                && flagged_ts.is_none()
+            {
+                flagged_ts = Some(a.ts);
             }
         }
         let label = eng
