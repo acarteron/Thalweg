@@ -90,11 +90,25 @@ pub struct CompiledPack {
     pub bonus_cap: f64,
 }
 
+/// WHY a rule fired, one level below the rule's `reason`: the matched operand/branch path and the
+/// tick it fired at. For a plain level rule this is the condition rendered; for the temporal layer
+/// it names the branch of an `or`/`and` that fired and the operator structure. Built on demand,
+/// only for rules that fired, so the evaluation fast path is untouched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Witness {
+    /// A compact render of the matched (sub-)expression, e.g. `or#1(becomes m1>=0.35)`.
+    pub detail: String,
+    /// The current tick's timestamp (seconds), or `None` if the domain keeps no window.
+    pub at_seconds: Option<i64>,
+}
+
 /// A fired rule's contribution (for explanation/provenance).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fired {
     pub id: String,
     pub reason: String,
+    /// Sub-rule provenance: which operand/branch matched, and when. See [`Witness`].
+    pub witness: Option<Witness>,
 }
 
 /// The combined effect of a pack on one tick.
@@ -151,12 +165,17 @@ impl CompiledPack {
         let mut fired = Vec::new();
         let mut flags = Vec::new();
 
+        let at = ctx.window().last().map(|s| s.seconds);
         for r in &self.simple {
             if ctx.marker(r.marker) >= r.threshold {
                 bonus += r.bonus;
                 fired.push(Fired {
                     id: r.id.clone(),
                     reason: r.reason.clone(),
+                    witness: Some(Witness {
+                        detail: format!("m{} >= {:.2}", r.marker, r.threshold),
+                        at_seconds: at,
+                    }),
                 });
             }
         }
@@ -170,6 +189,10 @@ impl CompiledPack {
                 fired.push(Fired {
                     id: r.id.clone(),
                     reason: r.because.clone(),
+                    witness: Some(Witness {
+                        detail: explain_trigger(&r.when, ctx),
+                        at_seconds: at,
+                    }),
                 });
             }
         }
@@ -212,6 +235,129 @@ pub fn eval_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
         } => eval_overlapping(first, second, *bound, ctx),
         EventExpr::Or(items) => items.iter().any(|e| eval_event(e, ctx)),
         EventExpr::And(items) => eval_and(items, ctx),
+    }
+}
+
+// ---- provenance -----------------------------------------------------------------------------
+// Rendered only for rules that FIRED (see `evaluate`), so it never slows the boolean path. It is a
+// structural render of the matched (sub-)expression, PLUS - for `or`/`and` - the branch that fired
+// (chosen via `eval_event`). Leaves use marker INDICES (no name table at eval time); the rule's
+// `id`/`reason` supply the human meaning, the witness supplies the WHERE.
+
+fn explain_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx) -> String {
+    match t {
+        Trigger::Level(c) => render_condition(c),
+        Trigger::Event(e) => explain_event(e, ctx),
+    }
+}
+
+fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> String {
+    match e {
+        EventExpr::Becomes(s) => format!("becomes {}", render_state(s)),
+        EventExpr::Occurs { event, state } => {
+            format!("{} occurs while {}", explain_event(event, ctx), render_state(state))
+        }
+        EventExpr::OccursState {
+            first,
+            second,
+            bound,
+        } => format!(
+            "{} occurs{} while {}",
+            render_state(first),
+            bound_suffix(*bound),
+            render_state(second)
+        ),
+        EventExpr::During { event, state } => {
+            format!("{} during {}", explain_event(event, ctx), render_state(state))
+        }
+        EventExpr::Precedes { first, then, bound } => format!(
+            "{} precedes{} {}",
+            explain_event(first, ctx),
+            bound_suffix(*bound),
+            explain_event(then, ctx)
+        ),
+        EventExpr::Overlapping {
+            first,
+            second,
+            bound,
+        } => format!(
+            "{} overlapping{} {}",
+            render_state(first),
+            bound_suffix(*bound),
+            render_state(second)
+        ),
+        EventExpr::Or(items) => match items.iter().position(|x| eval_event(x, ctx)) {
+            Some(i) => format!("or#{i}({})", explain_event(&items[i], ctx)),
+            None => "or(no branch fired)".to_string(),
+        },
+        EventExpr::And(items) => match items.iter().position(|x| eval_event(x, ctx)) {
+            Some(i) => format!("and[completed by #{i}: {}]", explain_event(&items[i], ctx)),
+            None => "and(incomplete)".to_string(),
+        },
+    }
+}
+
+fn render_state(s: &StateExpr<Resolved>) -> String {
+    let base = render_condition(&s.cond);
+    match s.duration {
+        None => base,
+        Some(Duration::AtLeast(t)) => format!("{base} for>={t}s"),
+        Some(Duration::LessThan(t)) => format!("{base} for<{t}s"),
+    }
+}
+
+fn render_condition(c: &Condition<Resolved>) -> String {
+    match c {
+        Condition::All(v) => format!(
+            "({})",
+            v.iter().map(render_condition).collect::<Vec<_>>().join(" and ")
+        ),
+        Condition::Any(v) => format!(
+            "({})",
+            v.iter().map(render_condition).collect::<Vec<_>>().join(" or ")
+        ),
+        Condition::Not(i) => format!("not {}", render_condition(i)),
+        Condition::Windowed { inner, span } => {
+            format!("{} over {}", render_condition(inner), render_span(*span))
+        }
+        Condition::Pred(p) => render_pred(p),
+    }
+}
+
+fn render_pred(p: &Predicate<Resolved>) -> String {
+    match p {
+        Predicate::Marker { marker, cmp } => format!("m{marker}{}", render_cmp(*cmp)),
+        Predicate::AnyHigh(v) => format!("any{v:?}>=0.35"),
+        Predicate::AllHigh(v) => format!("all{v:?}>=0.35"),
+        Predicate::NoneHigh(v) => format!("none{v:?}<0.35"),
+        Predicate::DriftRising => "drift-rising".to_string(),
+        Predicate::AbovePopQuantile { marker, q } => format!("m{marker}>quantile{q}"),
+        Predicate::ScoreAtLeast(t) => format!("score>={t}"),
+        Predicate::ScoreAbovePopQuantile(q) => format!("score>quantile{q}"),
+    }
+}
+
+fn render_cmp(c: Comparator) -> String {
+    match c {
+        Comparator::High => ">=0.35".to_string(),
+        Comparator::Strong => ">=0.70".to_string(),
+        Comparator::Above(t) => format!(">={t}"),
+    }
+}
+
+fn render_span(s: Span) -> String {
+    match s {
+        Span::Events(n) => format!("{n} events"),
+        Span::Days(n) => format!("{n} days"),
+        Span::Seconds(n) => format!("{n}s"),
+    }
+}
+
+fn bound_suffix(b: Option<Bound>) -> String {
+    match b {
+        None => String::new(),
+        Some(Bound::Within(t)) => format!(" within {t}s"),
+        Some(Bound::AtLeast(t)) => format!(" >={t}s"),
     }
 }
 
@@ -845,6 +991,41 @@ mod tests {
                 .bonus,
             0.0
         );
+    }
+
+    #[test]
+    fn provenance_names_the_matched_branch_and_time() {
+        let p = pack(
+            "rule o:\n when { becomes a high or becomes b high }\n then add 1 points\n because \"x\"\n",
+        );
+        // b edges at t = 5 s (a does not) -> the witness points to branch #1, at 5 s.
+        let ctx = win(vec![snap_s(0, 0.0, 0.0, 0.0), snap_s(5, 0.0, 0.9, 0.0)]);
+        let out = p.evaluate(&ctx);
+        assert_eq!(out.fired.len(), 1);
+        let w = out.fired[0].witness.as_ref().expect("a witness");
+        assert!(w.detail.contains("or#1"), "detail: {}", w.detail);
+        assert!(w.detail.contains("becomes"), "detail: {}", w.detail);
+        assert_eq!(w.at_seconds, Some(5));
+    }
+
+    #[test]
+    fn provenance_renders_the_operator_and_simple_marker() {
+        // Compiled (temporal) rule: the witness renders the operator.
+        let d =
+            pack("rule d:\n when becomes b high during a high\n then add 4 points\n because \"x\"\n");
+        let ctx = win(vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.9, 0.0)]);
+        let w = d.evaluate(&ctx).fired[0].witness.clone().unwrap();
+        assert!(w.detail.contains("during"), "detail: {}", w.detail);
+
+        // Simple (fast-path) rule: the witness names the marker and threshold. (A simple rule reads
+        // `ctx.marker`, not the window, so set the markers directly.)
+        let s = pack("rule s:\n when a above 0.7\n then add 9 points\n because \"x\"\n");
+        let ctx = Toy {
+            markers: vec![0.9, 0.0, 0.0],
+            ..Default::default()
+        };
+        let w = s.evaluate(&ctx).fired[0].witness.clone().unwrap();
+        assert!(w.detail.contains("m0 >= 0.70"), "detail: {}", w.detail);
     }
 
     /// A snapshot with markers `a`, `b`, `c` (indices 0, 1, 2).
