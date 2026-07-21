@@ -177,7 +177,12 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
 
 impl CompiledPack {
     /// Evaluates the pack against `ctx`, applying the effect-composition order documented above.
-    pub fn evaluate(&self, ctx: &dyn EvalCtx) -> Outcome {
+    ///
+    /// Generic over the context type (O2): monomorphised per concrete `C`, so the fast-path
+    /// `ctx.marker(...)` is a static, inlinable call rather than a virtual one through `&dyn`. The
+    /// compiled/temporal tail still coerces to `&dyn EvalCtx` for the tree-walker (its cost is the
+    /// walk, not the dispatch). `explain` stays `&dyn` - it is the cold, provenance-on-demand path.
+    pub fn evaluate<C: EvalCtx>(&self, ctx: &C) -> Outcome {
         let mut bonus = 0.0;
         let mut dampen = 1.0;
         let mut fired = Vec::new();
