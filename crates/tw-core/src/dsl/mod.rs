@@ -27,7 +27,8 @@ pub use ast::{
     Trigger,
 };
 pub use eval::{
-    CompiledPack, CompiledRule, EvalCtx, Fired, Outcome, SimpleRule, Snapshot, Witness, compile,
+    CompiledPack, CompiledRule, EvalCtx, Explanation, Fired, Outcome, RuleRef, SimpleRule,
+    Snapshot, Witness, compile,
 };
 pub use parser::{ParseError, parse};
 pub use resolve::{CompileError, IndicatorRegistry, resolve};
