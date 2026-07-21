@@ -92,8 +92,9 @@ pub struct CompiledPack {
 
 /// WHY a rule fired, one level below the rule's `reason`: the matched operand/branch path and the
 /// tick it fired at. For a plain level rule this is the condition rendered; for the temporal layer
-/// it names the branch of an `or`/`and` that fired and the operator structure. Built on demand,
-/// only for rules that fired, so the evaluation fast path is untouched.
+/// it names the branch of an `or`/`and` that fired and the operator structure. Rebuilt on demand by
+/// [`CompiledPack::explain`], only when a caller actually wants provenance, so evaluation never
+/// renders it (O1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Witness {
     /// A compact render of the matched (sub-)expression, e.g. `or#1(becomes m1>=0.35)`.
@@ -102,13 +103,29 @@ pub struct Witness {
     pub at_seconds: Option<i64>,
 }
 
-/// A fired rule's contribution (for explanation/provenance).
-#[derive(Clone, Debug, PartialEq)]
+/// Identifies which rule of a [`CompiledPack`] fired: an index into `simple` or `compiled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleRef {
+    Simple(usize),
+    Compiled(usize),
+}
+
+/// A fired rule, recorded as just its [`RuleRef`] - no owned strings, so recording it costs no
+/// allocation (O1). The human-facing provenance (id, reason, witness) is rebuilt on demand via
+/// [`CompiledPack::explain`]; a run that never asks for an explanation pays nothing beyond pushing
+/// this index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fired {
-    pub id: String,
-    pub reason: String,
-    /// Sub-rule provenance: which operand/branch matched, and when. See [`Witness`].
-    pub witness: Option<Witness>,
+    pub rule: RuleRef,
+}
+
+/// The materialised provenance of a fired rule: its id and reason (borrowed from the pack) plus its
+/// [`Witness`] (rendered on demand). Produced by [`CompiledPack::explain`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Explanation<'a> {
+    pub id: &'a str,
+    pub reason: &'a str,
+    pub witness: Witness,
 }
 
 /// The combined effect of a pack on one tick.
@@ -118,7 +135,8 @@ pub struct Outcome {
     pub bonus: f64,
     /// The product of all fired `Dampen` factors (1.0 if none fired).
     pub dampen: f64,
-    /// Every rule that fired (simple and compiled), in declaration order.
+    /// Every rule that fired (simple then compiled, in declaration order), by reference. Turn a
+    /// [`Fired`] into human-facing provenance with [`CompiledPack::explain`].
     pub fired: Vec<Fired>,
     /// Channel/label names from fired `flag` effects.
     pub flags: Vec<String>,
@@ -165,21 +183,17 @@ impl CompiledPack {
         let mut fired = Vec::new();
         let mut flags = Vec::new();
 
-        let at = ctx.window().last().map(|s| s.seconds);
-        for r in &self.simple {
+        // Fast path: record only the rule index on a match - no per-fire string/format! (O1). The
+        // id/reason/witness are rebuilt on demand by `explain`.
+        for (i, r) in self.simple.iter().enumerate() {
             if ctx.marker(r.marker) >= r.threshold {
                 bonus += r.bonus;
                 fired.push(Fired {
-                    id: r.id.clone(),
-                    reason: r.reason.clone(),
-                    witness: Some(Witness {
-                        detail: format!("m{} >= {:.2}", r.marker, r.threshold),
-                        at_seconds: at,
-                    }),
+                    rule: RuleRef::Simple(i),
                 });
             }
         }
-        for r in &self.compiled {
+        for (i, r) in self.compiled.iter().enumerate() {
             if eval_trigger(&r.when, ctx) {
                 match &r.then {
                     Effect::Add(n) => bonus += n,
@@ -187,12 +201,7 @@ impl CompiledPack {
                     Effect::Flag(t) => flags.push(t.clone()),
                 }
                 fired.push(Fired {
-                    id: r.id.clone(),
-                    reason: r.because.clone(),
-                    witness: Some(Witness {
-                        detail: explain_trigger(&r.when, ctx),
-                        at_seconds: at,
-                    }),
+                    rule: RuleRef::Compiled(i),
                 });
             }
         }
@@ -202,6 +211,38 @@ impl CompiledPack {
             dampen,
             fired,
             flags,
+        }
+    }
+
+    /// Rebuilds the human-facing provenance of a fired rule ON DEMAND: its id and reason (borrowed
+    /// from the pack, no allocation) and its [`Witness`] (rendered here - the one allocation, paid
+    /// only when a caller wants an explanation). `ctx` must be the context the rule fired against,
+    /// so the witness names the matched branch and tick exactly as an eager render would have.
+    pub fn explain(&self, fired: &Fired, ctx: &dyn EvalCtx) -> Explanation<'_> {
+        let at = ctx.window().last().map(|s| s.seconds);
+        match fired.rule {
+            RuleRef::Simple(i) => {
+                let r = &self.simple[i];
+                Explanation {
+                    id: &r.id,
+                    reason: &r.reason,
+                    witness: Witness {
+                        detail: format!("m{} >= {:.2}", r.marker, r.threshold),
+                        at_seconds: at,
+                    },
+                }
+            }
+            RuleRef::Compiled(i) => {
+                let r = &self.compiled[i];
+                Explanation {
+                    id: &r.id,
+                    reason: &r.because,
+                    witness: Witness {
+                        detail: explain_trigger(&r.when, ctx),
+                        at_seconds: at,
+                    },
+                }
+            }
         }
     }
 }
@@ -1063,7 +1104,7 @@ mod tests {
         let ctx = win(vec![snap_s(0, 0.0, 0.0, 0.0), snap_s(5, 0.0, 0.9, 0.0)]);
         let out = p.evaluate(&ctx);
         assert_eq!(out.fired.len(), 1);
-        let w = out.fired[0].witness.as_ref().expect("a witness");
+        let w = p.explain(&out.fired[0], &ctx).witness;
         assert!(w.detail.contains("or#1"), "detail: {}", w.detail);
         assert!(w.detail.contains("becomes"), "detail: {}", w.detail);
         assert_eq!(w.at_seconds, Some(5));
@@ -1076,7 +1117,8 @@ mod tests {
             "rule d:\n when becomes b high during a high\n then add 4 points\n because \"x\"\n",
         );
         let ctx = win(vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.9, 0.0)]);
-        let w = d.evaluate(&ctx).fired[0].witness.clone().unwrap();
+        let out = d.evaluate(&ctx);
+        let w = d.explain(&out.fired[0], &ctx).witness;
         assert!(w.detail.contains("during"), "detail: {}", w.detail);
 
         // Simple (fast-path) rule: the witness names the marker and threshold. (A simple rule reads
@@ -1086,7 +1128,8 @@ mod tests {
             markers: vec![0.9, 0.0, 0.0],
             ..Default::default()
         };
-        let w = s.evaluate(&ctx).fired[0].witness.clone().unwrap();
+        let out = s.evaluate(&ctx);
+        let w = s.explain(&out.fired[0], &ctx).witness;
         assert!(w.detail.contains("m0 >= 0.70"), "detail: {}", w.detail);
     }
 
