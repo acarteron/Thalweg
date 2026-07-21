@@ -12,3 +12,11 @@ members = [
 
 [workspace.package]
 license = "GPL-3.0-or-later"
+
+# O0 (see docs/bench-results.md): the backtest/replay is CPU-bound, so tune the release profile for
+# runtime speed over build speed. `bench` inherits from `release`, so the criterion benches build
+# with these too. `panic` is left at the default (unwind) - criterion and the test harness rely on
+# it. Reversible: delete this block to fall back to the cargo defaults.
+[profile.release]
+lto = "fat"
+codegen-units = 1
