@@ -1,0 +1,503 @@
+//! The GENERIC marker-driven domain: a [`Domain`] whose behaviour is configured with data instead
+//! of written in Rust.
+//!
+//! Every domain so far (gambling, fraud, and the tw-space game director) is a hand-written Rust
+//! implementation of the [`Domain`] trait. That is the right shape for a domain with real
+//! arithmetic of its own, but it puts a floor under who can use the core: a host that cannot
+//! compile Rust cannot bring a domain at all, so it is limited to whatever someone compiled for it
+//! in advance. This module removes that floor. The host declares its markers and how each one is
+//! maintained (raw, or smoothed by an [`Ema`]), points one of them at a [`PageHinkley`] detector,
+//! and supplies a `.rules` pack. The core keeps the state and does the detecting; the host only
+//! pushes numbers.
+//!
+//! What stays in the core, and this is the point: the PRIMITIVES. Smoothing, drift detection,
+//! windowing and banding are core-owned and stay core-owned - only their WIRING becomes data. A
+//! host that pushed pre-smoothed values would be reimplementing the core in C++, badly, and the
+//! determinism guarantee would leave with it.
+//!
+//! What the host gives up versus a hand-written domain: arithmetic between markers. A domain in
+//! Rust can compute `momentum = fast - slow`; here the host computes that itself and pushes it as
+//! its own marker. That is the honest boundary of a declarative surface.
+
+use std::collections::HashMap;
+
+use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
+use tw_core::{Domain, Ema, Event, PageHinkley, level_of};
+
+/// How the core maintains one marker across the stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Smoothing {
+    /// The pushed value is used as-is. For impulses (1.0 on the tick something happened) and for
+    /// values the host already derives itself.
+    Raw,
+    /// The core keeps an [`Ema`] for this marker and the rules see the SMOOTHED value. This is the
+    /// usual choice for a rate or a level: it is what turns a jittery per-event signal into a state
+    /// an interval operator can reason about.
+    Ema { alpha: f64 },
+}
+
+/// One declared marker: the name the `.rules` pack refers to, how it is maintained, and its share
+/// of the weighted base score.
+#[derive(Clone, Debug)]
+pub struct MarkerSpec {
+    pub name: String,
+    pub smoothing: Smoothing,
+    /// Share of the base score (before the rule bonus). `0.0` means the marker exists only for the
+    /// rules to reason about and contributes nothing to the score - the normal case for impulses.
+    pub weight: f64,
+}
+
+impl MarkerSpec {
+    /// A raw, unweighted marker: the default shape for an impulse.
+    pub fn raw(name: impl Into<String>) -> Self {
+        MarkerSpec {
+            name: name.into(),
+            smoothing: Smoothing::Raw,
+            weight: 0.0,
+        }
+    }
+
+    /// A smoothed marker carrying `weight` of the base score.
+    pub fn smoothed(name: impl Into<String>, alpha: f64, weight: f64) -> Self {
+        MarkerSpec {
+            name: name.into(),
+            smoothing: Smoothing::Ema { alpha },
+            weight,
+        }
+    }
+}
+
+/// Which marker feeds the drift detector, and how sensitive it is.
+#[derive(Clone, Copy, Debug)]
+pub struct DriftSpec {
+    /// Index into [`Config::markers`]. The detector reads this marker's MAINTAINED value (post-Ema
+    /// if it is smoothed), which is normally what you want: drift on a raw impulse series is noise.
+    pub marker: usize,
+    pub delta: f64,
+    pub lambda: f64,
+}
+
+/// Everything the host declares. One `Config` plus one `.rules` pack is a complete domain.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub markers: Vec<MarkerSpec>,
+    /// The single drift channel the DSL exposes as `drift_rising`. `None` disables it.
+    pub drift: Option<DriftSpec>,
+    /// How many ticks of history the windowed and temporal operators can see. Must cover the widest
+    /// window any rule in the pack asks for, or those rules can never match.
+    pub window_cap: usize,
+    /// Smoothing of the fused score itself: how fast the verdict is allowed to move.
+    pub score_alpha: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            markers: Vec::new(),
+            drift: None,
+            window_cap: 64,
+            score_alpha: 0.25,
+        }
+    }
+}
+
+impl Config {
+    /// Index of a marker by name, for the DSL registry.
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.markers.iter().position(|m| m.name == name)
+    }
+}
+
+/// The registry that binds `.rules` marker names to indices. Built from [`Config`], so the pack and
+/// the host agree on names by construction.
+pub struct Registry<'a>(pub &'a Config);
+
+impl tw_core::dsl::IndicatorRegistry for Registry<'_> {
+    fn marker_index(&self, name: &str) -> Option<usize> {
+        self.0.index_of(name)
+    }
+    fn marker_count(&self) -> usize {
+        self.0.markers.len()
+    }
+}
+
+/// One tick pushed by the host: the raw value of every declared marker, for one subject.
+#[derive(Clone, Debug)]
+pub struct Sample {
+    pub subject: String,
+    /// Seconds of host time. The temporal operators' bounds are expressed on this axis, so it must
+    /// advance for `precedes within N seconds` and `during ... for at least N seconds` to mean
+    /// anything.
+    pub ts: i64,
+    pub raw: Vec<f64>,
+}
+
+impl Event for Sample {
+    fn account(&self) -> &str {
+        &self.subject
+    }
+    fn timestamp(&self) -> i64 {
+        self.ts
+    }
+}
+
+/// What the host gets back for a tick.
+#[derive(Clone, Debug, Default)]
+pub struct Verdict {
+    /// Weighted sum of the maintained marker values, before the rule bonus (`0..=1` if the weights
+    /// sum to 1 and the markers are normalised - the host's responsibility, not the core's).
+    pub base: f64,
+    /// Capped bonus contributed by the rules that fired.
+    pub bonus: f64,
+    /// Product of the dampening factors of the rules that fired (1.0 if none).
+    pub dampen: f64,
+    /// The fused, smoothed, dampened score, `0..=100`.
+    pub score: f64,
+    /// [`level_of`] banding of `score`.
+    pub level: u8,
+    /// The drift detector fired on this tick.
+    pub drift: bool,
+    /// Channel names raised by fired `flag` effects: the host's decision hooks.
+    pub flags: Vec<String>,
+    /// Rendered provenance of every rule that fired: `id[witness @ Ns]`, joined. Empty if none.
+    pub why: String,
+}
+
+/// Per-subject state. The core owns all of it; the host never sees it.
+#[derive(Default)]
+pub struct State {
+    /// One [`Ema`] per marker (unused entries stay idle for raw markers).
+    emas: Vec<Ema>,
+    drift: Option<PageHinkley>,
+    score_ema: Ema,
+    /// Maintained (post-smoothing) values of the current tick.
+    values: Vec<f64>,
+    /// Recent ticks. A `Vec`, not a `VecDeque`, deliberately: [`EvalCtx::window`] hands out a
+    /// contiguous slice, so a deque would force a full copy of the window on EVERY tick just to
+    /// make it contiguous. Trimming a `Vec` from the front is one memmove of the tail and copies no
+    /// snapshot at all.
+    window: Vec<Snapshot>,
+    tick: i64,
+    /// The last verdict, kept so the host can read it back after the fact without holding a
+    /// pointer into Rust memory.
+    pub last: Verdict,
+}
+
+/// The evaluation context handed to the DSL for one tick.
+struct Ctx<'a> {
+    values: &'a [f64],
+    drift_rising: bool,
+    window: &'a [Snapshot],
+}
+
+impl EvalCtx for Ctx<'_> {
+    fn marker(&self, idx: usize) -> f64 {
+        self.values.get(idx).copied().unwrap_or(0.0)
+    }
+    fn drift_rising(&self) -> bool {
+        self.drift_rising
+    }
+    fn window(&self) -> &[Snapshot] {
+        self.window
+    }
+    fn now_seconds(&self) -> i64 {
+        self.window.last().map(|s| s.seconds).unwrap_or(0)
+    }
+}
+
+/// The configured domain: a [`Config`] and the pack compiled against it.
+pub struct MarkerDomain {
+    config: Config,
+    pack: CompiledPack,
+}
+
+impl MarkerDomain {
+    /// Compiles `rules_src` against `config`. Fails if the pack names a marker the config does not
+    /// declare - which is the error worth catching early, since the alternative is a rule that
+    /// silently never fires.
+    pub fn new(config: Config, rules_src: &str) -> Result<Self, String> {
+        let pack = {
+            let registry = Registry(&config);
+            tw_core::dsl::compile_str(rules_src, &registry).map_err(|e| e.to_string())?
+        };
+        Ok(MarkerDomain { config, pack })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+}
+
+impl Domain for MarkerDomain {
+    type Event = Sample;
+    type State = State;
+    type Assessment = Verdict;
+
+    fn ingest(&self, st: &mut State, ev: &Sample) -> Option<Verdict> {
+        let n = self.config.markers.len();
+
+        // The core creates per-subject state on first contact (`Engine` hands us a `Default` one),
+        // so sizing happens here rather than in `Default`, which knows nothing of the config.
+        if st.emas.len() != n {
+            st.emas = (0..n).map(|_| Ema::new()).collect();
+            st.values = vec![0.0; n];
+            st.drift = self
+                .config
+                .drift
+                .map(|d| PageHinkley::with_params(d.delta, d.lambda));
+        }
+        st.tick += 1;
+
+        // 1. Maintain every marker. This is the part a host must not do for itself: the smoothing
+        // state is what makes the series comparable across ticks, and it has to live somewhere
+        // deterministic.
+        for (i, spec) in self.config.markers.iter().enumerate() {
+            let raw = ev.raw.get(i).copied().unwrap_or(0.0);
+            st.values[i] = match spec.smoothing {
+                Smoothing::Raw => raw,
+                Smoothing::Ema { alpha } => st.emas[i].update(raw, alpha),
+            };
+        }
+
+        // 2. Drift, on the maintained value of the designated marker.
+        let drift = match (&self.config.drift, st.drift.as_mut()) {
+            (Some(spec), Some(detector)) => {
+                let x = st.values.get(spec.marker).copied().unwrap_or(0.0);
+                detector.update(x, st.tick)
+            }
+            _ => false,
+        };
+
+        // 3. Record the tick, then trim. The window is bounded, so a long session cannot grow it.
+        st.window.push(Snapshot {
+            seconds: ev.ts,
+            markers: st.values.clone(),
+            drift_rising: drift,
+        });
+        if st.window.len() > self.config.window_cap {
+            let excess = st.window.len() - self.config.window_cap;
+            st.window.drain(0..excess);
+        }
+
+        // 4. Evaluate the pack over this tick.
+        let outcome = {
+            let ctx = Ctx {
+                values: &st.values,
+                drift_rising: drift,
+                window: &st.window,
+            };
+            let outcome = self.pack.evaluate(&ctx);
+
+            // Provenance is rendered here, while the context that produced it is still alive.
+            let why = outcome
+                .fired
+                .iter()
+                .map(|f| {
+                    let e = self.pack.explain(f, &ctx);
+                    match e.witness.at_seconds {
+                        Some(s) => format!("{}[{} @ {s}s]", e.id, e.witness.detail),
+                        None => format!("{}[{}]", e.id, e.witness.detail),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            (outcome, why)
+        };
+        let (outcome, why) = outcome;
+
+        // 5. Fuse, exactly as `tw_core::fusion` documents it: weighted base scaled to 0..100, plus
+        // the capped rule bonus, clamped, smoothed, then dampened and banded. (We cannot call
+        // `fuse` itself: it takes a hand-written `RulePack<K>`, while the bonus here comes from the
+        // DSL pack. Same formula, one source of truth for it - that module's doc comment.)
+        let base: f64 = self
+            .config
+            .markers
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| st.values[i] * spec.weight)
+            .sum();
+        let raw_score = (base * 100.0 + outcome.bonus).min(100.0);
+        let score = st.score_ema.update(raw_score, self.config.score_alpha) * outcome.dampen;
+
+        st.last = Verdict {
+            base,
+            bonus: outcome.bonus,
+            dampen: outcome.dampen,
+            score,
+            level: level_of(score),
+            drift,
+            flags: outcome.flags,
+            why,
+        };
+        Some(st.last.clone())
+    }
+
+    fn flush(&self, st: &mut State) -> Option<Verdict> {
+        // No trailing bucket to close: every tick already produced its verdict.
+        Some(st.last.clone())
+    }
+}
+
+/// Convenience: the maintained value of every marker for a subject, by name. For host-side debug
+/// display ("what does the detector actually think `under-fire` is right now?").
+pub fn marker_values(config: &Config, st: &State) -> HashMap<String, f64> {
+    config
+        .markers
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| (spec.name.clone(), st.values.get(i).copied().unwrap_or(0.0)))
+        .collect()
+}
+
+impl State {
+    /// Maintained value of marker `idx` (post-smoothing), or 0.0 if out of range.
+    pub fn value(&self, idx: usize) -> f64 {
+        self.values.get(idx).copied().unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tw_core::Engine;
+
+    /// A tiny two-marker domain: a smoothed rate that carries the score, and a raw impulse the
+    /// rules can reason about.
+    fn config() -> Config {
+        Config {
+            markers: vec![
+                MarkerSpec::smoothed("rate", 0.3, 1.0),
+                MarkerSpec::raw("spike"),
+            ],
+            drift: Some(DriftSpec {
+                marker: 0,
+                delta: 0.01,
+                lambda: 0.15,
+            }),
+            window_cap: 16,
+            score_alpha: 0.5,
+        }
+    }
+
+    const RULES: &str = "\
+rule hot:
+  when rate high
+  then add 20 points
+  because \"le rythme est soutenu\"
+";
+
+    /// The declared config drives everything: names resolve, the pack compiles, and pushing values
+    /// produces a score. This is the whole promise of the surface in one test.
+    #[test]
+    fn a_declared_domain_scores() {
+        let domain = MarkerDomain::new(config(), RULES).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+
+        let mut last = Verdict::default();
+        for ts in 0..12 {
+            last = engine
+                .ingest(Sample {
+                    subject: "s1".into(),
+                    ts,
+                    raw: vec![1.0, 0.0],
+                })
+                .expect("chaque tick rend un verdict");
+        }
+        assert!(last.score > 0.0, "le score monte, got {}", last.score);
+        assert!(last.base > 0.0, "la base ponderee est alimentee");
+        assert!(
+            last.why.contains("hot"),
+            "la regle qui a tire est nommee; why = {:?}",
+            last.why
+        );
+    }
+
+    /// Subjects are independent series: the core routes by subject, so one busy subject must not
+    /// move another's verdict. Same property the gambling and game domains rely on.
+    #[test]
+    fn subjects_are_independent() {
+        let domain = MarkerDomain::new(config(), RULES).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+        for ts in 0..10 {
+            engine.ingest(Sample {
+                subject: "busy".into(),
+                ts,
+                raw: vec![1.0, 0.0],
+            });
+            engine.ingest(Sample {
+                subject: "calm".into(),
+                ts,
+                raw: vec![0.0, 0.0],
+            });
+        }
+        let busy = engine.state("busy").map(|s| s.last.score).unwrap_or(0.0);
+        let calm = engine.state("calm").map(|s| s.last.score).unwrap_or(0.0);
+        assert!(busy > calm, "busy={busy} doit depasser calm={calm}");
+        assert_eq!(calm, 0.0, "un sujet a zero ne bouge pas");
+    }
+
+    /// The core SMOOTHS, and that is the whole difference between this surface and one where the
+    /// host does the work. Note `Ema` SEEDS on its first value (documented in `ema.rs`), so the
+    /// smoothing only shows from the second tick on: pushing 0 then 1 must land strictly between.
+    #[test]
+    fn the_core_owns_the_smoothing() {
+        let domain = MarkerDomain::new(config(), RULES).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+        engine.ingest(Sample {
+            subject: "s".into(),
+            ts: 0,
+            raw: vec![0.0, 0.0],
+        });
+        engine.ingest(Sample {
+            subject: "s".into(),
+            ts: 1,
+            raw: vec![1.0, 1.0],
+        });
+        let st = engine.state("s").expect("l'etat existe");
+        let smoothed = st.value(0);
+        assert!(
+            smoothed > 0.0 && smoothed < 1.0,
+            "le marqueur lisse retient la montee (0 -> 1), got {smoothed}"
+        );
+        assert_eq!(st.value(1), 1.0, "le marqueur brut passe tel quel");
+    }
+
+    /// A pack naming an undeclared marker must fail at compile time, loudly. Otherwise the rule
+    /// silently never fires and the host debugs gameplay instead of a typo.
+    #[test]
+    fn an_unknown_marker_is_rejected() {
+        // `expect_err` exigerait `Debug` sur le domaine (donc sur le pack compile): on filtre a la
+        // main plutot que d'imposer une derivation a tw-core pour le confort d'un test.
+        let err = match MarkerDomain::new(
+            config(),
+            "rule oops:\n  when nosuchmarker high\n  then add 5 points\n  because \"x\"\n",
+        ) {
+            Ok(_) => panic!("un marqueur inconnu doit etre refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("nosuchmarker"),
+            "l'erreur doit nommer le marqueur fautif; err = {err:?}"
+        );
+    }
+
+    /// The window is bounded by the config: a long session cannot grow state without limit.
+    #[test]
+    fn the_window_stays_bounded() {
+        let domain = MarkerDomain::new(config(), RULES).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+        for ts in 0..200 {
+            engine.ingest(Sample {
+                subject: "s".into(),
+                ts,
+                raw: vec![0.5, 0.0],
+            });
+        }
+        let st = engine.state("s").expect("l'etat existe");
+        assert_eq!(
+            st.window.len(),
+            16,
+            "la fenetre est plafonnee par le config"
+        );
+    }
+}
