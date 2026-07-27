@@ -155,6 +155,9 @@ impl Parser {
             channels: Vec::new(),
             alert: None,
             bonus_cap: f64::INFINITY,
+            // A parsed tree still carries its names inline (`Parsed::Marker = String`); the table
+            // is the resolver's job, since only it knows the index each name binds to.
+            marker_names: Vec::new(),
         };
         while self.peek().is_some() {
             match self.peek_word() {

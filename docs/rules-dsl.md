@@ -297,11 +297,14 @@ pub struct Witness { pub detail: String, pub at_seconds: Option<i64> }
 ```
 
 `detail` is a compact structural render of the matched (sub-)expression - for an `or`/`and` it
-names the branch that fired (e.g. `or#1(becomes m1 >= 0.35)`); leaves use marker INDICES (there
-is no name table at eval time - the rule's `id`/`reason` carry the human meaning, the witness
-carries the WHERE). `at_seconds` is the current tick's timestamp, or `None` if the domain keeps
-no window. So a temporal rule's explanation is `rule R fired because <branch> at <t>`, not just
-`rule R fired`.
+names the branch that fired (e.g. `or#1(becomes rapid-losses >= 0.35)`). Leaves are NAMED: the
+resolver records the name each marker bound to (`Program::marker_names`, carried into
+`CompiledPack`), so the witness reads as the author wrote the rule rather than exposing the
+compiled index. A marker the pack never referenced falls back to `m<idx>`. The table is built at
+COMPILE time and never touched during evaluation, so the on-demand witness stays free for runs
+that ask for no explanation. `at_seconds` is the current tick's timestamp, or `None` if the domain
+keeps no window. So a temporal rule's explanation is `rule R fired because <branch> at <t>`, not
+just `rule R fired`.
 
 ## Resolution rules (compile time)
 

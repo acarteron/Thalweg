@@ -37,6 +37,15 @@ pub struct Program<N: Names> {
     pub alert: Option<Alert>,
     /// Cap on the summed `Add` bonus (the `bonus cap N` directive). `INFINITY` if undeclared.
     pub bonus_cap: f64,
+    /// Marker NAMES by index, as the pack wrote them. Filled by the resolver (empty on a
+    /// [`Parsed`] program, which still carries names inline). It exists so provenance can say
+    /// `rapid-losses >= 0.70` instead of `m3 >= 0.70`: resolution replaces names with indices, and
+    /// without this table the explanation - the one output whose whole purpose is to be understood -
+    /// would be the only place the reader has to decode indices by hand.
+    ///
+    /// An entry is empty for a marker the pack never referenced. Nothing reads this at evaluation
+    /// time; it is paid for once, at compile time.
+    pub marker_names: Vec<String>,
 }
 
 /// A named set of markers, referenced by the `any of`/`all of`/`none of` predicates.

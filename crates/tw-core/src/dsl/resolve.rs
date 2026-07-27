@@ -51,11 +51,42 @@ impl std::error::Error for CompileError {}
 /// Tolerance for the channel weight-sum check.
 const WEIGHT_SUM_TOL: f64 = 1e-6;
 
+/// Remembers which NAME bound to which index, by wrapping the domain's registry.
+///
+/// Resolution is the only place both halves of that pair are in hand: after it, the tree holds
+/// indices and the names are gone. Recording here rather than asking the registry for a reverse
+/// lookup means EVERY domain gets named provenance for free, with no change to its
+/// [`IndicatorRegistry`] impl - and the names are the ones the pack author actually typed.
+///
+/// Compile-time only: nothing in the evaluation path touches this.
+struct Recording<'a> {
+    inner: &'a dyn IndicatorRegistry,
+    seen: core::cell::RefCell<Vec<(usize, String)>>,
+}
+
+impl IndicatorRegistry for Recording<'_> {
+    fn marker_index(&self, name: &str) -> Option<usize> {
+        let idx = self.inner.marker_index(name)?;
+        self.seen.borrow_mut().push((idx, name.to_string()));
+        Some(idx)
+    }
+    fn marker_count(&self) -> usize {
+        self.inner.marker_count()
+    }
+}
+
 /// Resolves a parsed program against `reg`. Returns the resolved program or the first error.
 pub fn resolve(
     prog: &Program<Parsed>,
     reg: &dyn IndicatorRegistry,
 ) -> Result<Program<Resolved>, CompileError> {
+    // Every marker lookup below funnels through `marker()`, hence through this proxy, so the name
+    // table falls out of the resolution that was happening anyway.
+    let recording = Recording {
+        inner: reg,
+        seen: core::cell::RefCell::new(Vec::new()),
+    };
+    let reg: &dyn IndicatorRegistry = &recording;
     // Build the group table (name -> member indices), erroring on a duplicate name or an
     // unknown member marker.
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
@@ -115,12 +146,22 @@ pub fn resolve(
         }
     }
 
+    // Collapse the recorded pairs into a table indexed like a snapshot. A marker the pack never
+    // mentioned keeps an empty entry, and provenance falls back to `m{idx}` for it.
+    let mut marker_names = vec![String::new(); recording.marker_count()];
+    for (idx, name) in recording.seen.into_inner() {
+        if let Some(slot) = marker_names.get_mut(idx) {
+            *slot = name;
+        }
+    }
+
     Ok(Program {
         groups: prog.groups.clone(),
         rules,
         channels,
         alert: prog.alert.clone(),
         bonus_cap: prog.bonus_cap,
+        marker_names,
     })
 }
 
