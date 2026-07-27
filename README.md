@@ -42,6 +42,7 @@ engine in replay mode, so demo, quantified proof and production run the same log
 | [docs/domains.md](docs/domains.md) | The new-domain roadmap: event models, indicators, rules, weights, datasets and build order for fraud, match manipulation, insider threat and predictive maintenance. |
 | [docs/anj-criteria.md](docs/anj-criteria.md) | The ANJ detection algorithm (23 indicators / 4 groups, risk bands, validation, the operator detection gap) and how the `anj()` profile maps to it. |
 | [docs/glossary.md](docs/glossary.md) | Acronyms used across the docs (ANJ, RG, AUC, FPR, ROC, ...). |
+| [docs/improvements.md](docs/improvements.md) | Improvement backlog: defects found by *using* the core from a host, each with evidence, cause and the cost of fixing it. |
 
 The as-built indicator/rule reference, the real-data validation findings and the calibrated
 packs live in the private studies repo, not here (this repo ships mechanism, not numbers).
@@ -77,6 +78,9 @@ thalweg/
     tw-eval/         the generic measurement harness: Outcome/Labeled traits, evaluate<D>, roc_auc
     tw-demo/         binary: synthetic narrative + domain-parametric metrics (Engine in replay)
     tw-wasm/         wasm-bindgen wrapper (run_trajectory) powering the web dashboard scope
+    tw-ffi/          C ABI surface: the core for native hosts (game engines, C++ services)
+      domain.rs      the marker-driven domain: a host DECLARES markers/smoothing/drift, no Rust
+      lib.rs         the C ABI (marshalling only), include/tw_thalweg.h is the contract
   examples/rules/    default (uncalibrated) DSL packs: gambling.rules, fraud.rules
   web/               the validation/pitch dashboard (synthetic scope + example JSON)
 ```
