@@ -88,6 +88,9 @@ pub struct CompiledPack {
     pub simple: Vec<SimpleRule>,
     pub compiled: Vec<CompiledRule>,
     pub bonus_cap: f64,
+    /// Marker names by index (see [`crate::dsl::ast::Program::marker_names`]), used only to render
+    /// provenance. Carried from the resolver so [`CompiledPack::explain`] can name what matched.
+    pub marker_names: Vec<String>,
 }
 
 /// WHY a rule fired, one level below the rule's `reason`: the matched operand/branch path and the
@@ -97,7 +100,8 @@ pub struct CompiledPack {
 /// renders it (O1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Witness {
-    /// A compact render of the matched (sub-)expression, e.g. `or#1(becomes m1>=0.35)`.
+    /// A compact render of the matched (sub-)expression, e.g. `or#1(becomes under-fire>=0.35)`.
+    /// Markers are named from the pack's own vocabulary (see [`CompiledPack::marker_names`]).
     pub detail: String,
     /// The current tick's timestamp (seconds), or `None` if the domain keeps no window.
     pub at_seconds: Option<i64>,
@@ -172,6 +176,7 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
         simple,
         compiled,
         bonus_cap: prog.bonus_cap,
+        marker_names: prog.marker_names.clone(),
     }
 }
 
@@ -232,7 +237,11 @@ impl CompiledPack {
                     id: &r.id,
                     reason: &r.reason,
                     witness: Witness {
-                        detail: format!("m{} >= {:.2}", r.marker, r.threshold),
+                        detail: format!(
+                            "{} >= {:.2}",
+                            marker_label(&self.marker_names, r.marker),
+                            r.threshold
+                        ),
                         at_seconds: at,
                     },
                 }
@@ -243,7 +252,7 @@ impl CompiledPack {
                     id: &r.id,
                     reason: &r.because,
                     witness: Witness {
-                        detail: explain_trigger(&r.when, ctx),
+                        detail: explain_trigger(&r.when, ctx, &self.marker_names),
                         at_seconds: at,
                     },
                 }
@@ -288,24 +297,25 @@ pub fn eval_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
 // ---- provenance -----------------------------------------------------------------------------
 // Rendered only for rules that FIRED (see `evaluate`), so it never slows the boolean path. It is a
 // structural render of the matched (sub-)expression, PLUS - for `or`/`and` - the branch that fired
-// (chosen via `eval_event`). Leaves use marker INDICES (no name table at eval time); the rule's
-// `id`/`reason` supply the human meaning, the witness supplies the WHERE.
+// (chosen via `eval_event`). Leaves are NAMED from the table the resolver built (`marker_names`),
+// so a witness is readable on its own; the rule's `id`/`reason` supply the human meaning, the
+// witness supplies the WHERE. The table is compile-time data - the eval path never touches it.
 
-fn explain_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx) -> String {
+fn explain_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx, names: &[String]) -> String {
     match t {
-        Trigger::Level(c) => render_condition(c),
-        Trigger::Event(e) => explain_event(e, ctx),
+        Trigger::Level(c) => render_condition(c, names),
+        Trigger::Event(e) => explain_event(e, ctx, names),
     }
 }
 
-fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> String {
+fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, names: &[String]) -> String {
     match e {
-        EventExpr::Becomes(s) => format!("becomes {}", render_state(s)),
+        EventExpr::Becomes(s) => format!("becomes {}", render_state(s, names)),
         EventExpr::Occurs { event, state } => {
             format!(
                 "{} occurs while {}",
-                explain_event(event, ctx),
-                render_state(state)
+                explain_event(event, ctx, names),
+                render_state(state, names)
             )
         }
         EventExpr::OccursState {
@@ -314,29 +324,29 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> String {
             bound,
         } => format!(
             "{} occurs{} while {}",
-            render_state(first),
+            render_state(first, names),
             bound_suffix(*bound),
-            render_state(second)
+            render_state(second, names)
         ),
         EventExpr::During { event, state } => {
             format!(
                 "{} during {}",
-                explain_event(event, ctx),
-                render_state(state)
+                explain_event(event, ctx, names),
+                render_state(state, names)
             )
         }
         EventExpr::Absent { event, state } => {
             format!(
                 "no {} during {}",
-                explain_event(event, ctx),
-                render_state(state)
+                explain_event(event, ctx, names),
+                render_state(state, names)
             )
         }
         EventExpr::Precedes { first, then, bound } => format!(
             "{} precedes{} {}",
-            explain_event(first, ctx),
+            explain_event(first, ctx, names),
             bound_suffix(*bound),
-            explain_event(then, ctx)
+            explain_event(then, ctx, names)
         ),
         EventExpr::Overlapping {
             first,
@@ -344,23 +354,26 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> String {
             bound,
         } => format!(
             "{} overlapping{} {}",
-            render_state(first),
+            render_state(first, names),
             bound_suffix(*bound),
-            render_state(second)
+            render_state(second, names)
         ),
         EventExpr::Or(items) => match items.iter().position(|x| eval_event(x, ctx)) {
-            Some(i) => format!("or#{i}({})", explain_event(&items[i], ctx)),
+            Some(i) => format!("or#{i}({})", explain_event(&items[i], ctx, names)),
             None => "or(no branch fired)".to_string(),
         },
         EventExpr::And(items) => match items.iter().position(|x| eval_event(x, ctx)) {
-            Some(i) => format!("and[completed by #{i}: {}]", explain_event(&items[i], ctx)),
+            Some(i) => format!(
+                "and[completed by #{i}: {}]",
+                explain_event(&items[i], ctx, names)
+            ),
             None => "and(incomplete)".to_string(),
         },
     }
 }
 
-fn render_state(s: &StateExpr<Resolved>) -> String {
-    let base = render_condition(&s.cond);
+fn render_state(s: &StateExpr<Resolved>, names: &[String]) -> String {
+    let base = render_condition(&s.cond, names);
     match s.duration {
         None => base,
         Some(Duration::AtLeast(t)) => format!("{base} for>={t}s"),
@@ -368,41 +381,70 @@ fn render_state(s: &StateExpr<Resolved>) -> String {
     }
 }
 
-fn render_condition(c: &Condition<Resolved>) -> String {
+fn render_condition(c: &Condition<Resolved>, names: &[String]) -> String {
     match c {
         Condition::All(v) => format!(
             "({})",
             v.iter()
-                .map(render_condition)
+                .map(|c| render_condition(c, names))
                 .collect::<Vec<_>>()
                 .join(" and ")
         ),
         Condition::Any(v) => format!(
             "({})",
             v.iter()
-                .map(render_condition)
+                .map(|c| render_condition(c, names))
                 .collect::<Vec<_>>()
                 .join(" or ")
         ),
-        Condition::Not(i) => format!("not {}", render_condition(i)),
+        Condition::Not(i) => format!("not {}", render_condition(i, names)),
         Condition::Windowed { inner, span } => {
-            format!("{} over {}", render_condition(inner), render_span(*span))
+            format!(
+                "{} over {}",
+                render_condition(inner, names),
+                render_span(*span)
+            )
         }
-        Condition::Pred(p) => render_pred(p),
+        Condition::Pred(p) => render_pred(p, names),
     }
 }
 
-fn render_pred(p: &Predicate<Resolved>) -> String {
+fn render_pred(p: &Predicate<Resolved>, names: &[String]) -> String {
     match p {
-        Predicate::Marker { marker, cmp } => format!("m{marker}{}", render_cmp(*cmp)),
-        Predicate::AnyHigh(v) => format!("any{v:?}>=0.35"),
-        Predicate::AllHigh(v) => format!("all{v:?}>=0.35"),
-        Predicate::NoneHigh(v) => format!("none{v:?}<0.35"),
+        Predicate::Marker { marker, cmp } => {
+            format!("{}{}", marker_label(names, *marker), render_cmp(*cmp))
+        }
+        Predicate::AnyHigh(v) => format!("any[{}]>=0.35", marker_list(names, v)),
+        Predicate::AllHigh(v) => format!("all[{}]>=0.35", marker_list(names, v)),
+        Predicate::NoneHigh(v) => format!("none[{}]<0.35", marker_list(names, v)),
         Predicate::DriftRising => "drift-rising".to_string(),
-        Predicate::AbovePopQuantile { marker, q } => format!("m{marker}>quantile{q}"),
+        Predicate::AbovePopQuantile { marker, q } => {
+            format!("{}>quantile{q}", marker_label(names, *marker))
+        }
         Predicate::ScoreAtLeast(t) => format!("score>={t}"),
         Predicate::ScoreAbovePopQuantile(q) => format!("score>quantile{q}"),
     }
+}
+
+/// Human label of a marker: the NAME the pack used, or `m{idx}` when the table has no entry (a
+/// pack compiled before the table existed, or a marker the pack never referenced).
+///
+/// This is the whole point of carrying the table: a witness reading `rapid-losses >= 0.70` can be
+/// checked against the rule that produced it, while `m3 >= 0.70` asks the reader to hold the
+/// registry's index order in their head - which stops being possible at all around twenty markers.
+fn marker_label(names: &[String], idx: usize) -> String {
+    match names.get(idx) {
+        Some(name) if !name.is_empty() => name.clone(),
+        _ => format!("m{idx}"),
+    }
+}
+
+/// Comma-separated labels for a group predicate's members.
+fn marker_list(names: &[String], idxs: &[usize]) -> String {
+    idxs.iter()
+        .map(|i| marker_label(names, *i))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn render_cmp(c: Comparator) -> String {
@@ -1135,7 +1177,77 @@ mod tests {
         };
         let out = s.evaluate(&ctx);
         let w = s.explain(&out.fired[0], &ctx).witness;
-        assert!(w.detail.contains("m0 >= 0.70"), "detail: {}", w.detail);
+        assert!(w.detail.contains("a >= 0.70"), "detail: {}", w.detail);
+    }
+
+    /// A witness names its markers, and never falls back to an index when the pack named them.
+    ///
+    /// This is the property the whole `marker_names` table exists for: the witness is the output
+    /// whose entire purpose is to be read, so leaking the compiled index there defeats it. The
+    /// negative assertion is the one that matters - it is what would catch a future renderer added
+    /// without the table.
+    #[test]
+    fn provenance_names_markers_rather_than_indices() {
+        // Level rule over a boolean combination: every leaf must be named.
+        let p =
+            pack("rule combo:\n when a high and not b high\n then add 3 points\n because \"x\"\n");
+        let ctx = Toy {
+            markers: vec![0.9, 0.0, 0.0],
+            ..Default::default()
+        };
+        let out = p.evaluate(&ctx);
+        let detail = p.explain(&out.fired[0], &ctx).witness.detail;
+        assert!(
+            detail.contains('a') && detail.contains('b'),
+            "detail: {detail}"
+        );
+        assert!(
+            !detail.contains("m0") && !detail.contains("m1"),
+            "aucun indice compile ne doit fuir dans la provenance: {detail}"
+        );
+
+        // Temporal rule: the operands of a Maloya operator are named too.
+        let t = pack(
+            "rule temporal:\n when becomes b high during a high\n then add 4 points\n because \"x\"\n",
+        );
+        let ctx = win(vec![snap3(0.9, 0.0, 0.0), snap3(0.9, 0.9, 0.0)]);
+        let out = t.evaluate(&ctx);
+        let detail = t.explain(&out.fired[0], &ctx).witness.detail;
+        assert!(
+            detail.contains("becomes b") && detail.contains("during a"),
+            "les operandes sont nommees: {detail}"
+        );
+        assert!(
+            !detail.contains("m0") && !detail.contains("m1"),
+            "aucun indice compile ne doit fuir: {detail}"
+        );
+    }
+
+    /// A group predicate names its members instead of dumping a vector of indices.
+    #[test]
+    fn provenance_names_group_members() {
+        let p = pack(
+            "group pair = [a, b]\n\nrule g:\n when any of pair is high\n then add 2 points\n because \"x\"\n",
+        );
+        let ctx = Toy {
+            markers: vec![0.9, 0.0, 0.0],
+            ..Default::default()
+        };
+        let out = p.evaluate(&ctx);
+        let detail = p.explain(&out.fired[0], &ctx).witness.detail;
+        assert!(detail.contains("any[a, b]"), "detail: {detail}");
+    }
+
+    /// A marker the pack never mentions has no name to render, so the witness falls back to the
+    /// index rather than to an empty string. Guards the `m{idx}` path staying correct.
+    #[test]
+    fn an_unreferenced_marker_falls_back_to_its_index() {
+        let p = pack("rule s:\n when a above 0.7\n then add 9 points\n because \"x\"\n");
+        // `a` is referenced, `b`/`c` are not: only `a` has a name in the table.
+        assert_eq!(p.marker_names[0], "a");
+        assert!(p.marker_names[1].is_empty(), "b n'est jamais reference");
+        assert_eq!(marker_label(&p.marker_names, 1), "m1", "repli sur l'indice");
+        assert_eq!(marker_label(&[], 7), "m7", "table absente: repli aussi");
     }
 
     /// A snapshot with markers `a`, `b`, `c` (indices 0, 1, 2).
