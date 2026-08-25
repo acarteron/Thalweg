@@ -64,13 +64,14 @@ fn fires(ph: &mut PageHinkley, series: &[f64]) -> Vec<i64> {
         .collect()
 }
 
-/// THE property, not merely "it fires": keeping the mean makes a change point recur forever,
-/// because the reference never reaches the regime that broke it. Harmless for a reader that only
-/// wants `last_signal_day`, which is why gambling never saw it; fatal for one that reads the
-/// signal every tick.
+/// THE property, and the reason the default is what it is: keeping the mean makes a change point
+/// recur forever, because the reference never reaches the regime that broke it. Harmless for a
+/// reader that only wants `last_signal_day`, which is why the per-day domains never saw it; fatal
+/// for one that reads the signal every tick. Opting back in must still BE possible, and must still
+/// behave this way - that is what this pins.
 #[test]
 fn keeping_the_mean_rediscovers_the_same_break_forever() {
-    let mut ph = PageHinkley::with_params(0.02, 1.0);
+    let mut ph = PageHinkley::with_restart(0.02, 1.0, false);
     let signals = fires(&mut ph, &step_series());
     assert!(
         signals.len() > 50,
@@ -84,10 +85,11 @@ fn keeping_the_mean_rediscovers_the_same_break_forever() {
     );
 }
 
-/// With the restart, the same break is an EVENT: declared once, on the tick it happened.
+/// With the restart, the same break is an EVENT: declared once, on the tick it happened. Built
+/// through `with_params` on purpose - this is the DEFAULT policy, and the test says so.
 #[test]
 fn restarting_reports_a_change_point_once() {
-    let mut ph = PageHinkley::with_restart(0.02, 1.0, true);
+    let mut ph = PageHinkley::with_params(0.02, 1.0);
     let signals = fires(&mut ph, &step_series());
     assert_eq!(
         signals.len(),

@@ -78,10 +78,11 @@ pub struct DriftSpec {
     /// Whether a declared change point re-bases the detector on the regime it just found
     /// ([`PageHinkley::with_restart`]).
     ///
-    /// A host that reads `drift rising` as a per-tick boolean almost always wants `true`. Without
-    /// it the reference stays the whole history, so the same break keeps tripping the detector and
-    /// the rules see a flickering STATE where the pack says EVENT. `false` keeps the historical
-    /// behaviour, which is what a reader interested in "has this subject ever escalated" wants.
+    /// `true` is what the core itself defaults to, and what a host reading `drift rising` as a
+    /// per-tick boolean needs: one break, one signal. `false` keeps the whole history as the
+    /// reference, so the same break keeps tripping the detector and the rules see a flickering
+    /// STATE where the pack says EVENT - useful only if the question really is "has this subject
+    /// ever escalated".
     pub restart_on_signal: bool,
 }
 

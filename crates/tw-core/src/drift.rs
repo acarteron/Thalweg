@@ -7,19 +7,25 @@
 //! # What happens AFTER a signal
 //!
 //! Firing always resets the cumulative sum, but what to do with the running MEAN is a policy, and
-//! the two answers suit different readers. It used to be implicit; it is now
+//! it decides whether drift is an EVENT or a STATE. It used to be implicit; it is now
 //! [`PageHinkley::with_restart`], because the wrong one is invisible until you read the detector
 //! every tick.
 //!
-//! - **Keep the mean** (the default, and what gambling and fraud rely on). The reference stays the
-//!   whole history, so a subject that moved up and STAYED up keeps signalling. Read as
-//!   `last_signal_day` over a per-day series a hundred points long, that is the right answer: the
-//!   escalation has not gone away just because it was reported once.
-//! - **Re-baseline on the new regime** ([`PageHinkley::with_restart`]). The change point is an
-//!   EVENT: once declared, the detector restarts its estimator on the regime it just found, so the
-//!   same break is not rediscovered forever. This is what a host reading drift as a per-tick
-//!   boolean wants, and without it the flag is a function of how long the session has been running
-//!   rather than of what happened. See `D1` in `docs/improvements.md`.
+//! - **Re-baseline on the new regime** (the DEFAULT). Once a change point is declared, the detector
+//!   restarts its estimator on the regime it just found, so the same break is reported once rather
+//!   than rediscovered forever. This is the behaviour a change-point test is named for, and it is
+//!   what any reader testing the signal per tick needs.
+//! - **Keep the mean** ([`PageHinkley::with_restart`] with `false`). The reference stays the whole
+//!   history, so a subject that moved up and STAYED up keeps signalling. That answers a different
+//!   question - "is this subject still above their historical norm" - and it is a legitimate one,
+//!   but it is not a change-point test and it should be asked for explicitly.
+//!
+//! The default was the other way round until 2026-08-25. Keeping the mean makes the SAME break trip
+//! the detector every `lambda / (x - mean - delta)` steps, so `last_signal_day` can land after the
+//! alert it is supposed to explain, and a per-tick reader sees a flag that depends on how long the
+//! session has run rather than on what happened. Flipping it was measured against the private
+//! validation corpus first, on both domains: every figure identical. See `D1` in
+//! `docs/improvements.md`.
 
 #[derive(Clone, Debug)]
 pub struct PageHinkley {
@@ -45,10 +51,10 @@ impl PageHinkley {
     /// Smaller `delta`/`lambda` make the detector more sensitive (fires on smaller, shorter
     /// drifts) - appropriate for a bounded signal such as a `0..1` rate.
     ///
-    /// The mean is KEPT across signals. See [`Self::with_restart`] for the other policy, and the
-    /// module docs for which reader wants which.
+    /// The detector RE-BASELINES on each signal (see the module docs). Use [`Self::with_restart`]
+    /// to opt out.
     pub fn with_params(delta: f64, lambda: f64) -> Self {
-        Self::with_restart(delta, lambda, false)
+        Self::with_restart(delta, lambda, true)
     }
 
     /// As [`Self::with_params`], plus the post-signal policy. `restart_on_signal` re-bases the

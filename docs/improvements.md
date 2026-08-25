@@ -166,12 +166,49 @@ passes `true`. Three tests in `tw-core/tests/core.rs` pin the table above, inclu
 chattering one). The golden digests do not move: the generated corpus leaves `drift_rising` false
 (`benches/bench_gen.rs:172-173`), so no drift predicate is in that matrix.
 
-**Still open: should `true` be the default?** Keeping the mean is a defensible answer to "has this
-ever escalated", and it is the behaviour every calibrated gambling threshold was fitted against, so
-flipping it silently would invalidate work measured elsewhere. But it is a surprising default for a
-primitive named after a change-point test, and the option means the two readings are now at least
-distinguishable in the source. Decide when the private calibration can be re-measured against the
-restart, and record the measurement here either way.
+**Re-measured against the private validation corpus, 2026-08-25.** The blocker on deciding the
+default was that flipping it might invalidate calibration measured elsewhere. It does not. Running
+the private study runners over the labelled RG cohort with `restart_on_signal` forced on, against the
+same runners on the same commit with it off (figures live in the studies repo, not here):
+
+- The restart branch fired **35 652 times** across the cohort, so the policy was unambiguously live.
+- Every study output is **byte-identical**: clean-label, forward-holdout temporal, per-user, and
+  volume-strata. Not "within tolerance" - the same bytes.
+- The ONLY difference anywhere in the corpus, public or private, is in the synthetic narrative: the
+  reported drift day moves EARLIER (day 62 -> 51, day 81 -> 75). Four lines, out of everything.
+  Every lead, score, band, message, weight and metric is unchanged.
+
+The reason is structural rather than lucky: gambling's numbers key off the FIRST actionable day and
+the PEAK score, both fixed at or near the first detection, and the restart by construction can only
+change what happens AFTER a signal. Nothing in the validated set measures that.
+
+**Which turns the argument around.** That moved line is `last_signal_day`, and under the current
+default it can land AFTER the first actionable alert (day 62, when the alert was day 52): it reports
+the last time the detector re-noticed the same break, not when the regime changed. With the restart
+it reads day 51, one day before the alert it explains. So the policy that was kept for fidelity to
+the calibration is the one reporting the less truthful date, and the calibration turns out not to
+depend on it.
+
+**DECIDED 2026-08-25: `true` is now the default.** `PageHinkley::new` and
+`PageHinkley::with_params` re-baseline; `with_restart(delta, lambda, false)` opts back out and stays
+supported for a reader who genuinely wants "is this subject still above their historical norm" - a
+real question, but a different one from the change-point test this primitive is named after.
+
+Measured on BOTH domains before flipping, not just the one that prompted it:
+
+| Corpus | Runner | Effect of the flip |
+|---|---|---|
+| labelled RG cohort | clean-label, temporal, per-user, volume-strata | byte-identical |
+| payment fraud (2 sources) | transaction-level, and calibration with its held-out split | byte-identical |
+
+The only output that moves anywhere is `tw-demo`'s reported drift day (62 -> 51, 81 -> 75): earlier,
+because the detector no longer re-notices a break it already reported. On the chasing profile the
+first actionable alert is day 52, so the OLD default reported a drift day ten days after the alert
+it explains, and the new one reports the day before it. Four lines, and they got more truthful.
+
+Guarded by three tests in `tw-core/tests/core.rs`: the default reports a change point exactly once,
+the opt-out still recurs forever (so the alternative reading cannot rot), and neither invents a
+break on a flat series.
 
 ## Closed
 
