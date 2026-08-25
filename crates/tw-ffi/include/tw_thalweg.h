@@ -25,7 +25,8 @@
  *   3. tw_engine_create               -- compile the .rules pack against those markers
  *   4. tw_engine_ingest per tick      -- push values, get a verdict
  *   5. tw_engine_why / has_flag       -- read the explanation and the decision hooks
- *   6. tw_engine_destroy              -- and tw_config_free
+ *   6. tw_engine_forget                -- when a subject's name is about to be reused
+ *   7. tw_engine_destroy              -- and tw_config_free
  *
  * THREE RULES OF THE BOUNDARY, guaranteed on the Rust side:
  *   1. No panic crosses: every call absorbs and returns a neutral value.
@@ -111,8 +112,17 @@ int32_t tw_config_add_smoothed_marker(TwConfig *cfg, const char *name, double al
  *
  * `delta` is the tolerated slope, `lambda` the accumulated deviation that trips it. Lower lambda =
  * quicker and noisier.
+ *
+ * `restart_on_signal` decides what a declared change point does to the detector's own reference,
+ * and it is the difference between drift being an EVENT and drift being a state:
+ *   - true  : the detector re-bases on the regime it just found. One break, one signal. This is
+ *             what you want if your rules test `drift rising` every tick.
+ *   - false : the reference stays the whole history, so a subject that moved up and STAYED up keeps
+ *             signalling. Right for a reader asking "has this ever escalated", wrong for a tick
+ *             loop, where it makes the flag a function of how long the session has run.
  */
-bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double lambda);
+bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double lambda,
+                           bool restart_on_signal);
 
 /*
  * How many ticks of history the windowed and temporal operators can see. MUST cover the widest
@@ -137,9 +147,14 @@ TwEngine *tw_engine_create(const TwConfig *cfg, const char *rules_src, char *err
 void tw_engine_destroy(TwEngine *handle);
 
 /*
- * Pushes one tick for `subject`: `count` raw marker values IN DECLARATION ORDER, stamped `ts`
- * seconds of host time. Writes the verdict to `out` (may be NULL). Returns false only if the call
- * was malformed.
+ * Pushes one tick for `subject`: `count` raw marker values IN DECLARATION ORDER, stamped `ts` units
+ * of host time (see tw_engine_units_per_second). Writes the verdict to `out` (may be NULL).
+ *
+ * Returns false if the call was malformed, INCLUDING when `count` is not exactly the number of
+ * markers you declared. That is a refusal on purpose: padding a short array with zeros would pin a
+ * marker at 0 for the rest of the session, and a marker pinned at 0 is a rule that never fires,
+ * reported by nothing. The pack compiler already refuses a marker name it does not know; this is
+ * the same contract enforced at the other end.
  *
  * `subject` is any string: one per patrol, per player, per account. The core keeps a separate
  * series and separate state for each, which is what lets one subject escalate while another stays
@@ -150,6 +165,29 @@ void tw_engine_destroy(TwEngine *handle);
  */
 bool tw_engine_ingest(TwEngine *handle, const char *subject, int64_t ts, const double *values,
                       size_t count, TwVerdict *out);
+
+/*
+ * Forgets everything about `subject`: smoothing state, drift accumulator, history window, last
+ * verdict. Returns whether there was anything to forget. Other subjects are untouched.
+ *
+ * CALL THIS WHEN THE THING A SUBJECT NAMES STOPS EXISTING. Subject names normally come from a pool
+ * the host reuses - a slot, a squad id, a session number - and without this the next tenant of a
+ * name inherits its predecessor's series: the same situation then scores differently depending on
+ * who held the name before, which looks exactly like the detector being wrong. It is also what
+ * bounds memory if your subject names are unbounded.
+ */
+bool tw_engine_forget(TwEngine *handle, const char *subject);
+
+/*
+ * How many `ts` units make one second, as the pack's `timebase` directive declares: 1 for the
+ * default (seconds), 1000 for milliseconds. 0 if the handle is NULL.
+ *
+ * CHECK THIS AGAINST YOUR OWN CLOCK AT STARTUP. The pack writes its bounds in seconds and you stamp
+ * whatever you stamp; nothing else here can notice when the two stop agreeing, and the symptom is
+ * every temporal rule quietly meaning something other than what it says. A host that ticks at 4 Hz
+ * and stamps a tick counter is pushing 4 units per second, so its pack must say so.
+ */
+double tw_engine_units_per_second(const TwEngine *handle);
 
 /* Reads back the last verdict of `subject` without ingesting. False if the subject is unknown. */
 bool tw_engine_verdict(const TwEngine *handle, const char *subject, TwVerdict *out);

@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
+use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot, Timebase};
 use tw_core::{Domain, Ema, Event, PageHinkley, level_of};
 
 /// How the core maintains one marker across the stream.
@@ -75,6 +75,14 @@ pub struct DriftSpec {
     pub marker: usize,
     pub delta: f64,
     pub lambda: f64,
+    /// Whether a declared change point re-bases the detector on the regime it just found
+    /// ([`PageHinkley::with_restart`]).
+    ///
+    /// A host that reads `drift rising` as a per-tick boolean almost always wants `true`. Without
+    /// it the reference stays the whole history, so the same break keeps tripping the detector and
+    /// the rules see a flickering STATE where the pack says EVENT. `false` keeps the historical
+    /// behaviour, which is what a reader interested in "has this subject ever escalated" wants.
+    pub restart_on_signal: bool,
 }
 
 /// Everything the host declares. One `Config` plus one `.rules` pack is a complete domain.
@@ -125,9 +133,11 @@ impl tw_core::dsl::IndicatorRegistry for Registry<'_> {
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub subject: String,
-    /// Seconds of host time. The temporal operators' bounds are expressed on this axis, so it must
-    /// advance for `precedes within N seconds` and `during ... for at least N seconds` to mean
-    /// anything.
+    /// Host time, in the unit the pack declared with `timebase` (seconds unless it says otherwise).
+    /// The temporal operators' bounds live on this axis, so it must advance for `precedes within N
+    /// seconds` and `during ... for at least N seconds` to mean anything - and it must advance in
+    /// the DECLARED unit, or those bounds quietly mean something else. Compare
+    /// [`MarkerDomain::timebase`] against what you actually stamp.
     pub ts: i64,
     pub raw: Vec<f64>,
 }
@@ -226,6 +236,13 @@ impl MarkerDomain {
     pub fn config(&self) -> &Config {
         &self.config
     }
+
+    /// The unit the compiled pack expresses its temporal bounds in. A host reads this to check
+    /// that what it stamps [`Sample::ts`] with is what the pack was written against: the two are
+    /// coupled, and nothing else in the surface can notice when they part company.
+    pub fn timebase(&self) -> Timebase {
+        self.pack.timebase
+    }
 }
 
 impl Domain for MarkerDomain {
@@ -244,7 +261,7 @@ impl Domain for MarkerDomain {
             st.drift = self
                 .config
                 .drift
-                .map(|d| PageHinkley::with_params(d.delta, d.lambda));
+                .map(|d| PageHinkley::with_restart(d.delta, d.lambda, d.restart_on_signal));
         }
         st.tick += 1;
 
@@ -373,6 +390,7 @@ mod tests {
                 marker: 0,
                 delta: 0.01,
                 lambda: 0.15,
+                restart_on_signal: true,
             }),
             window_cap: 16,
             score_alpha: 0.5,

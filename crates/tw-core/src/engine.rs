@@ -37,4 +37,18 @@ impl<D: Domain> Engine<D> {
     pub fn state(&self, account: &str) -> Option<&D::State> {
         self.accounts.get(account)
     }
+
+    /// Drops everything the engine remembers about `account`; returns whether there was anything.
+    /// The next event under that name starts a fresh series.
+    ///
+    /// The counterpart to [`Self::state`], and it is not merely housekeeping. An account NAME is
+    /// the caller's, and a caller that reuses names from a pool (a slot, a squad id, a session
+    /// number) otherwise hands the next tenant the previous one's smoothing state, drift
+    /// accumulator and history window - so the same situation scores differently depending on who
+    /// held the name before. Without this the only cure is to rebuild the engine, which would also
+    /// throw away every OTHER account. It is also what bounds `accounts` for a caller whose names
+    /// are unbounded.
+    pub fn forget(&mut self, account: &str) -> bool {
+        self.accounts.remove(account).is_some()
+    }
 }
