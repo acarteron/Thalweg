@@ -40,6 +40,14 @@ pub struct TwConfig {
 /// A running detector: the compiled pack plus the per-subject state of every subject seen so far.
 pub struct TwEngine {
     engine: Engine<MarkerDomain>,
+    /// How many markers the config declared. Cached here so [`tw_engine_ingest`] can REJECT a
+    /// value array of the wrong length instead of padding it with zeros - a marker silently pinned
+    /// at 0 is a rule that silently never fires, which is the exact failure the pack compiler
+    /// exists to make loud.
+    marker_count: usize,
+    /// Axis units per second, from the pack's `timebase`. Exposed so a host can check its own
+    /// clock against what the pack was written for.
+    units_per_second: f64,
 }
 
 /// The verdict for one tick. `#[repr(C)]`: this layout is the contract with the host.
@@ -149,6 +157,12 @@ unsafe fn add_marker(
 /// Points the drift detector at marker `index` with Page-Hinkley parameters `delta`/`lambda`.
 /// Returns false if the index is unknown. This is the single `drift_rising` channel the DSL sees.
 ///
+/// `restart_on_signal` says what a declared change point does to the detector's own reference.
+/// Pass `true` if your rules read drift as a per-tick EVENT: the detector then re-bases on the
+/// regime it just found, so one break is reported once. Pass `false` to keep the whole history as
+/// the reference, which suits a reader asking "has this subject ever escalated" and keeps
+/// signalling while the subject stays above its historical norm.
+///
 /// # Safety
 /// `cfg` must be a valid config handle or null.
 #[unsafe(no_mangle)]
@@ -157,6 +171,7 @@ pub unsafe extern "C" fn tw_config_track_drift(
     index: i32,
     delta: f64,
     lambda: f64,
+    restart_on_signal: bool,
 ) -> bool {
     if cfg.is_null() || index < 0 {
         return false;
@@ -171,6 +186,7 @@ pub unsafe extern "C" fn tw_config_track_drift(
             marker: idx,
             delta,
             lambda,
+            restart_on_signal,
         });
         true
     }))
@@ -237,10 +253,16 @@ pub unsafe extern "C" fn tw_engine_create(
             return std::ptr::null_mut();
         };
         let config = unsafe { &*cfg }.inner.clone();
+        let marker_count = config.markers.len();
         match MarkerDomain::new(config, src) {
-            Ok(domain) => Box::into_raw(Box::new(TwEngine {
-                engine: Engine::new(domain),
-            })),
+            Ok(domain) => {
+                let units_per_second = domain.timebase().units_per_second() as f64;
+                Box::into_raw(Box::new(TwEngine {
+                    engine: Engine::new(domain),
+                    marker_count,
+                    units_per_second,
+                }))
+            }
             Err(message) => {
                 unsafe { write_cstr(&message, err, err_cap) };
                 std::ptr::null_mut()
@@ -263,9 +285,14 @@ pub unsafe extern "C" fn tw_engine_destroy(handle: *mut TwEngine) {
 }
 
 /// Pushes one tick for `subject`: `count` raw marker values, in declaration order, stamped at `ts`
-/// SECONDS of host time. Writes the verdict to `out` (which may be null).
+/// units of host time (see [`tw_engine_units_per_second`]). Writes the verdict to `out` (which may
+/// be null).
 ///
-/// Returns false only if the call was malformed (null handle or values, unreadable subject).
+/// Returns false if the call was malformed: null handle or values, unreadable subject, or `count`
+/// that is not exactly the number of markers the config declared. That last one is a REFUSAL, not
+/// a tolerance: padding a short array with zeros would pin a marker at 0 for the whole session, and
+/// a marker pinned at 0 is a rule that never fires, reported by nothing. The pack compiler already
+/// refuses a name it does not know; this is the same failure at the other end of the same contract.
 ///
 /// `ts` matters: the temporal operators' bounds are expressed on this axis, so a host that always
 /// passes 0 will find that `precedes within N seconds` never matches.
@@ -289,6 +316,9 @@ pub unsafe extern "C" fn tw_engine_ingest(
         let Ok(subject) = (unsafe { CStr::from_ptr(subject) }).to_str() else {
             return false;
         };
+        if count != unsafe { &*handle }.marker_count {
+            return false;
+        }
         let raw = unsafe { std::slice::from_raw_parts(values, count) }.to_vec();
         let handle = unsafe { &mut *handle };
         let verdict = handle.engine.ingest(Sample {
@@ -350,6 +380,49 @@ pub unsafe extern "C" fn tw_engine_verdict(
         }
     }))
     .unwrap_or(false)
+}
+
+/// Forgets everything the engine remembers about `subject`: its smoothing state, its drift
+/// accumulator, its history window and its last verdict. Returns whether there was anything to
+/// forget. Other subjects are untouched.
+///
+/// Call this when the thing a subject NAMED stops existing. Subject names usually come from a pool
+/// the host reuses (a slot, a squad id, a session number), and without this the next tenant of a
+/// name inherits the previous one's state: the same situation then scores differently depending on
+/// who held the name before it, which is indistinguishable from the detector being wrong. It is
+/// also what bounds memory for a host whose subject names are unbounded.
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_forget(handle: *mut TwEngine, subject: *const c_char) -> bool {
+    if handle.is_null() || subject.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(subject) = (unsafe { CStr::from_ptr(subject) }).to_str() else {
+            return false;
+        };
+        unsafe { &mut *handle }.engine.forget(subject)
+    }))
+    .unwrap_or(false)
+}
+
+/// How many `ts` units make one second, as the pack's `timebase` directive declares (1 for the
+/// default seconds, 1000 for milliseconds). 0 if the handle is null.
+///
+/// Check this against your own clock at startup. The pack writes its bounds in seconds and the host
+/// stamps whatever it stamps; nothing else in this surface can notice when the two stop agreeing,
+/// and the symptom is every temporal rule quietly meaning something other than what it says.
+///
+/// # Safety
+/// `handle` must be valid or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_units_per_second(handle: *const TwEngine) -> f64 {
+    if handle.is_null() {
+        return 0.0;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe { &*handle }.units_per_second)).unwrap_or(0.0)
 }
 
 /// Was decision flag `flag` raised by `subject`'s last tick? This is how a host wires a rule to an
@@ -524,7 +597,7 @@ mod tests {
             let rate = tw_config_add_smoothed_marker(cfg, c"rate".as_ptr(), 0.3, 1.0);
             let spike = tw_config_add_marker(cfg, c"spike".as_ptr());
             assert_eq!((rate, spike), (0, 1), "les indices suivent la declaration");
-            assert!(tw_config_track_drift(cfg, rate, 0.01, 0.15));
+            assert!(tw_config_track_drift(cfg, rate, 0.01, 0.15, true));
             tw_config_set_window(cfg, 32);
 
             let rules = c"rule hot:\n  when rate high\n  then add 20 points\n  because \"soutenu\"\n\nrule burst:\n  when spike high\n  then flag on alarm\n  because \"impulsion\"\n";
@@ -632,6 +705,7 @@ mod tests {
                 c"s".as_ptr(),
                 c"f".as_ptr()
             ));
+            assert!(!tw_engine_forget(std::ptr::null_mut(), c"s".as_ptr()));
             tw_engine_destroy(std::ptr::null_mut());
             tw_config_free(std::ptr::null_mut());
             assert_eq!(
@@ -644,8 +718,140 @@ mod tests {
             assert_eq!(tw_config_add_marker(cfg, c"dup".as_ptr()), 0);
             assert_eq!(tw_config_add_marker(cfg, c"dup".as_ptr()), -1);
             // Une derive sur un indice inconnu est refusee.
-            assert!(!tw_config_track_drift(cfg, 99, 0.1, 0.1));
+            assert!(!tw_config_track_drift(cfg, 99, 0.1, 0.1, true));
             tw_config_free(cfg);
+        }
+    }
+
+    /// Forgetting a subject must actually erase its SERIES, not just its last verdict. The check
+    /// that matters is the smoothed marker: an `Ema` that was warmed to ~1.0 and then forgotten has
+    /// to RESEED on the next value, so a fresh tenant of the name reads what it pushed rather than
+    /// what its predecessor left behind.
+    #[test]
+    fn forgetting_a_subject_restarts_its_series() {
+        unsafe {
+            let cfg = tw_config_new();
+            tw_config_add_smoothed_marker(cfg, c"rate".as_ptr(), 0.3, 1.0);
+            let engine = tw_engine_create(
+                cfg,
+                c"rule hot:\n  when rate high\n  then add 10 points\n  because \"x\"\n".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            );
+            tw_config_free(cfg);
+
+            let hot = [1.0];
+            for ts in 0..20 {
+                tw_engine_ingest(
+                    engine,
+                    c"slot0".as_ptr(),
+                    ts,
+                    hot.as_ptr(),
+                    1,
+                    std::ptr::null_mut(),
+                );
+            }
+            let warm = tw_engine_marker(engine, c"slot0".as_ptr(), 0);
+            assert!(warm > 0.9, "le marqueur est chaud, got {warm}");
+
+            assert!(tw_engine_forget(engine, c"slot0".as_ptr()));
+            assert!(
+                !tw_engine_forget(engine, c"slot0".as_ptr()),
+                "oublier deux fois ne trouve plus rien"
+            );
+            let mut verdict = TwVerdict::default();
+            assert!(
+                !tw_engine_verdict(engine, c"slot0".as_ptr(), &mut verdict),
+                "le sujet a disparu"
+            );
+
+            // Le nouveau locataire du meme nom repart de zero, pas de l'etat du precedent.
+            let cold = [0.0];
+            tw_engine_ingest(
+                engine,
+                c"slot0".as_ptr(),
+                20,
+                cold.as_ptr(),
+                1,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(
+                tw_engine_marker(engine, c"slot0".as_ptr(), 0),
+                0.0,
+                "l'Ema reseede sur la premiere valeur du nouveau locataire"
+            );
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// A value array of the wrong length is REFUSED. Padding it would pin a marker at 0 for the
+    /// whole session, and nothing downstream could tell that from a marker that is genuinely quiet.
+    #[test]
+    fn a_wrong_value_count_is_refused() {
+        unsafe {
+            let cfg = tw_config_new();
+            tw_config_add_smoothed_marker(cfg, c"rate".as_ptr(), 0.3, 1.0);
+            tw_config_add_marker(cfg, c"spike".as_ptr());
+            let engine = tw_engine_create(
+                cfg,
+                c"rule hot:\n  when rate high\n  then add 10 points\n  because \"x\"\n".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            );
+            tw_config_free(cfg);
+
+            let short = [1.0];
+            let right = [1.0, 0.0];
+            let long = [1.0, 0.0, 1.0];
+            assert!(
+                !tw_engine_ingest(engine, c"s".as_ptr(), 0, short.as_ptr(), 1, std::ptr::null_mut()),
+                "un tableau trop court est refuse"
+            );
+            assert!(
+                !tw_engine_ingest(engine, c"s".as_ptr(), 0, long.as_ptr(), 3, std::ptr::null_mut()),
+                "un tableau trop long aussi: c'est le meme desaccord"
+            );
+            assert!(
+                tw_engine_ingest(engine, c"s".as_ptr(), 0, right.as_ptr(), 2, std::ptr::null_mut()),
+                "le bon compte passe"
+            );
+            // Le sujet n'existe que par l'ingest VALIDE: les deux refus n'ont rien cree.
+            let mut verdict = TwVerdict::default();
+            assert!(
+                tw_engine_verdict(engine, c"s".as_ptr(), &mut verdict),
+                "le seul ingest accepte a bien cree le sujet"
+            );
+            assert!(
+                !tw_engine_verdict(engine, c"jamais".as_ptr(), &mut verdict),
+                "et rien d'autre n'a ete cree en chemin"
+            );
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// The pack's time axis crosses the ABI, so a host can check it against its own clock instead
+    /// of discovering the mismatch as rules that never fire.
+    #[test]
+    fn the_pack_reports_its_time_axis() {
+        unsafe {
+            let cfg = tw_config_new();
+            tw_config_add_marker(cfg, c"a".as_ptr());
+            let rules = c"rule r:\n  when a high\n  then add 1 points\n  because \"x\"\n";
+            let engine = tw_engine_create(cfg, rules.as_ptr(), std::ptr::null_mut(), 0);
+            assert_eq!(
+                tw_engine_units_per_second(engine),
+                1.0,
+                "par defaut le pack parle en secondes"
+            );
+            tw_engine_destroy(engine);
+
+            let ms = c"timebase milliseconds\nrule r:\n  when a high\n  then add 1 points\n  because \"x\"\n";
+            let engine = tw_engine_create(cfg, ms.as_ptr(), std::ptr::null_mut(), 0);
+            assert_eq!(tw_engine_units_per_second(engine), 1000.0);
+            tw_engine_destroy(engine);
+            tw_config_free(cfg);
+
+            assert_eq!(tw_engine_units_per_second(std::ptr::null()), 0.0);
         }
     }
 

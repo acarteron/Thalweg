@@ -21,7 +21,8 @@ use super::ast::*;
 /// predicates need. Built by the domain from its indicator vector and history.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// Seconds since the epoch for this tick (used by `Span::Seconds` windows).
+    /// The host's timestamp for this tick, in the pack's [`Timebase`] units (used by
+    /// `Span::Units` windows and by every temporal bound).
     pub seconds: i64,
     /// Marker values indexed exactly as the registry indexes them.
     pub markers: Vec<f64>,
@@ -47,7 +48,7 @@ pub trait EvalCtx {
     fn window(&self) -> &[Snapshot] {
         &[]
     }
-    /// Seconds since the epoch for the current tick (for `Span::Seconds` windows).
+    /// The host's timestamp for the current tick, in the pack's [`Timebase`] units.
     fn now_seconds(&self) -> i64 {
         0
     }
@@ -88,9 +89,23 @@ pub struct CompiledPack {
     pub simple: Vec<SimpleRule>,
     pub compiled: Vec<CompiledRule>,
     pub bonus_cap: f64,
+    /// The unit every temporal quantity in this pack is expressed in (the `timebase` directive).
+    /// Carried so a HOST can check that what it stamps its events with is what the pack was
+    /// written against, and so provenance renders in the unit the author wrote.
+    pub timebase: Timebase,
     /// Marker names by index (see [`crate::dsl::ast::Program::marker_names`]), used only to render
     /// provenance. Carried from the resolver so [`CompiledPack::explain`] can name what matched.
     pub marker_names: Vec<String>,
+}
+
+/// What the provenance renderers need to turn a compiled rule back into words: the pack's own
+/// vocabulary. Bundled rather than passed as two arguments because it is threaded through every
+/// renderer, and because these two are the same kind of thing - compile-time data whose only job is
+/// to keep an internal representation out of the one output meant to be read.
+#[derive(Clone, Copy)]
+struct Vocab<'a> {
+    names: &'a [String],
+    timebase: Timebase,
 }
 
 /// WHY a rule fired, one level below the rule's `reason`: the matched operand/branch path and the
@@ -176,6 +191,7 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
         simple,
         compiled,
         bonus_cap: prog.bonus_cap,
+        timebase: prog.timebase,
         marker_names: prog.marker_names.clone(),
     }
 }
@@ -228,6 +244,14 @@ impl CompiledPack {
     /// from the pack, no allocation) and its [`Witness`] (rendered here - the one allocation, paid
     /// only when a caller wants an explanation). `ctx` must be the context the rule fired against,
     /// so the witness names the matched branch and tick exactly as an eager render would have.
+    /// The pack's own vocabulary, for the provenance renderers.
+    fn vocab(&self) -> Vocab<'_> {
+        Vocab {
+            names: &self.marker_names,
+            timebase: self.timebase,
+        }
+    }
+
     pub fn explain(&self, fired: &Fired, ctx: &dyn EvalCtx) -> Explanation<'_> {
         let at = ctx.window().last().map(|s| s.seconds);
         match fired.rule {
@@ -252,7 +276,7 @@ impl CompiledPack {
                     id: &r.id,
                     reason: &r.because,
                     witness: Witness {
-                        detail: explain_trigger(&r.when, ctx, &self.marker_names),
+                        detail: explain_trigger(&r.when, ctx, self.vocab()),
                         at_seconds: at,
                     },
                 }
@@ -301,21 +325,21 @@ pub fn eval_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
 // so a witness is readable on its own; the rule's `id`/`reason` supply the human meaning, the
 // witness supplies the WHERE. The table is compile-time data - the eval path never touches it.
 
-fn explain_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx, names: &[String]) -> String {
+fn explain_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> String {
     match t {
-        Trigger::Level(c) => render_condition(c, names),
-        Trigger::Event(e) => explain_event(e, ctx, names),
+        Trigger::Level(c) => render_condition(c, voc),
+        Trigger::Event(e) => explain_event(e, ctx, voc),
     }
 }
 
-fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, names: &[String]) -> String {
+fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> String {
     match e {
-        EventExpr::Becomes(s) => format!("becomes {}", render_state(s, names)),
+        EventExpr::Becomes(s) => format!("becomes {}", render_state(s, voc)),
         EventExpr::Occurs { event, state } => {
             format!(
                 "{} occurs while {}",
-                explain_event(event, ctx, names),
-                render_state(state, names)
+                explain_event(event, ctx, voc),
+                render_state(state, voc)
             )
         }
         EventExpr::OccursState {
@@ -324,29 +348,29 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, names: &[String]) -
             bound,
         } => format!(
             "{} occurs{} while {}",
-            render_state(first, names),
-            bound_suffix(*bound),
-            render_state(second, names)
+            render_state(first, voc),
+            bound_suffix(*bound, voc.timebase),
+            render_state(second, voc)
         ),
         EventExpr::During { event, state } => {
             format!(
                 "{} during {}",
-                explain_event(event, ctx, names),
-                render_state(state, names)
+                explain_event(event, ctx, voc),
+                render_state(state, voc)
             )
         }
         EventExpr::Absent { event, state } => {
             format!(
                 "no {} during {}",
-                explain_event(event, ctx, names),
-                render_state(state, names)
+                explain_event(event, ctx, voc),
+                render_state(state, voc)
             )
         }
         EventExpr::Precedes { first, then, bound } => format!(
             "{} precedes{} {}",
-            explain_event(first, ctx, names),
-            bound_suffix(*bound),
-            explain_event(then, ctx, names)
+            explain_event(first, ctx, voc),
+            bound_suffix(*bound, voc.timebase),
+            explain_event(then, ctx, voc)
         ),
         EventExpr::Overlapping {
             first,
@@ -354,72 +378,75 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, names: &[String]) -
             bound,
         } => format!(
             "{} overlapping{} {}",
-            render_state(first, names),
-            bound_suffix(*bound),
-            render_state(second, names)
+            render_state(first, voc),
+            bound_suffix(*bound, voc.timebase),
+            render_state(second, voc)
         ),
         EventExpr::Or(items) => match items.iter().position(|x| eval_event(x, ctx)) {
-            Some(i) => format!("or#{i}({})", explain_event(&items[i], ctx, names)),
+            Some(i) => format!("or#{i}({})", explain_event(&items[i], ctx, voc)),
             None => "or(no branch fired)".to_string(),
         },
         EventExpr::And(items) => match items.iter().position(|x| eval_event(x, ctx)) {
             Some(i) => format!(
                 "and[completed by #{i}: {}]",
-                explain_event(&items[i], ctx, names)
+                explain_event(&items[i], ctx, voc)
             ),
             None => "and(incomplete)".to_string(),
         },
     }
 }
 
-fn render_state(s: &StateExpr<Resolved>, names: &[String]) -> String {
-    let base = render_condition(&s.cond, names);
+fn render_state(s: &StateExpr<Resolved>, voc: Vocab) -> String {
+    let base = render_condition(&s.cond, voc);
+    let unit = voc.timebase.suffix();
     match s.duration {
         None => base,
-        Some(Duration::AtLeast(t)) => format!("{base} for>={t}s"),
-        Some(Duration::LessThan(t)) => format!("{base} for<{t}s"),
+        Some(Duration::AtLeast(t)) => format!("{base} for>={t}{unit}"),
+        Some(Duration::LessThan(t)) => format!("{base} for<{t}{unit}"),
     }
 }
 
-fn render_condition(c: &Condition<Resolved>, names: &[String]) -> String {
+fn render_condition(c: &Condition<Resolved>, voc: Vocab) -> String {
     match c {
-        Condition::All(v) => format!(
+        Condition::All(items) => format!(
             "({})",
-            v.iter()
-                .map(|c| render_condition(c, names))
+            items
+                .iter()
+                .map(|c| render_condition(c, voc))
                 .collect::<Vec<_>>()
                 .join(" and ")
         ),
-        Condition::Any(v) => format!(
+        Condition::Any(items) => format!(
             "({})",
-            v.iter()
-                .map(|c| render_condition(c, names))
+            items
+                .iter()
+                .map(|c| render_condition(c, voc))
                 .collect::<Vec<_>>()
                 .join(" or ")
         ),
-        Condition::Not(i) => format!("not {}", render_condition(i, names)),
+        Condition::Not(i) => format!("not {}", render_condition(i, voc)),
         Condition::Windowed { inner, span } => {
             format!(
                 "{} over {}",
-                render_condition(inner, names),
-                render_span(*span)
+                render_condition(inner, voc),
+                render_span(*span, voc.timebase)
             )
         }
-        Condition::Pred(p) => render_pred(p, names),
+        Condition::Pred(p) => render_pred(p, voc),
     }
 }
 
-fn render_pred(p: &Predicate<Resolved>, names: &[String]) -> String {
+fn render_pred(p: &Predicate<Resolved>, voc: Vocab) -> String {
     match p {
         Predicate::Marker { marker, cmp } => {
-            format!("{}{}", marker_label(names, *marker), render_cmp(*cmp))
+            format!("{}{}", marker_label(voc.names, *marker), render_cmp(*cmp))
         }
-        Predicate::AnyHigh(v) => format!("any[{}]>=0.35", marker_list(names, v)),
-        Predicate::AllHigh(v) => format!("all[{}]>=0.35", marker_list(names, v)),
-        Predicate::NoneHigh(v) => format!("none[{}]<0.35", marker_list(names, v)),
+        Predicate::AnyHigh(idxs) => format!("any[{}]>=0.35", marker_list(voc.names, idxs)),
+        Predicate::AllHigh(idxs) => format!("all[{}]>=0.35", marker_list(voc.names, idxs)),
+        Predicate::NoneHigh(idxs) => format!("none[{}]<0.35", marker_list(voc.names, idxs)),
         Predicate::DriftRising => "drift-rising".to_string(),
         Predicate::AbovePopQuantile { marker, q } => {
-            format!("{}>quantile{q}", marker_label(names, *marker))
+            format!("{}>quantile{q}", marker_label(voc.names, *marker))
         }
         Predicate::ScoreAtLeast(t) => format!("score>={t}"),
         Predicate::ScoreAbovePopQuantile(q) => format!("score>quantile{q}"),
@@ -455,19 +482,20 @@ fn render_cmp(c: Comparator) -> String {
     }
 }
 
-fn render_span(s: Span) -> String {
+fn render_span(s: Span, tb: Timebase) -> String {
     match s {
         Span::Events(n) => format!("{n} events"),
         Span::Days(n) => format!("{n} days"),
-        Span::Seconds(n) => format!("{n}s"),
+        Span::Units(n) => format!("{n}{}", tb.suffix()),
     }
 }
 
-fn bound_suffix(b: Option<Bound>) -> String {
+fn bound_suffix(b: Option<Bound>, tb: Timebase) -> String {
+    let unit = tb.suffix();
     match b {
         None => String::new(),
-        Some(Bound::Within(t)) => format!(" within {t}s"),
-        Some(Bound::AtLeast(t)) => format!(" >={t}s"),
+        Some(Bound::Within(t)) => format!(" within {t}{unit}"),
+        Some(Bound::AtLeast(t)) => format!(" >={t}{unit}"),
     }
 }
 
@@ -726,7 +754,7 @@ fn eval_overlapping(
     }
     let t1 = state_run_start(first, w, now - 1, ctx); // first ran [t1, now-1]
     let t2 = state_run_start(second, w, now, ctx); // second runs [t2, now]
-    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
+                                                   // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
     if t2 <= t1 {
         return false;
     }
@@ -821,7 +849,7 @@ impl EvalCtx for SnapCtx<'_> {
 }
 
 /// `inner` must hold across the ticks the span covers: the last N consecutive ticks for
-/// `Events`/`Days`, every tick within the duration for `Seconds`. Reuses the sustained
+/// `Events`/`Days`, every tick within the duration for `Units`. Reuses the sustained
 /// mechanism. With too little history to fill an `Events`/`Days` window, the condition is false.
 fn eval_windowed(inner: &Condition<Resolved>, span: Span, ctx: &dyn EvalCtx) -> bool {
     let window = ctx.window();
@@ -840,7 +868,7 @@ fn eval_windowed(inner: &Condition<Resolved>, span: Span, ctx: &dyn EvalCtx) -> 
                 .take(k)
                 .all(|snap| eval_condition(inner, &SnapCtx { snap, parent: ctx }))
         }
-        Span::Seconds(s) => {
+        Span::Units(s) => {
             let cutoff = ctx.now_seconds() - s as i64;
             let covered: Vec<&Snapshot> = window
                 .iter()

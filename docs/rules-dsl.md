@@ -82,7 +82,8 @@ adoption of a general CEP runtime.
 ## Grammar (EBNF)
 
 ```ebnf
-program    = { "bonus" "cap" number | group | rule | channel | alert } ;
+program    = [ timebase ] { "bonus" "cap" number | group | rule | channel | alert } ;
+timebase   = "timebase" ( "seconds" | "milliseconds" ) ;   (* default: seconds *)
 group      = "group" ident "=" "[" ident { "," ident } "]" ;
 rule       = "rule" ident ":" "when" trigger "then" effect "because" string ;
 channel    = "channel" ident ":" "weights" "{" weight { "," weight } "}"
@@ -138,6 +139,35 @@ span       = number ( "seconds" | "minutes" | "hours" ) ;
 window forms parse to the same node; `sustained over N days` is gambling-friendly sugar for
 `over the last N days`.
 
+### `timebase`: what the host's timestamps are counted in
+
+Every temporal bound above is compared against the timestamps the HOST stamps its events with, and
+those two have to agree on a unit. `timebase` is where the pack says which one:
+
+```
+timebase milliseconds
+
+rule riposte:
+  when becomes hit high precedes within 500 milliseconds becomes kill high
+  ...
+```
+
+Durations are always AUTHORED in human units (`seconds`, `minutes`, `hours`); the directive only
+says how to count them out on the host's axis. With `timebase milliseconds`, `within 2 seconds`
+compiles to `2000`, and the host is expected to stamp milliseconds. Seconds is the default and the
+identity, so a pack that says nothing behaves exactly as packs did before the directive existed.
+
+It exists because the unit used to be implicit. A host sampling faster than 1 Hz cannot stamp whole
+seconds without making every event inside one second simultaneous, so it stamps ticks instead - and
+then `within 2 seconds` silently means "2 ticks", which at 4 Hz is half a second. Nothing could
+detect that: the pack looked right, the host looked right, and only the rules were wrong. Declaring
+the axis makes it checkable, and `tw_engine_units_per_second` is how a host checks it at startup.
+
+Two constraints follow from the parser scaling durations as it reads them: the directive must come
+before the first rule (it says so if it does not), and it may only appear once. It is read at
+statement position rather than pre-scanned, so a MARKER called `timebase` still parses - keywords
+are not reserved in this grammar.
+
 The temporal operators are SORT-CONSTRAINED: `precedes` takes (event, event), `during` takes
 (event, state), `overlapping` takes (state, state), and `occurs while` takes (event-or-state,
 state) - the state-left form is the two-state superposition, the event-left form is
@@ -169,7 +199,9 @@ pub struct Program {
     pub channels: Vec<Channel>,
     pub alert:    Option<Alert>,
     pub bonus_cap: f64,                               // the `bonus cap N` directive; INFINITY if absent
+    pub timebase: Timebase,                           // the `timebase` directive; Seconds if absent
 }
+pub enum Timebase { Seconds, Milliseconds }           // unit of the HOST's timestamp axis
 pub struct Group   { pub name: String, pub members: Vec<String> }
 pub struct Rule    { pub id: String, pub when: Trigger, pub then: Effect, pub because: String }
 pub struct Channel { pub id: String, pub weights: Vec<(String, f64)>, pub actionable: Condition }
@@ -206,10 +238,10 @@ pub enum Effect { Add(f64), Dampen(f64), Flag(String) }
 
 // A STATE: a level condition, optionally filtered by how long its current run has lasted.
 pub struct StateExpr { pub cond: Condition, pub duration: Option<Duration> }
-pub enum Duration { AtLeast(u32), LessThan(u32) }      // seconds; "for at least t" / "less than t"
+pub enum Duration { AtLeast(u32), LessThan(u32) }      // timebase units; "for at least t" / "less than t"
 
-// A per-operator temporal bound (seconds). `within t` (<= t) is the upper bound; the lower bound
-// is `by t` for precedes, `for t` for overlapping/occurs.
+// A per-operator temporal bound, in timebase units. `within t` (<= t) is the upper bound; the
+// lower bound is `by t` for precedes, `for t` for overlapping/occurs.
 pub enum Bound { Within(u32), AtLeast(u32) }
 
 // An EVENT: something that fires at an INSTANT. Sort-distinct from StateExpr (see the grammar).
@@ -244,14 +276,14 @@ pub trait EvalCtx {
     fn drift_rising(&self) -> bool { false }                // Page-Hinkley state
     fn quantile(&self, idx: usize, q: f64) -> f64 { INF }   // calibrated table (unlabelled data)
     fn window(&self) -> &[Snapshot] { &[] }                 // recent ticks, most recent LAST
-    fn now_seconds(&self) -> i64 { 0 }                      // current tick's epoch seconds
+    fn now_seconds(&self) -> i64 { 0 }                      // current tick, in timebase units
     fn score(&self) -> f64 { 0.0 }                          // a channel's banded score
     fn score_quantile(&self, q: f64) -> f64 { INF }         // population quantile of the score
 }
 
 // One tick's already-computed values, built by the domain from its indicator vector + history.
 pub struct Snapshot {
-    pub seconds: i64,        // epoch seconds for this tick (Span::Seconds windows, witness time)
+    pub seconds: i64,        // this tick's host timestamp, in TIMEBASE UNITS (Span::Units windows, witness time)
     pub markers: Vec<f64>,   // marker values, indexed exactly as the registry indexes them
     pub drift_rising: bool,  // the drift detector's state at this tick
 }

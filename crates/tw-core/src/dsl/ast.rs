@@ -37,6 +37,11 @@ pub struct Program<N: Names> {
     pub alert: Option<Alert>,
     /// Cap on the summed `Add` bonus (the `bonus cap N` directive). `INFINITY` if undeclared.
     pub bonus_cap: f64,
+    /// The unit of the host's timestamp axis (the `timebase <unit>` directive). Every temporal
+    /// quantity in this program is already expressed in it: the parser scaled the authored
+    /// durations on the way in, so nothing downstream converts. [`Timebase::Seconds`] if
+    /// undeclared, which is the identity and leaves every pre-existing pack unchanged.
+    pub timebase: Timebase,
     /// Marker NAMES by index, as the pack wrote them. Filled by the resolver (empty on a
     /// [`Parsed`] program, which still carries names inline). It exists so provenance can say
     /// `rapid-losses >= 0.70` instead of `m3 >= 0.70`: resolution replaces names with indices, and
@@ -97,21 +102,64 @@ pub enum Condition<N: Names> {
 
 /// A duration filter on a STATE (`is v for at least t` / `is v less than t`): the state is only
 /// considered to hold once its current run has lasted >= t (`AtLeast`), or while it is still < t
-/// (`LessThan`). Seconds.
+/// (`LessThan`). In [`Timebase`] units, like every other temporal quantity here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Duration {
     AtLeast(u32),
     LessThan(u32),
 }
 
-/// An optional temporal BOUND on a composite operator, in seconds. `Within` caps the composition's
-/// span at <= t (`within t`); `AtLeast` requires >= t (`by t` for precedes, `for t` for
-/// overlapping / occurs). What "span" means is per operator (gap for precedes, overlap length for
-/// overlapping / occurs-of-two-states).
+/// An optional temporal BOUND on a composite operator, in [`Timebase`] units. `Within` caps the
+/// composition's span at <= t (`within t`); `AtLeast` requires >= t (`by t` for precedes, `for t`
+/// for overlapping / occurs). What "span" means is per operator (gap for precedes, overlap length
+/// for overlapping / occurs-of-two-states).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
     Within(u32),
     AtLeast(u32),
+}
+
+/// The unit of the timestamp axis the HOST stamps its events with, declared by the pack's
+/// `timebase` directive and defaulting to seconds.
+///
+/// Every temporal quantity in a compiled pack ([`Duration`], [`Bound`], [`Span::Units`]) is
+/// expressed in these units, and the parser converts the durations the author wrote in human units
+/// into them. That conversion is the whole point: `within 2 seconds` means two seconds whatever
+/// the host's clock granularity, instead of meaning "2" and hoping the host agrees.
+///
+/// It exists because the unit used to be implicit and hard-coded to seconds. A host that samples
+/// faster than 1 Hz cannot stamp in whole seconds without making every event inside one second
+/// simultaneous, so it stamps in ticks instead and every bound in its pack silently means something
+/// other than what it says. Declaring the axis makes that a property of the pack, checkable against
+/// what the host actually pushes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Timebase {
+    /// The host stamps in whole seconds. The historical behaviour, and the default, so every pack
+    /// written before the directive existed keeps its exact meaning.
+    #[default]
+    Seconds,
+    /// The host stamps in milliseconds: sub-second orderings survive, and `within 1 second` is
+    /// expressible.
+    Milliseconds,
+}
+
+impl Timebase {
+    /// How many axis units make one second. The factor the parser scales authored durations by.
+    pub fn units_per_second(self) -> u32 {
+        match self {
+            Timebase::Seconds => 1,
+            Timebase::Milliseconds => 1000,
+        }
+    }
+
+    /// The suffix provenance renders quantities with, so a witness reads in the unit the pack
+    /// declared rather than in a raw count the reader has to convert.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Timebase::Seconds => "s",
+            Timebase::Milliseconds => "ms",
+        }
+    }
 }
 
 /// A STATE expression (Maloya `is`): something that HOLDS over an interval. In this core a state
@@ -193,13 +241,14 @@ pub enum Trigger<N: Names> {
     Event(EventExpr<N>),
 }
 
-/// A window length. `hours`/`minutes` are lowered to [`Span::Seconds`] in the parser, so the
+/// A window length. `hours`/`minutes` are lowered to [`Span::Units`] in the parser, so the
 /// rest of the pipeline only ever sees these three.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Span {
     Events(u32),
     Days(u32),
-    Seconds(u32),
+    /// A wall-clock length, in the pack's [`Timebase`] units (seconds unless declared otherwise).
+    Units(u32),
 }
 
 /// A leaf test against an already-computed value. The DSL never recomputes a marker.
