@@ -5,7 +5,7 @@
 //! after a keyword still parses because the parser disambiguates by lookahead.
 
 use super::ast::*;
-use super::lexer::{Tok, Token, lex};
+use super::lexer::{lex, Tok, Token};
 
 /// A parse failure with the offending source line.
 #[derive(Clone, Debug)]
@@ -26,13 +26,21 @@ pub fn parse(src: &str) -> Result<Program<Parsed>, ParseError> {
         msg: e.msg,
         line: e.line,
     })?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        timebase: Timebase::default(),
+    };
     p.program()
 }
 
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// The axis unit declared by `timebase`, applied to every duration as it is parsed. Held on the
+    /// parser rather than read back from the program because the scaling happens at the two places
+    /// a duration is read, and both are far from the top-level loop.
+    timebase: Timebase,
 }
 
 /// A parsed operand of a temporal operator, tagged with its SORT so the infix dispatch can enforce
@@ -155,10 +163,12 @@ impl Parser {
             channels: Vec::new(),
             alert: None,
             bonus_cap: f64::INFINITY,
+            timebase: Timebase::default(),
             // A parsed tree still carries its names inline (`Parsed::Marker = String`); the table
             // is the resolver's job, since only it knows the index each name binds to.
             marker_names: Vec::new(),
         };
+        let mut timebase_declared = false;
         while self.peek().is_some() {
             match self.peek_word() {
                 Some("group") => prog.groups.push(self.group()?),
@@ -170,15 +180,65 @@ impl Parser {
                     self.expect_word("cap")?;
                     prog.bonus_cap = self.number()?;
                 }
+                // `timebase <unit>`. Read here rather than pre-scanned so that a MARKER called
+                // `timebase` still parses: keywords are not reserved in this grammar, and only the
+                // statement position makes this one a directive.
+                Some("timebase") if self.word_at(1).is_some() => {
+                    self.expect_word("timebase")?;
+                    if timebase_declared {
+                        return self.err("timebase is declared twice");
+                    }
+                    // Durations are scaled as they are parsed, so the factor has to be known before
+                    // the first one is read. Rejecting a late declaration is what keeps the pack's
+                    // meaning independent of the order it happens to be written in.
+                    if !prog.rules.is_empty() || !prog.channels.is_empty() || prog.alert.is_some() {
+                        return self.err(
+                            "timebase must be declared before the first rule, channel or alert",
+                        );
+                    }
+                    prog.timebase = self.timebase_unit()?;
+                    self.timebase = prog.timebase;
+                    timebase_declared = true;
+                }
                 _ => {
                     return self.err(format!(
-                        "expected a statement (group / rule / channel / alert / bonus cap), found {}",
+                        "expected a statement (group / rule / channel / alert / bonus cap / \
+                         timebase), found {}",
                         self.describe()
                     ));
                 }
             }
         }
         Ok(prog)
+    }
+
+    /// The unit of the `timebase` directive: what the HOST stamps its events in.
+    fn timebase_unit(&mut self) -> Result<Timebase, ParseError> {
+        match self.bump() {
+            Some(Tok::Word(w)) => match w.as_str() {
+                "second" | "seconds" => Ok(Timebase::Seconds),
+                "millisecond" | "milliseconds" => Ok(Timebase::Milliseconds),
+                other => self.err(format!(
+                    "unknown timebase unit '{other}' (expected seconds / milliseconds)"
+                )),
+            },
+            _ => self.err("expected a timebase unit (seconds / milliseconds)"),
+        }
+    }
+
+    /// Converts a duration the author wrote in whole seconds into the declared axis units. The one
+    /// place the conversion happens, so nothing downstream of the parser knows about units at all.
+    fn to_units(&self, seconds: u32) -> Result<u32, ParseError> {
+        seconds
+            .checked_mul(self.timebase.units_per_second())
+            .map_or_else(
+                || {
+                    self.err(format!(
+                        "duration of {seconds}s overflows the declared timebase"
+                    ))
+                },
+                Ok,
+            )
     }
 
     fn group(&mut self) -> Result<Group, ParseError> {
@@ -480,18 +540,20 @@ impl Parser {
         }
     }
 
-    /// A duration in seconds: `<n> ( second[s] | minute[s] | hour[s] )`.
+    /// A duration written in human units, returned in the pack's timebase units:
+    /// `<n> ( second[s] | minute[s] | hour[s] )`.
     fn secs(&mut self) -> Result<u32, ParseError> {
         let n = self.number()? as u32;
-        match self.bump() {
+        let seconds = match self.bump() {
             Some(Tok::Word(w)) => match w.as_str() {
-                "second" | "seconds" => Ok(n),
-                "minute" | "minutes" => Ok(n * 60),
-                "hour" | "hours" => Ok(n * 3600),
-                other => self.err(format!("unknown duration unit '{other}'")),
+                "second" | "seconds" => n,
+                "minute" | "minutes" => n.saturating_mul(60),
+                "hour" | "hours" => n.saturating_mul(3600),
+                other => return self.err(format!("unknown duration unit '{other}'")),
             },
-            _ => self.err("expected a duration unit (seconds / minutes / hours)"),
-        }
+            _ => return self.err("expected a duration unit (seconds / minutes / hours)"),
+        };
+        self.to_units(seconds)
     }
 
     fn state(&mut self) -> Result<StateExpr<Parsed>, ParseError> {
@@ -594,8 +656,8 @@ impl Parser {
             Some(Tok::Word(w)) => match w.as_str() {
                 "events" => Ok(Span::Events(n)),
                 "days" => Ok(Span::Days(n)),
-                "hours" => Ok(Span::Seconds(n * 3600)),
-                "minutes" => Ok(Span::Seconds(n * 60)),
+                "hours" => Ok(Span::Units(self.to_units(n.saturating_mul(3600))?)),
+                "minutes" => Ok(Span::Units(self.to_units(n.saturating_mul(60))?)),
                 other => self.err(format!("unknown time unit '{other}'")),
             },
             _ => self.err("expected a time unit (events / days / hours / minutes)"),
@@ -751,6 +813,98 @@ mod tests {
         let alert = prog.alert.unwrap();
         assert_eq!(alert.channels, vec!["drift", "exposure"]);
         assert!(alert.present_separately);
+    }
+
+    /// A pack that says nothing keeps the historical meaning EXACTLY: `2 seconds` is `2`. This is
+    /// what lets the directive be added without touching a single existing pack or digest.
+    #[test]
+    fn an_undeclared_timebase_is_seconds_and_changes_nothing() {
+        let prog = parse(
+            "rule r:\n  when becomes a high precedes within 2 seconds becomes b high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(prog.timebase, Timebase::Seconds);
+        match &prog.rules[0].when {
+            Trigger::Event(EventExpr::Precedes { bound, .. }) => {
+                assert_eq!(*bound, Some(Bound::Within(2)))
+            }
+            other => panic!("expected a precedes: {other:?}"),
+        }
+    }
+
+    /// Declaring the axis converts the AUTHORED duration into it. The author still writes seconds;
+    /// what changes is the number the evaluator compares against the host's timestamps.
+    #[test]
+    fn a_declared_timebase_scales_every_duration() {
+        let prog = parse(
+            "timebase milliseconds\n\
+             rule r:\n  when becomes a high precedes within 2 seconds becomes b high\n  then add 1 points\n  because \"x\"\n\
+             rule s:\n  when b high over the last 3 minutes\n  then add 1 points\n  because \"y\"\n\
+             rule t:\n  when no becomes a high during b high for at least 3 seconds\n  then dampen by 0.5\n  because \"z\"\n",
+        )
+        .unwrap();
+        assert_eq!(prog.timebase, Timebase::Milliseconds);
+        match &prog.rules[0].when {
+            Trigger::Event(EventExpr::Precedes { bound, .. }) => {
+                assert_eq!(*bound, Some(Bound::Within(2_000)), "the composite bound")
+            }
+            other => panic!("expected a precedes: {other:?}"),
+        }
+        match &prog.rules[1].when {
+            Trigger::Level(Condition::Windowed { span, .. }) => {
+                assert_eq!(*span, Span::Units(180_000), "the window span")
+            }
+            other => panic!("expected a windowed level: {other:?}"),
+        }
+        match &prog.rules[2].when {
+            Trigger::Event(EventExpr::Absent { state, .. }) => {
+                assert_eq!(
+                    state.duration,
+                    Some(Duration::AtLeast(3_000)),
+                    "the state run-length filter"
+                )
+            }
+            other => panic!("expected an absence: {other:?}"),
+        }
+    }
+
+    /// Durations are scaled as they are read, so a declaration that arrives after the first rule
+    /// would apply to some of them and not others. Refused, rather than half-applied.
+    #[test]
+    fn a_late_timebase_is_refused() {
+        let err = parse(
+            "rule r:\n  when a high\n  then add 1 points\n  because \"x\"\n\
+             timebase milliseconds\n",
+        )
+        .expect_err("a late timebase must not compile");
+        assert!(
+            err.msg.contains("before the first rule"),
+            "the error must say what to do: {}",
+            err.msg
+        );
+    }
+
+    /// Keywords are not reserved in this grammar, and the directive must not change that: a MARKER
+    /// called `timebase` still parses, because only the statement position makes it a directive.
+    #[test]
+    fn a_marker_named_timebase_still_parses() {
+        let prog = parse("rule r:\n  when timebase high\n  then add 1 points\n  because \"x\"\n")
+            .expect("a marker may be called timebase");
+        assert_eq!(prog.timebase, Timebase::Seconds);
+        assert_eq!(prog.rules.len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_timebase_unit_is_named() {
+        let err = parse(
+            "timebase fortnights\nrule r:\n  when a high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .expect_err("an unknown unit must not compile");
+        assert!(
+            err.msg.contains("fortnights"),
+            "the error names the bad unit: {}",
+            err.msg
+        );
     }
 
     #[test]

@@ -32,9 +32,20 @@ pub struct Snapshot { pub seconds: i64, pub markers: Vec<f64>, pub drift_rising:
 ```
 
 Every snapshot cloned clones its `Vec<f64>`. With a 64-tick window that is 65 allocations per
-event, to read data the domain already had in hand. In a per-day gambling backtest this is
-invisible. In an interactive host it is not: the same core sampled at 8 Hz across 8 subjects pays
-it ~64 times a second, and it is pure waste - the evaluator only ever *reads* the window.
+event, to read data the domain already had in hand. It is pure waste, since the evaluator only ever
+*reads* the window.
+
+**How much it actually costs, measured rather than estimated.** This entry originally motivated the
+fix with an interactive host paying the copy "~64 times a second" at 8 Hz across 8 subjects. The one
+interactive host that exists does not pay it at all: `tw-ffi`'s marker domain keeps its window in a
+`Vec` precisely to avoid the memcpy (`tw-ffi/src/domain.rs:175-179`), and the Unreal director ticks
+it at **1 Hz across 17 subjects**. The per-tick allocations that do remain (the subject `String`,
+`raw.to_vec()`, the snapshot's `values.clone()`, the rendered `why`, the `flags` vector) come to
+~17 a second, which is nothing against a 60 Hz frame budget.
+
+So the API wart is real - a `VecDeque`-backed domain still cannot hand its window over without
+copying, and that constrains what a domain may be - but nothing in the tree is currently paying for
+it. Priority accordingly: fix it when a domain wants the deque, not for performance.
 
 **Fix**, in increasing order of ambition:
 
@@ -72,6 +83,23 @@ it makes the axis self-describing, which the current design leaves to convention
 
 *Found: 2026-07-27, same integration. Against commit `27fb7a4`.*
 
+**FIXED 2026-08-25**, by the third option. A pack may open with `timebase seconds` (the default) or
+`timebase milliseconds`, and the parser converts every authored duration into that unit as it reads
+it - `within 2 seconds` compiles to `2` or to `2000`. Implementation notes:
+
+- The conversion happens at the only two places a duration is read (`parser::secs` for `Duration`
+  and `Bound`, `parser::unit` for `Span`), so nothing downstream of the parser knows units exist.
+  `Span::Seconds` is now `Span::Units`, which is what it always meant.
+- The directive is read at STATEMENT position, not pre-scanned, so a marker called `timebase` still
+  parses - keywords are not reserved in this grammar and that had to stay true. It must appear
+  before the first rule, and says so, because durations are scaled as they are parsed.
+- Seconds being the default makes it the identity: no existing pack changes, and
+  `reference_digests.txt` does not move. That was the acceptance criterion.
+- `tw_engine_units_per_second` puts the declared axis across the C ABI, which is the point of making
+  it self-describing: the host can now CHECK its clock against the pack instead of the two
+  disagreeing silently. The coarse-axis complaint above is what a host fixes by declaring
+  milliseconds and stamping them.
+
 ## Host surface
 
 ### H1 - a non-Rust host cannot define a domain
@@ -99,6 +127,51 @@ trait deliberately settled. The distinction to hold onto is that the primitives 
 `PageHinkley`, banding) are already core-owned - only their *wiring* would become data.
 
 *Found: 2026-07-27, same integration. Against commit `27fb7a4`.*
+
+## Detection primitives
+
+### D1 - should re-baselining after a change point be the DEFAULT?
+
+Closed as an option (see below); left open as a question about the default.
+
+**Observed.** `PageHinkley::update` resets `cum`/`min_cum` when it fires but never `mean`/`n`, so
+after a genuine regime change the reference stays the pre-break history and the SAME break trips the
+detector again roughly every `lambda / (x - mean - delta)` steps. Replaying the game director's own
+parameters (`delta 0.02`, `lambda 1.0`, marker EMA `alpha 0.15`, 1 Hz) over a step from 0.15 to 0.50
+after ten quiet minutes:
+
+| policy | signals over the following 20 minutes |
+|---|---|
+| mean kept (the behaviour up to now) | **188**, one every ~6 s, still firing at t=1800 |
+| mean re-based on the new regime | **1**, at t=607 |
+| mean kept, *fresh detector* on the same step | **0** |
+
+That third row is the real defect. With no prior history the mean chases the value, `x - mean`
+collapses, and nothing fires; with ten minutes of history behind it, the identical in-game event
+fires 188 times. The verdict is a function of how long the session has been running rather than of
+what happened.
+
+**Why gambling never saw it.** The gambling and fraud domains read `last_signal_day` off a per-day
+series a hundred points long, and ask "has this subject escalated". Re-firing is invisible to that
+question, and arguably correct for it: the escalation has not gone away because it was reported once.
+It only becomes a defect when a host reads `drift_rising` as a per-tick boolean, which is exactly
+what the marker domain does - and there the pack says EVENT (`when drift rising then add 15 points`,
+"a REGIME BREAK, not a threshold") while the detector delivers a flickering state.
+
+**Fixed 2026-08-25, as an OPTION.** `PageHinkley::with_restart(delta, lambda, restart_on_signal)`,
+surfaced through `DriftSpec` and `tw_config_track_drift`. Default `false`, so gambling, fraud,
+`tw-demo` and any calibrated pack in the studies repo are bit-for-bit unchanged; the game director
+passes `true`. Three tests in `tw-core/tests/core.rs` pin the table above, including the negative one
+(a flat series must stay silent under the restart, or the fix would have traded a stuck flag for a
+chattering one). The golden digests do not move: the generated corpus leaves `drift_rising` false
+(`benches/bench_gen.rs:172-173`), so no drift predicate is in that matrix.
+
+**Still open: should `true` be the default?** Keeping the mean is a defensible answer to "has this
+ever escalated", and it is the behaviour every calibrated gambling threshold was fitted against, so
+flipping it silently would invalidate work measured elsewhere. But it is a surprising default for a
+primitive named after a change-point test, and the option means the two readings are now at least
+distinguishable in the source. Decide when the private calibration can be re-measured against the
+restart, and record the measurement here either way.
 
 ## Closed
 

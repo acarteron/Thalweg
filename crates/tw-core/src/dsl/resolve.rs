@@ -161,6 +161,7 @@ pub fn resolve(
         channels,
         alert: prog.alert.clone(),
         bonus_cap: prog.bonus_cap,
+        timebase: prog.timebase,
         marker_names,
     })
 }

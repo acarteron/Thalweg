@@ -67,8 +67,8 @@ int main(void)
 	int32_t spike = tw_config_add_marker(cfg, "spike");
 	printf("\n[2] marqueurs declares: pressure=%d spike=%d\n", pressure, spike);
 	check(pressure == 0 && spike == 1, "les indices suivent l'ordre de declaration");
-	check(tw_config_track_drift(cfg, pressure, 0.01, 0.15), "la derive suit le marqueur lisse");
-	check(!tw_config_track_drift(cfg, 99, 0.01, 0.15), "un indice inconnu est refuse");
+	check(tw_config_track_drift(cfg, pressure, 0.01, 0.15, true), "la derive suit le marqueur lisse");
+	check(!tw_config_track_drift(cfg, 99, 0.01, 0.15, true), "un indice inconnu est refuse");
 	tw_config_set_window(cfg, 32);
 
 	/* 3. Le pack est compile CONTRE ces marqueurs: un nom inconnu echoue ici, pas en jeu. */
@@ -119,13 +119,40 @@ int main(void)
 	check(n == strlen(why), "le retour est la longueur ecrite");
 	check(strstr(why, "burst") != NULL, "la provenance nomme la regle qui a tire");
 
-	/* 8. La frontiere absorbe les appels fautifs au lieu de faire tomber l'hote. */
-	printf("\n[8] appels fautifs\n");
+	/* 8. L'AXE TEMPOREL que le pack declare, a confronter a l'horloge de l'hote. */
+	printf("\n[8] axe temporel: %.0f unite(s) par seconde\n", tw_engine_units_per_second(engine));
+	check(tw_engine_units_per_second(engine) == 1.0, "sans directive, le pack parle en secondes");
+
+	/*
+	 * 9. OUBLIER un sujet. "subject-a" pourrait etre reattribue a autre chose; sans cet appel le
+	 * nouveau venu heriterait du lissage, de la derive et de la fenetre de son predecesseur.
+	 */
+	printf("\n[9] oubli d'un sujet\n");
+	check(tw_engine_forget(engine, "subject-a"), "le sujet est oublie");
+	check(!tw_engine_forget(engine, "subject-a"), "et il n'y a plus rien a oublier");
+	check(!tw_engine_verdict(engine, "subject-a", &v), "il ne rend plus de verdict");
+	double fresh[2] = { 0.0, 0.0 };
+	tw_engine_ingest(engine, "subject-a", 22, fresh, 2, &v);
+	check(tw_engine_marker(engine, "subject-a", pressure) == 0.0,
+	      "le nouveau locataire du nom repart de zero");
+	check(tw_engine_verdict(engine, "subject-b", &vb), "les autres sujets sont intacts");
+
+	/* 10. L'ARITE est verifiee: un tableau du mauvais compte est refuse, pas complete de zeros. */
+	printf("\n[10] arite de l'ingest\n");
+	double two[2] = { 1.0, 1.0 };
+	check(!tw_engine_ingest(engine, "subject-c", 23, two, 1, NULL), "trop court: refuse");
+	check(!tw_engine_ingest(engine, "subject-c", 23, two, 3, NULL), "trop long: refuse");
+	check(tw_engine_ingest(engine, "subject-c", 23, two, 2, NULL), "le bon compte passe");
+
+	/* 11. La frontiere absorbe les appels fautifs au lieu de faire tomber l'hote. */
+	printf("\n[11] appels fautifs\n");
 	double one[1] = { 1.0 };
 	check(!tw_engine_ingest(NULL, "s", 0, one, 1, NULL), "handle NULL: refuse sans crash");
 	check(tw_engine_marker(NULL, "s", 0) == 0.0, "lecture sur NULL: valeur neutre");
 	check(tw_engine_why(NULL, "s", NULL, 0) == 0, "tampon NULL: rien d'ecrit");
 	check(!tw_engine_has_flag(NULL, "s", "f"), "flag sur NULL: faux");
+	check(!tw_engine_forget(NULL, "s"), "oubli sur NULL: faux");
+	check(tw_engine_units_per_second(NULL) == 0.0, "axe sur NULL: neutre");
 	char tiny[8];
 	check(tw_engine_why(engine, "subject-a", tiny, sizeof tiny) < sizeof tiny,
 	      "capacite minuscule: tronque, garde la place du nul");
