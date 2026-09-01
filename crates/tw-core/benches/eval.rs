@@ -19,9 +19,10 @@
 //!   cargo run  -p tw-core --release --example latency
 //! Determinism gate (green at every step): cargo test -p tw-core --test determinism_golden
 
+use std::hint::black_box;
 use std::time::Duration;
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 mod bench_gen;
 use bench_gen::{Dist, RuleKind, compile, gen_stream, replay};

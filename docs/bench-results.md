@@ -48,8 +48,8 @@ window-buffer maintenance a real domain does (`dsl_window.iter().cloned().collec
 Every table below was measured with criterion 0.5.1. The dev-dependency moved to 0.8.2 on
 2026-09-01 (`998a00f`), so the archives under `target/criterion/` that criterion compares a new
 run against predate the current harness: re-capture the baseline before quoting a fresh delta
-against these numbers. `benches/eval.rs` also still uses criterion's deprecated `black_box`
-re-export, which 0.8 replaces with `std::hint::black_box`.
+against these numbers. `benches/eval.rs` takes `black_box` from `std::hint`, criterion having
+deprecated its own re-export in 0.8.
 
 ## O0 - compiler profile (DONE)
 
