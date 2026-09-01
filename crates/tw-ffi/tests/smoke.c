@@ -49,7 +49,12 @@ static const char *RULES =
 	"rule burst:\n"
 	"  when spike high\n"
 	"  then flag on alarm\n"
-	"  because \"impulsion isolee\"\n";
+	"  because \"impulsion isolee\"\n"
+	"\n"
+	"rule cadence:\n"
+	"  when spike high at least once over the last 5 events\n"
+	"  then set backoff to 12\n"
+	"  because \"une impulsion recente: on laisse retomber\"\n";
 
 int main(void)
 {
@@ -111,6 +116,23 @@ int main(void)
 	double burst[2] = { 1.0, 1.0 };
 	tw_engine_ingest(engine, "subject-a", 21, burst, 2, &v);
 	check(tw_engine_has_flag(engine, "subject-a", "alarm"), "l'impulsion leve l'alarme");
+
+	/*
+	 * 6bis. Les DIRECTIVES: un flag dit "ca tient", une directive dit "et voici combien". La
+	 * regle `cadence` tire sur une fenetre EXISTENTIELLE, donc elle reste vraie quelques ticks
+	 * apres l'impulsion - c'est exactement ce qu'un hote veut pour temporiser.
+	 */
+	double backoff = -1.0;
+	check(tw_engine_directive(engine, "subject-a", "backoff", &backoff),
+	      "l'impulsion recente publie une directive");
+	printf("\n[6bis] directive backoff = %.0f\n", backoff);
+	check(backoff == 12.0, "la valeur traverse l'ABI intacte");
+	double absent = -1.0;
+	check(!tw_engine_directive(engine, "subject-a", "jamais-posee", &absent),
+	      "un nom que personne ne pose rend faux");
+	check(absent == -1.0, "et laisse la sortie intacte");
+	check(!tw_engine_directive(engine, "jamais-vu", "backoff", &absent),
+	      "un sujet inconnu rend faux");
 
 	/* 7. La PROVENANCE: pourquoi, pas seulement combien. */
 	char why[512] = { 0 };

@@ -454,6 +454,49 @@ pub unsafe extern "C" fn tw_engine_has_flag(
     .unwrap_or(false)
 }
 
+/// The number `subject`'s last tick published under `name` (a `set` effect), written to `out`.
+/// Returns false - and leaves `out` untouched - when no fired rule set that name.
+///
+/// The quantified sibling of [`tw_engine_has_flag`], and deliberately a FUNCTION rather than a
+/// field on [`TwVerdict`]: that struct is the binary contract a vendored host links against, so
+/// growing it would break every already-shipped build. Asking by name costs one call and breaks
+/// nothing.
+///
+/// When several fired rules set the same name, the one furthest down the pack wins (the core's
+/// documented last-writer-wins fold).
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` and `name` valid C strings; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_directive(
+    handle: *const TwEngine,
+    subject: *const c_char,
+    name: *const c_char,
+    out: *mut f64,
+) -> bool {
+    if handle.is_null() || subject.is_null() || name.is_null() || out.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Ok(subject), Ok(name)) = (
+            unsafe { CStr::from_ptr(subject) }.to_str(),
+            unsafe { CStr::from_ptr(name) }.to_str(),
+        ) else {
+            return false;
+        };
+        let Some(state) = unsafe { &*handle }.engine.state(subject) else {
+            return false;
+        };
+        // Last writer wins: scan from the end, exactly as `Outcome::directive` does.
+        let Some((_, value)) = state.last.directives.iter().rev().find(|(n, _)| n == name) else {
+            return false;
+        };
+        unsafe { *out = *value };
+        true
+    }))
+    .unwrap_or(false)
+}
+
 /// The maintained (post-smoothing) value of marker `index` for `subject`. What the detector
 /// actually thinks that marker is right now, for a debug display.
 ///
