@@ -5,7 +5,7 @@
 //! after a keyword still parses because the parser disambiguates by lookahead.
 
 use super::ast::*;
-use super::lexer::{lex, Tok, Token};
+use super::lexer::{Tok, Token, lex};
 
 /// A parse failure with the offending source line.
 #[derive(Clone, Debug)]
@@ -646,8 +646,9 @@ impl Parser {
     /// The `at least once` prefix reads as English and cannot collide with the state duration
     /// filter `for at least <t>`: that one needs a leading `for`, this one is a bare `at`.
     fn window(&mut self) -> Result<Option<(Span, WindowQuantifier)>, ParseError> {
-        let existential =
-            self.at_word("at") && self.word_at(1) == Some("least") && self.word_at(2) == Some("once");
+        let existential = self.at_word("at")
+            && self.word_at(1) == Some("least")
+            && self.word_at(2) == Some("once");
         if existential {
             self.pos += 3; // `at` `least` `once`
             // A prefix with nothing to quantify is a typo, not an empty window: say so here rather

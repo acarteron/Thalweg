@@ -847,15 +847,36 @@ mod tests {
             let right = [1.0, 0.0];
             let long = [1.0, 0.0, 1.0];
             assert!(
-                !tw_engine_ingest(engine, c"s".as_ptr(), 0, short.as_ptr(), 1, std::ptr::null_mut()),
+                !tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    short.as_ptr(),
+                    1,
+                    std::ptr::null_mut()
+                ),
                 "un tableau trop court est refuse"
             );
             assert!(
-                !tw_engine_ingest(engine, c"s".as_ptr(), 0, long.as_ptr(), 3, std::ptr::null_mut()),
+                !tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    long.as_ptr(),
+                    3,
+                    std::ptr::null_mut()
+                ),
                 "un tableau trop long aussi: c'est le meme desaccord"
             );
             assert!(
-                tw_engine_ingest(engine, c"s".as_ptr(), 0, right.as_ptr(), 2, std::ptr::null_mut()),
+                tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    right.as_ptr(),
+                    2,
+                    std::ptr::null_mut()
+                ),
                 "le bon compte passe"
             );
             // Le sujet n'existe que par l'ingest VALIDE: les deux refus n'ont rien cree.

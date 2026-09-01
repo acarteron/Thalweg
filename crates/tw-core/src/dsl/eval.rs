@@ -792,7 +792,7 @@ fn eval_overlapping(
     }
     let t1 = state_run_start(first, w, now - 1, ctx); // first ran [t1, now-1]
     let t2 = state_run_start(second, w, now, ctx); // second runs [t2, now]
-                                                   // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
+    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
     if t2 <= t1 {
         return false;
     }
@@ -929,7 +929,10 @@ fn eval_windowed(
         }
         Span::Units(s) => {
             let cutoff = ctx.now_seconds() - s as i64;
-            let mut covered = window.iter().filter(|snap| snap.seconds >= cutoff).peekable();
+            let mut covered = window
+                .iter()
+                .filter(|snap| snap.seconds >= cutoff)
+                .peekable();
             match quantifier {
                 WindowQuantifier::Each => covered.peek().is_some() && covered.all(&holds),
                 WindowQuantifier::AtLeastOnce => covered.any(holds),
