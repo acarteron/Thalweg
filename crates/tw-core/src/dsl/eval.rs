@@ -931,10 +931,8 @@ fn eval_windowed(
             let cutoff = ctx.now_seconds() - s as i64;
             let mut covered = window.iter().filter(|snap| snap.seconds >= cutoff).peekable();
             match quantifier {
-                WindowQuantifier::Each => {
-                    covered.peek().is_some() && covered.all(|snap| holds(snap))
-                }
-                WindowQuantifier::AtLeastOnce => covered.any(|snap| holds(snap)),
+                WindowQuantifier::Each => covered.peek().is_some() && covered.all(&holds),
+                WindowQuantifier::AtLeastOnce => covered.any(holds),
             }
         }
     }
