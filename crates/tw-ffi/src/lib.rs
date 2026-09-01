@@ -454,6 +454,49 @@ pub unsafe extern "C" fn tw_engine_has_flag(
     .unwrap_or(false)
 }
 
+/// The number `subject`'s last tick published under `name` (a `set` effect), written to `out`.
+/// Returns false - and leaves `out` untouched - when no fired rule set that name.
+///
+/// The quantified sibling of [`tw_engine_has_flag`], and deliberately a FUNCTION rather than a
+/// field on [`TwVerdict`]: that struct is the binary contract a vendored host links against, so
+/// growing it would break every already-shipped build. Asking by name costs one call and breaks
+/// nothing.
+///
+/// When several fired rules set the same name, the one furthest down the pack wins (the core's
+/// documented last-writer-wins fold).
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` and `name` valid C strings; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_directive(
+    handle: *const TwEngine,
+    subject: *const c_char,
+    name: *const c_char,
+    out: *mut f64,
+) -> bool {
+    if handle.is_null() || subject.is_null() || name.is_null() || out.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Ok(subject), Ok(name)) = (
+            unsafe { CStr::from_ptr(subject) }.to_str(),
+            unsafe { CStr::from_ptr(name) }.to_str(),
+        ) else {
+            return false;
+        };
+        let Some(state) = unsafe { &*handle }.engine.state(subject) else {
+            return false;
+        };
+        // Last writer wins: scan from the end, exactly as `Outcome::directive` does.
+        let Some((_, value)) = state.last.directives.iter().rev().find(|(n, _)| n == name) else {
+            return false;
+        };
+        unsafe { *out = *value };
+        true
+    }))
+    .unwrap_or(false)
+}
+
 /// The maintained (post-smoothing) value of marker `index` for `subject`. What the detector
 /// actually thinks that marker is right now, for a debug display.
 ///
@@ -804,15 +847,36 @@ mod tests {
             let right = [1.0, 0.0];
             let long = [1.0, 0.0, 1.0];
             assert!(
-                !tw_engine_ingest(engine, c"s".as_ptr(), 0, short.as_ptr(), 1, std::ptr::null_mut()),
+                !tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    short.as_ptr(),
+                    1,
+                    std::ptr::null_mut()
+                ),
                 "un tableau trop court est refuse"
             );
             assert!(
-                !tw_engine_ingest(engine, c"s".as_ptr(), 0, long.as_ptr(), 3, std::ptr::null_mut()),
+                !tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    long.as_ptr(),
+                    3,
+                    std::ptr::null_mut()
+                ),
                 "un tableau trop long aussi: c'est le meme desaccord"
             );
             assert!(
-                tw_engine_ingest(engine, c"s".as_ptr(), 0, right.as_ptr(), 2, std::ptr::null_mut()),
+                tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    right.as_ptr(),
+                    2,
+                    std::ptr::null_mut()
+                ),
                 "le bon compte passe"
             );
             // Le sujet n'existe que par l'ingest VALIDE: les deux refus n'ont rien cree.

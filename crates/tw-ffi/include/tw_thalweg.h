@@ -199,6 +199,20 @@ bool tw_engine_verdict(const TwEngine *handle, const char *subject, TwVerdict *o
  */
 bool tw_engine_has_flag(const TwEngine *handle, const char *subject, const char *flag);
 
+/*
+ * The NUMBER this subject's last tick published under `name` (`then set wave_delay to 12`), written
+ * to *out. False, and *out untouched, if no fired rule set that name.
+ *
+ * The quantified sibling of tw_engine_has_flag: a flag says "this holds", a directive says "and
+ * here is how much". Same division of labour - the pack names it, the host decides what twelve
+ * means. A function and not a TwVerdict field on purpose: that struct is the binary contract you
+ * linked against, and growing it would break every build already shipped.
+ *
+ * If several fired rules set the same name, the one furthest down the pack wins.
+ */
+bool tw_engine_directive(const TwEngine *handle, const char *subject, const char *name,
+                         double *out);
+
 /* The maintained (post-smoothing) value of marker `index`: what the detector thinks it is now. */
 double tw_engine_marker(const TwEngine *handle, const char *subject, int32_t index);
 

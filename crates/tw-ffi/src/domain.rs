@@ -170,6 +170,9 @@ pub struct Verdict {
     pub drift: bool,
     /// Channel names raised by fired `flag` effects: the host's decision hooks.
     pub flags: Vec<String>,
+    /// Named numbers published by fired `set` effects: the QUANTIFIED decision hooks. Same
+    /// contract as `flags` - the core does not know what any of them mean.
+    pub directives: Vec<(String, f64)>,
     /// Rendered provenance of every rule that fired: `id[witness @ Ns]`, joined. Empty if none.
     pub why: String,
 }
@@ -345,6 +348,7 @@ impl Domain for MarkerDomain {
             level: level_of(score),
             drift,
             flags: outcome.flags,
+            directives: outcome.directives,
             why,
         };
         Some(st.last.clone())

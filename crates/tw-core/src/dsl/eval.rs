@@ -159,6 +159,29 @@ pub struct Outcome {
     pub fired: Vec<Fired>,
     /// Channel/label names from fired `flag` effects.
     pub flags: Vec<String>,
+    /// Named numbers from fired `set` effects, in the order their rules fired.
+    /// Kept raw rather than folded into a map: the order IS the provenance, and
+    /// a rule that fires is a fact worth keeping even when a later one overrides
+    /// its name. Read one out with [`Outcome::directive`].
+    pub directives: Vec<(String, f64)>,
+}
+
+impl Outcome {
+    /// The value published for `name` on this tick, or `None` if no fired rule
+    /// set it.
+    ///
+    /// LAST WRITER WINS, in pack declaration order. The alternative - refusing
+    /// the second write, or summing - would make a pack's meaning depend on rule
+    /// order in a way nobody could read off the page. This way the rule
+    /// FURTHEST DOWN the file wins, which is the same convention a reader
+    /// already applies to overrides everywhere else.
+    pub fn directive(&self, name: &str) -> Option<f64> {
+        self.directives
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+    }
 }
 
 /// Splits a resolved program into the fast path and the tree-walked path.
@@ -208,6 +231,7 @@ impl CompiledPack {
         let mut dampen = 1.0;
         let mut fired = Vec::new();
         let mut flags = Vec::new();
+        let mut directives = Vec::new();
 
         // Fast path: record only the rule index on a match - no per-fire string/format! (O1). The
         // id/reason/witness are rebuilt on demand by `explain`.
@@ -225,6 +249,7 @@ impl CompiledPack {
                     Effect::Add(n) => bonus += n,
                     Effect::Dampen(f) => dampen *= f,
                     Effect::Flag(t) => flags.push(t.clone()),
+                    Effect::Set { name, value } => directives.push((name.clone(), *value)),
                 }
                 fired.push(Fired {
                     rule: RuleRef::Compiled(i),
@@ -237,6 +262,7 @@ impl CompiledPack {
             dampen,
             fired,
             flags,
+            directives,
         }
     }
 
@@ -425,9 +451,17 @@ fn render_condition(c: &Condition<Resolved>, voc: Vocab) -> String {
                 .join(" or ")
         ),
         Condition::Not(i) => format!("not {}", render_condition(i, voc)),
-        Condition::Windowed { inner, span } => {
+        Condition::Windowed {
+            inner,
+            span,
+            quantifier,
+        } => {
+            let scope = match quantifier {
+                WindowQuantifier::Each => "over",
+                WindowQuantifier::AtLeastOnce => "once over",
+            };
             format!(
-                "{} over {}",
+                "{} {scope} {}",
                 render_condition(inner, voc),
                 render_span(*span, voc.timebase)
             )
@@ -506,7 +540,11 @@ pub fn eval_condition(c: &Condition<Resolved>, ctx: &dyn EvalCtx) -> bool {
         Condition::Any(v) => v.iter().any(|c| eval_condition(c, ctx)),
         Condition::Not(inner) => !eval_condition(inner, ctx),
         Condition::Pred(p) => eval_predicate(p, ctx),
-        Condition::Windowed { inner, span } => eval_windowed(inner, *span, ctx),
+        Condition::Windowed {
+            inner,
+            span,
+            quantifier,
+        } => eval_windowed(inner, *span, *quantifier, ctx),
     }
 }
 
@@ -754,7 +792,7 @@ fn eval_overlapping(
     }
     let t1 = state_run_start(first, w, now - 1, ctx); // first ran [t1, now-1]
     let t2 = state_run_start(second, w, now, ctx); // second runs [t2, now]
-                                                   // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
+    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
     if t2 <= t1 {
         return false;
     }
@@ -851,33 +889,54 @@ impl EvalCtx for SnapCtx<'_> {
 /// `inner` must hold across the ticks the span covers: the last N consecutive ticks for
 /// `Events`/`Days`, every tick within the duration for `Units`. Reuses the sustained
 /// mechanism. With too little history to fill an `Events`/`Days` window, the condition is false.
-fn eval_windowed(inner: &Condition<Resolved>, span: Span, ctx: &dyn EvalCtx) -> bool {
+///
+/// With [`WindowQuantifier::AtLeastOnce`] the quantifier flips to existential, and so do the two
+/// edge cases, each for the same reason - a window nothing can be true in is false, not vacuously
+/// true:
+/// - a zero-length window is FALSE (universally it is true: nothing to contradict it);
+/// - a partly filled `Events`/`Days` window is evaluated over the ticks that DO exist instead of
+///   refusing. "Has this happened lately" is answerable from a short history, and answering it
+///   with the available ticks keeps the predicate monotone as the session fills up - a rule that
+///   fired at tick 3 does not un-fire at tick 4.
+fn eval_windowed(
+    inner: &Condition<Resolved>,
+    span: Span,
+    quantifier: WindowQuantifier,
+    ctx: &dyn EvalCtx,
+) -> bool {
     let window = ctx.window();
+    let holds = |snap: &Snapshot| eval_condition(inner, &SnapCtx { snap, parent: ctx });
     match span {
         Span::Events(k) | Span::Days(k) => {
             let k = k as usize;
-            if k == 0 {
-                return true;
+            match quantifier {
+                WindowQuantifier::Each => {
+                    if k == 0 {
+                        return true;
+                    }
+                    if window.len() < k {
+                        return false;
+                    }
+                    window.iter().rev().take(k).all(holds)
+                }
+                WindowQuantifier::AtLeastOnce => {
+                    if k == 0 {
+                        return false;
+                    }
+                    window.iter().rev().take(k).any(holds)
+                }
             }
-            if window.len() < k {
-                return false;
-            }
-            window
-                .iter()
-                .rev()
-                .take(k)
-                .all(|snap| eval_condition(inner, &SnapCtx { snap, parent: ctx }))
         }
         Span::Units(s) => {
             let cutoff = ctx.now_seconds() - s as i64;
-            let covered: Vec<&Snapshot> = window
+            let mut covered = window
                 .iter()
                 .filter(|snap| snap.seconds >= cutoff)
-                .collect();
-            !covered.is_empty()
-                && covered
-                    .iter()
-                    .all(|snap| eval_condition(inner, &SnapCtx { snap, parent: ctx }))
+                .peekable();
+            match quantifier {
+                WindowQuantifier::Each => covered.peek().is_some() && covered.all(&holds),
+                WindowQuantifier::AtLeastOnce => covered.any(holds),
+            }
         }
     }
 }
@@ -998,6 +1057,66 @@ mod tests {
         // Three consecutive qualifying ticks: satisfied.
         ctx.window = vec![snap(0.5), snap(0.5), snap(0.5)];
         assert_eq!(p.evaluate(&ctx).bonus, 5.0);
+    }
+
+    /// The existential window answers "has this happened lately", which the universal one cannot:
+    /// one qualifying tick anywhere in the span is enough, and a window too short to fill is
+    /// answered from the ticks that exist instead of refusing.
+    #[test]
+    fn existential_window_needs_one_qualifying_tick() {
+        let p = pack(
+            "rule w:\n when a high at least once over the last 3 events\n then add 5 points\n because \"x\"\n",
+        );
+        let mut ctx = Toy::default();
+        let snap = |a: f64| Snapshot {
+            seconds: 0,
+            markers: vec![a, 0.0, 0.0],
+            drift_rising: false,
+        };
+        // Nothing qualifying in the window.
+        ctx.window = vec![snap(0.1), snap(0.2), snap(0.1)];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+        // One qualifying tick, and not the most recent one: the universal reading would refuse.
+        ctx.window = vec![snap(0.1), snap(0.9), snap(0.1)];
+        assert_eq!(p.evaluate(&ctx).bonus, 5.0);
+        // Partly filled window: answerable, unlike the universal reading which needs a full one.
+        ctx.window = vec![snap(0.9)];
+        assert_eq!(p.evaluate(&ctx).bonus, 5.0);
+        // Beyond the span: the older tick is out of reach.
+        ctx.window = vec![snap(0.9), snap(0.1), snap(0.1), snap(0.1)];
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    /// A directive publishes a named number and leaves the score alone; when two rules set the
+    /// same name, the one further down the pack wins.
+    #[test]
+    fn directives_publish_numbers_without_touching_the_score() {
+        let p = pack(
+            "rule d1:\n when a high\n then set wave_delay to 6\n because \"first\"\n\
+             rule d2:\n when b high\n then set wave_delay to 12\n because \"second\"\n\
+             rule d3:\n when c high\n then set spawn_bias to 0.5\n because \"other\"\n",
+        );
+        // Only the first fires.
+        let ctx = Toy {
+            markers: vec![0.9, 0.0, 0.0],
+            ..Default::default()
+        };
+        let out = p.evaluate(&ctx);
+        assert_eq!(out.directive("wave_delay"), Some(6.0));
+        assert_eq!(out.directive("spawn_bias"), None);
+        assert_eq!(out.bonus, 0.0, "a directive is not a score effect");
+        assert_eq!(out.dampen, 1.0);
+
+        // Both set the same name: the later rule wins, and both stay on the record.
+        let ctx = Toy {
+            markers: vec![0.9, 0.9, 0.9],
+            ..Default::default()
+        };
+        let out = p.evaluate(&ctx);
+        assert_eq!(out.directive("wave_delay"), Some(12.0));
+        assert_eq!(out.directive("spawn_bias"), Some(0.5));
+        assert_eq!(out.directives.len(), 3);
+        assert_eq!(out.fired.len(), 3);
     }
 
     #[test]
