@@ -101,7 +101,7 @@ conj       = term { "and" term } ;
 term       = [ "not" ] atom [ window ] ;
 atom       = predicate | "(" condition ")" ;
 
-window     = "over the last" number unit
+window     = [ "at least once" ] "over the last" number unit
            | "sustained over" number "days" ;        (* sugar: maps to Days *)
 unit       = "events" | "days" | "hours" | "minutes" ;
 
@@ -114,7 +114,8 @@ predicate  = marker comparator
            | "score" ">=" number                     (* channel score, not a marker *)
            | "score above population quantile" number ;
 comparator = "high" | "strong" | "above" number ;
-effect     = "add" number "points" | "dampen by" number | "flag on" ident ;
+effect     = "add" number "points" | "dampen by" number | "flag on" ident
+           | "set" ident "to" number ;               (* a named number for the host *)
 
 (* ---- TEMPORAL layer (Maloya / Allen); operators are left-associative ---- *)
 state      = condition [ duration ] ;                 (* something that HOLDS over an interval *)
@@ -138,6 +139,31 @@ span       = number ( "seconds" | "minutes" | "hours" ) ;
 `high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70. The two
 window forms parse to the same node; `sustained over N days` is gambling-friendly sugar for
 `over the last N days`.
+
+### Window quantifier: `over the last` vs `at least once over the last`
+
+A bare window is UNIVERSAL, as it always was: `x high over the last 5 events` means x was high on
+every one of those five ticks. It asks *is this the situation*, which is the right question for a
+sustained level.
+
+`at least once` makes it EXISTENTIAL: one qualifying tick anywhere in the span is enough. It asks
+*has this happened lately* - a question no level condition could put before, because the temporal
+operators reason on impulses, so a state that merely flickered inside the window was invisible
+unless it happened to be up on the tick being evaluated.
+
+The two edge cases follow the quantifier, on the principle that a window nothing can be true in is
+false rather than vacuously true:
+
+| Case | `over the last` (universal) | `at least once over the last` (existential) |
+|---|---|---|
+| Zero-length span | true (nothing contradicts it) | **false** (nothing can occur in it) |
+| Window shorter than the span | false (refuses to answer) | **evaluated over the ticks that exist** |
+
+The partial-window rule keeps the existential predicate monotone as a session fills up: a rule that
+fired at tick 3 does not un-fire at tick 4. Neither reading introduces a timer - both are pure
+functions of the window the host maintains.
+
+`sustained` says universal in its own name and takes no prefix.
 
 ### `timebase`: what the host's timestamps are counted in
 
@@ -216,10 +242,12 @@ pub enum Condition {
     All(Vec<Condition>),
     Any(Vec<Condition>),
     Not(Box<Condition>),
-    Windowed { inner: Box<Condition>, span: Span },   // "... over the last N <unit>"
+    // "... [at least once] over the last N <unit>"
+    Windowed { inner: Box<Condition>, span: Span, quantifier: WindowQuantifier },
     Pred(Predicate),
 }
 pub enum Span { Events(u32), Days(u32), Seconds(u32) } // hours/minutes lower to Seconds
+pub enum WindowQuantifier { Each, AtLeastOnce }        // Each is the default
 
 pub enum Predicate {
     Marker { marker: String, cmp: Comparator },
@@ -232,7 +260,7 @@ pub enum Predicate {
     ScoreAbovePopQuantile(f64),                       // "score above population quantile Q"
 }
 pub enum Comparator { High, Strong, Above(f64) }       // High=>=0.35, Strong=>=0.70
-pub enum Effect { Add(f64), Dampen(f64), Flag(String) }
+pub enum Effect { Add(f64), Dampen(f64), Flag(String), Set { name: String, value: f64 } }
 
 // ---- temporal layer (Maloya / Allen) ----
 
@@ -309,13 +337,31 @@ touches only the marker values already in each snapshot, never a raw domain even
 3. Multiply `raw` by the product of all fired `Dampen` factors.
 4. EMA-smooth, then band via `level_of`.
 5. `Flag` does not touch the score; it routes the subject to a channel/label.
+6. `Set` does not touch the score either; it publishes a named number for the host to read.
 
 This order is load-bearing: a `level-only` dampener must apply AFTER the bonus, matching the
 current hard-coded corroboration gate.
 
-`CompiledPack::evaluate` returns an `Outcome { bonus, dampen, fired, flags }`: the capped bonus,
-the dampen product, the list of fired rules, and the flag labels. The caller composes steps 2-4
-from `bonus` and `dampen`.
+`CompiledPack::evaluate` returns an `Outcome { bonus, dampen, fired, flags, directives }`: the
+capped bonus, the dampen product, the list of fired rules, the flag labels, and the directives. The
+caller composes steps 2-4 from `bonus` and `dampen`.
+
+### `set`: a named number, and what it is not
+
+`then set NAME to N` publishes `(NAME, N)` for the tick its rule fired on. The core attaches no
+meaning to either half - exactly as with a flag, the pack names the thing and the host decides what
+it means. `set wave_delay to 12` says twelve of *whatever the host counts in*.
+
+When several fired rules set the same name, LAST WRITER WINS in pack declaration order
+(`Outcome::directive`). Refusing the second write, or summing, would make a pack's meaning depend
+on rule order in a way nobody could read off the page; this way the rule furthest down the file
+wins, which is the convention a reader already applies to overrides. Every fire stays in
+`directives` regardless: the order *is* the provenance.
+
+A directive remains an ADVISORY, not a command, and that is what keeps it inside the engine's
+identity: its value is a pure function of the ingested past, published on one tick, with no
+schedule and no memory of its own. Anything that would need to fire later belongs in the host's
+scheduler - see the CEP boundary above.
 
 ## Provenance (why a rule fired)
 

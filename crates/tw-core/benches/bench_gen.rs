@@ -69,6 +69,9 @@ pub enum RuleKind {
     Composed,
     /// 80% `Simple`, 20% `Temporal` (the proportion of the reference packs).
     Mixed,
+    /// `set NAME to N` under an EXISTENTIAL window -> exercises both of the extensions the
+    /// determinism gate has to cover: the directive channel and `at least once`.
+    Directive,
 }
 
 /// Generates DSL source for `r` rules of the given `kind`. `k` is the marker cardinality (a rule's
@@ -104,8 +107,24 @@ pub fn gen_rules(kind: RuleKind, r: usize, k: usize, sel: f64, window: u32) -> S
                 }
             }
         }
+        RuleKind::Directive => {
+            for i in 0..r {
+                directive_rule(&mut s, i, k, sel, window);
+            }
+        }
     }
     s
+}
+
+/// A directive under an existential window. Every third rule reuses the SAME directive name so the
+/// replay also locks the last-writer-wins fold, not just the emission.
+fn directive_rule(s: &mut String, i: usize, k: usize, sel: f64, window: u32) {
+    let marker = i % k;
+    let name = format!("d{}", i % 3);
+    s.push_str(&format!(
+        "rule d_{i:05}:\n  when m{marker} above {sel:.2} at least once over the last {window} events\n  \
+         then set {name} to {i}\n  because \"d\"\n"
+    ));
 }
 
 fn simple_rule(s: &mut String, i: usize, marker: usize, sel: f64) {
@@ -263,6 +282,10 @@ pub struct Fingerprint {
     pub flags: Vec<String>,
     /// One entry per fired rule: `"<id>|<witness-detail>|<at_seconds>"` (`at_seconds` = -1 if none).
     pub fired: Vec<String>,
+    /// One entry per fired `set`: `"<name>=<bits>"`, in fire order. Value as raw BITS for the same
+    /// reason bonus/dampen are: a directive is a number the host acts on, so a last-bit change is a
+    /// behaviour change and the gate must see it.
+    pub directives: Vec<String>,
 }
 
 impl Fingerprint {
@@ -283,18 +306,32 @@ impl Fingerprint {
                     format!("{}|{}|{}", e.id, e.witness.detail, at)
                 })
                 .collect(),
+            directives: o
+                .directives
+                .iter()
+                .map(|(n, v)| format!("{n}={}", v.to_bits()))
+                .collect(),
         }
     }
 
     /// A stable one-line serialisation, for hashing into a reference digest.
     pub fn line(&self) -> String {
-        format!(
+        let head = format!(
             "{}:{}:{}:{}",
             self.bonus_bits,
             self.dampen_bits,
             self.flags.join(","),
             self.fired.join(";")
-        )
+        );
+        // The directive field is APPENDED ONLY WHEN NON-EMPTY, on purpose: a pack with no `set`
+        // serialises exactly as it did before directives existed, so the committed reference
+        // digests of every pre-existing config stay byte-identical and keep protecting what they
+        // were written to protect. A pack that does use `set` gets a strictly longer line.
+        if self.directives.is_empty() {
+            head
+        } else {
+            format!("{head}:{}", self.directives.join(","))
+        }
     }
 }
 
