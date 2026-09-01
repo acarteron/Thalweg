@@ -92,10 +92,12 @@ pub enum Condition<N: Names> {
     Any(Vec<Condition<N>>),
     Not(Box<Condition<N>>),
     /// `<condition> over the last N <unit>` / `<condition> sustained over N days`: the inner
-    /// condition must hold across the ticks the span covers.
+    /// condition must hold across the ticks the span covers - or, with
+    /// [`WindowQuantifier::AtLeastOnce`], on any ONE of them.
     Windowed {
         inner: Box<Condition<N>>,
         span: Span,
+        quantifier: WindowQuantifier,
     },
     Pred(Predicate<N>),
 }
@@ -251,6 +253,25 @@ pub enum Span {
     Units(u32),
 }
 
+/// How much of a window a condition has to hold over.
+///
+/// [`Self::Each`] is the original - and still the default - reading: `x high over the last 5
+/// events` means x was high on EVERY one of those ticks. It answers "is this the situation", and
+/// it is the right question for a sustained level.
+///
+/// [`Self::AtLeastOnce`] answers the other one - "has this happened lately" - which no level
+/// condition could express before: the temporal operators reason on impulses, so a state that
+/// merely flickered inside the window was invisible unless it happened to be up on the tick
+/// being evaluated. Both readings are pure functions of the window; neither introduces a timer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowQuantifier {
+    /// The inner condition holds on every tick the span covers.
+    #[default]
+    Each,
+    /// The inner condition holds on at least one tick the span covers.
+    AtLeastOnce,
+}
+
 /// A leaf test against an already-computed value. The DSL never recomputes a marker.
 #[derive(Clone, Debug)]
 pub enum Predicate<N: Names> {
@@ -300,4 +321,16 @@ pub enum Effect {
     Dampen(f64),
     /// Route the subject to a named channel/label; does not touch the score.
     Flag(String),
+    /// Publish a named NUMBER for the host to read; does not touch the score.
+    ///
+    /// The quantified sibling of [`Effect::Flag`]: where a flag says "this
+    /// condition holds", a directive says "and here is how much". The core
+    /// attaches no meaning to either the name or the value - it is the host that
+    /// decides that `wave_delay = 12` is twelve seconds, exactly as it decides
+    /// what a flag makes happen. Read back through the host surface by name.
+    ///
+    /// It stays an ADVISORY, not a command: the value is a pure function of the
+    /// ingested past, published on the tick its rule fired, with no schedule and
+    /// no memory of its own.
+    Set { name: String, value: f64 },
 }

@@ -24,7 +24,7 @@ pub mod resolve;
 
 pub use ast::{
     Bound, Comparator, Condition, Duration, Effect, EventExpr, Predicate, Program, Span, StateExpr,
-    Timebase, Trigger,
+    Timebase, Trigger, WindowQuantifier,
 };
 pub use eval::{
     CompiledPack, CompiledRule, EvalCtx, Explanation, Fired, Outcome, RuleRef, SimpleRule,

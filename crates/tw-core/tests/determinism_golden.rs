@@ -24,11 +24,15 @@ use bench_gen::{Dist, RuleKind, compile, digest_of, gen_stream, run_stream, stre
 /// windowed marker always resolve.
 fn matrix() -> Vec<(RuleKind, usize, usize, f64, u32, Dist, u64)> {
     let mut rows = Vec::new();
+    // `Directive` is LAST on purpose: its rows serialise after every pre-existing one, so
+    // extending the gate appends to the reference file instead of reordering it - the diff a
+    // reviewer reads is then strictly additive.
     for &(kind, sel) in &[
         (RuleKind::Simple, 0.5),
         (RuleKind::Temporal, 0.0),
         (RuleKind::Composed, 0.5),
         (RuleKind::Mixed, 0.5),
+        (RuleKind::Directive, 0.5),
     ] {
         for &k in &[8usize, 64] {
             for &w in &[8u32, 32] {

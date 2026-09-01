@@ -195,9 +195,14 @@ fn resolve_condition(
                 .collect::<Result<_, _>>()?,
         ),
         Condition::Not(inner) => Condition::Not(Box::new(resolve_condition(inner, reg, groups)?)),
-        Condition::Windowed { inner, span } => Condition::Windowed {
+        Condition::Windowed {
+            inner,
+            span,
+            quantifier,
+        } => Condition::Windowed {
             inner: Box::new(resolve_condition(inner, reg, groups)?),
             span: *span,
+            quantifier: *quantifier,
         },
         Condition::Pred(p) => Condition::Pred(resolve_predicate(p, reg, groups)?),
     })

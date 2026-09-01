@@ -332,9 +332,16 @@ impl Parser {
         } else if self.eat_word("flag") {
             self.expect_word("on")?;
             Ok(Effect::Flag(self.ident()?))
+        } else if self.eat_word("set") {
+            let name = self.ident()?;
+            self.expect_word("to")?;
+            Ok(Effect::Set {
+                name,
+                value: self.number()?,
+            })
         } else {
             self.err(format!(
-                "expected an effect (add / dampen by / flag on), found {}",
+                "expected an effect (add / dampen by / flag on / set .. to), found {}",
                 self.describe()
             ))
         }
@@ -624,28 +631,52 @@ impl Parser {
         } else {
             atom
         };
-        if let Some(span) = self.window()? {
+        if let Some((span, quantifier)) = self.window()? {
             cond = Condition::Windowed {
                 inner: Box::new(cond),
                 span,
+                quantifier,
             };
         }
         Ok(cond)
     }
 
-    /// `over the last N <unit>` | `sustained over N days` | (none).
-    fn window(&mut self) -> Result<Option<Span>, ParseError> {
+    /// `[at least once] over the last N <unit>` | `sustained over N days` | (none).
+    ///
+    /// The `at least once` prefix reads as English and cannot collide with the state duration
+    /// filter `for at least <t>`: that one needs a leading `for`, this one is a bare `at`.
+    fn window(&mut self) -> Result<Option<(Span, WindowQuantifier)>, ParseError> {
+        let existential =
+            self.at_word("at") && self.word_at(1) == Some("least") && self.word_at(2) == Some("once");
+        if existential {
+            self.pos += 3; // `at` `least` `once`
+            // A prefix with nothing to quantify is a typo, not an empty window: say so here rather
+            // than silently dropping three consumed words and evaluating the bare condition.
+            if !self.at_word("over") {
+                return self.err(format!(
+                    "expected 'over the last N ...' after 'at least once', found {}",
+                    self.describe()
+                ));
+            }
+        }
+        let quantifier = if existential {
+            WindowQuantifier::AtLeastOnce
+        } else {
+            WindowQuantifier::Each
+        };
         if self.eat_word("over") {
             self.expect_word("the")?;
             self.expect_word("last")?;
             let n = self.number()? as u32;
-            self.unit(n).map(Some)
+            self.unit(n).map(|span| Some((span, quantifier)))
         } else if self.at_word("sustained") {
             self.pos += 1;
             self.expect_word("over")?;
             let n = self.number()? as u32;
             self.expect_word("days")?;
-            Ok(Some(Span::Days(n)))
+            // `sustained` says universal in its own name; the existential prefix is caught above
+            // before it can reach here.
+            Ok(Some((Span::Days(n), WindowQuantifier::Each)))
         } else {
             Ok(None)
         }
@@ -798,6 +829,80 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert_eq!(prog.rules[1].then, Effect::Dampen(0.7));
+    }
+
+    /// The directive effect: a name and a number, and NOT a score effect.
+    #[test]
+    fn parses_set_directive() {
+        let prog = parse(
+            "rule pacing:\n  when convoy-intact strong\n  then set wave_delay to 12\n  because \"lull\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            prog.rules[0].then,
+            Effect::Set {
+                name: "wave_delay".to_string(),
+                value: 12.0
+            }
+        );
+    }
+
+    /// `at least once` flips the window's quantifier and nothing else.
+    #[test]
+    fn parses_existential_window() {
+        let prog = parse(
+            "rule seen:\n  when kill-rate high at least once over the last 5 events\n  then flag on recent\n  because \"lately\"\n",
+        )
+        .unwrap();
+        match &prog.rules[0].when {
+            Trigger::Level(Condition::Windowed {
+                span, quantifier, ..
+            }) => {
+                assert_eq!(*span, Span::Events(5));
+                assert_eq!(*quantifier, WindowQuantifier::AtLeastOnce);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// The plain window keeps the universal reading it always had - the extension must not move
+    /// the default under existing packs.
+    #[test]
+    fn plain_window_stays_universal() {
+        let prog = parse(
+            "rule held:\n  when kill-rate high over the last 5 events\n  then add 3 points\n  because \"held\"\n",
+        )
+        .unwrap();
+        match &prog.rules[0].when {
+            Trigger::Level(Condition::Windowed { quantifier, .. }) => {
+                assert_eq!(*quantifier, WindowQuantifier::Each);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// A dangling `at least once` is a typo: it must be reported, not silently dropped.
+    #[test]
+    fn existential_prefix_without_window_is_an_error() {
+        let err = parse(
+            "rule oops:\n  when kill-rate high at least once\n  then add 1 points\n  because \"?\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("at least once"),
+            "the error should name the prefix, got {err:?}"
+        );
+    }
+
+    /// `for at least <t>` (a state duration filter) must still parse: it shares two words with the
+    /// new prefix and only the leading `for` tells them apart.
+    #[test]
+    fn duration_filter_still_parses_next_to_the_new_prefix() {
+        let prog = parse(
+            "rule sup:\n  when no becomes kill high during under-fire high for at least 2 seconds\n  then dampen by 0.5\n  because \"held down\"\n",
+        )
+        .unwrap();
+        assert_eq!(prog.rules[0].then, Effect::Dampen(0.5));
     }
 
     #[test]
