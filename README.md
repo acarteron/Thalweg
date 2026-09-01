@@ -96,6 +96,7 @@ Needs a current stable Rust toolchain (edition 2024).
 cargo build --workspace        # compile everything
 cargo test --workspace         # run the test suite (core + domains + DSL + harness)
 cargo clippy --workspace       # lints
+cargo fmt --all                # formatting (edition 2024)
 cargo run -p tw-demo           # the synthetic demonstration (narrative + metrics)
 ```
 

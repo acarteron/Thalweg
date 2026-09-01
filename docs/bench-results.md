@@ -38,12 +38,18 @@ window-buffer maintenance a real domain does (`dsl_window.iter().cloned().collec
 ### Baseline B0 (pre-optimisation, `main`)
 
 - machine: 12th Gen Intel Core i7-1265U, 12 logical cores (laptop; expect thermal variance)
-- toolchain: rustc 1.97.1 (8bab26f4f 2026-07-14), rustfmt 1.9.0-stable
+- toolchain: rustc 1.97.1 (8bab26f4f 2026-07-14), rustfmt 1.9.0-stable, criterion 0.5.1
 - profile: `[profile.bench]` = workspace default (opt-level 3, no LTO, codegen-units 16) - see O0
 - date: 2026-07-20
 - basis: K=64 markers; throughput stream L=4000 (criterion), latency stream L=20000 (example);
   ev/s = ticks/second (each tick evaluates all R rules). Relative deltas between steps on the same
   machine are what matter, not absolute ns.
+
+Every table below was measured with criterion 0.5.1. The dev-dependency moved to 0.8.2 on
+2026-09-01 (`998a00f`), so the archives under `target/criterion/` that criterion compares a new
+run against predate the current harness: re-capture the baseline before quoting a fresh delta
+against these numbers. `benches/eval.rs` also still uses criterion's deprecated `black_box`
+re-export, which 0.8 replaces with `std::hint::black_box`.
 
 ## O0 - compiler profile (DONE)
 
