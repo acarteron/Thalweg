@@ -102,45 +102,6 @@ it - `within 2 seconds` compiles to `2` or to `2000`. Implementation notes:
 
 ## Host surface
 
-### H2 - a rule can say "this holds" and "how bad", never "how much"
-
-**Observed.** A pack's only non-score output was `flag on NAME`: a boolean. Asking the game host
-for a QUANTITY meant one of two workarounds, both bad. Either encode the number in the flag name
-(`flag on delay_wave_5` parses fine, identifiers take digits) and add one rule per value, or reuse
-the score - the one channel that already crosses the ABI - and map it host-side through a curve,
-which works only for the ONE quantity the score can stand for.
-
-**Why it matters.** The Unreal host reads Thalweg to modulate the swarm's conduct, and its natural
-vocabulary is quantified: hold the next wave part back by N seconds, bias a spawn bearing, widen a
-formation by a factor. Every one of those was expressible as a threshold crossing and inexpressible
-as a value, so the numbers stayed in C++ where a designer could not reach them - exactly the
-authoring surface H1 set out to open.
-
-**Second half of the same complaint.** A level condition could not ask *has this happened lately*.
-`x high over the last 5 events` requires x high on all five ticks, and the temporal operators
-reason on impulses, so a state that flickered inside the window was invisible unless it was still
-up on the evaluated tick. Pacing rules ("nothing has hit us for a while, ease off") had no way to
-say it.
-
-*Found: 2026-09-01, integrating the mission-pacing pack. Against commit `6150fcc`.*
-
-**FIXED 2026-09-01.** Two additions, deliberately the smallest pair that covers the complaint:
-
-- `then set NAME to N` publishes a named number, the quantified sibling of `flag on`. The core
-  attaches no meaning to name or value; last writer wins in declaration order. It stays an advisory
-  - a pure function of the ingested past, published on one tick, no schedule, no state of its own -
-  so nothing about the reactive identity moves. Anything needing to fire *later* stays in the
-  host's scheduler, where the tactics curves already live.
-- `at least once over the last N <unit>` flips a window's quantifier to existential. Zero-length
-  spans become false (nothing can occur in them) and partial windows are answered from the ticks
-  that exist, which keeps the predicate monotone as a session fills.
-- Across the ABI: `tw_engine_directive`, a new FUNCTION rather than a `TwVerdict` field, because
-  that struct is the binary contract vendored hosts already linked against.
-- Acceptance criterion, same as `timebase`: the identity is preserved. `Fingerprint` serialises
-  directives only when a pack uses them, so the 48 committed reference digests are byte-identical;
-  the new `RuleKind::Directive` row (which exercises both additions at once) makes the reference
-  file grow by 12 lines and change none.
-
 ### H1 - a non-Rust host cannot define a domain
 
 **Observed.** Plugging a C++ host (Unreal) into tw-core required writing a *Rust* crate per domain
@@ -305,3 +266,43 @@ The reference digest was regenerated on that basis. Three tests now guard the pr
 negative one asserting no compiled index leaks into a witness.
 
 Seen from the C ABI, `sustained[m0 >= 0.35 @ 21s]` became `sustained[pressure >= 0.35 @ 21s]`.
+
+### H2 - a rule can say "this holds" and "how bad", never "how much"
+
+**Observed.** A pack's only non-score output was `flag on NAME`: a boolean. Asking the game host
+for a QUANTITY meant one of two workarounds, both bad. Either encode the number in the flag name
+(`flag on delay_wave_5` parses fine, identifiers take digits) and add one rule per value, or reuse
+the score - the one channel that already crosses the ABI - and map it host-side through a curve,
+which works only for the ONE quantity the score can stand for.
+
+**Why it matters.** The Unreal host reads Thalweg to modulate the swarm's conduct, and its natural
+vocabulary is quantified: hold the next wave part back by N seconds, bias a spawn bearing, widen a
+formation by a factor. Every one of those was expressible as a threshold crossing and inexpressible
+as a value, so the numbers stayed in C++ where a designer could not reach them - exactly the
+authoring surface H1 set out to open.
+
+**Second half of the same complaint.** A level condition could not ask *has this happened lately*.
+`x high over the last 5 events` requires x high on all five ticks, and the temporal operators
+reason on impulses, so a state that flickered inside the window was invisible unless it was still
+up on the evaluated tick. Pacing rules ("nothing has hit us for a while, ease off") had no way to
+say it.
+
+*Found: 2026-09-01, integrating the mission-pacing pack. Against commit `6150fcc`.*
+
+**FIXED 2026-09-01** (`998a00f`). Two additions, deliberately the smallest pair that covers
+the complaint:
+
+- `then set NAME to N` publishes a named number, the quantified sibling of `flag on`. The core
+  attaches no meaning to name or value; last writer wins in declaration order. It stays an advisory
+  - a pure function of the ingested past, published on one tick, no schedule, no state of its own -
+  so nothing about the reactive identity moves. Anything needing to fire *later* stays in the
+  host's scheduler, where the tactics curves already live.
+- `at least once over the last N <unit>` flips a window's quantifier to existential. Zero-length
+  spans become false (nothing can occur in them) and partial windows are answered from the ticks
+  that exist, which keeps the predicate monotone as a session fills.
+- Across the ABI: `tw_engine_directive`, a new FUNCTION rather than a `TwVerdict` field, because
+  that struct is the binary contract vendored hosts already linked against.
+- Acceptance criterion, same as `timebase`: the identity is preserved. `Fingerprint` serialises
+  directives only when a pack uses them, so the 48 committed reference digests are byte-identical;
+  the new `RuleKind::Directive` row (which exercises both additions at once) makes the reference
+  file grow by 12 lines and change none.
