@@ -10,9 +10,45 @@ use crate::features::TxRecord;
 use crate::indicators::{self, Indicator};
 use crate::{messages, rules};
 use std::collections::VecDeque;
-use tw_core::{Domain, Ema, PageHinkley, RulePack, fuse};
+use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
+use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
 
 const WINDOW_CAP: usize = 50;
+
+/// What scoring one transaction produces: the decision score, the weighted parts (for the
+/// explanation), the keyed triggers (hand-written path) and the ids of the fired DSL rules (DSL
+/// path).
+struct Scored {
+    score: f64,
+    parts: Vec<Part<Indicator>>,
+    triggers: Vec<RuleTrigger<Indicator>>,
+    dsl_fired: Vec<String>,
+}
+
+/// The DSL evaluation context for one transaction: its marker values plus the rolling window of
+/// recent per-transaction snapshots (for windowed and temporal rules). Reads only
+/// already-computed values - the DSL never recomputes a marker.
+struct DslCtx<'a> {
+    markers: [f64; 7],
+    drift_rising: bool,
+    window: &'a [Snapshot],
+    seconds: i64,
+}
+
+impl EvalCtx for DslCtx<'_> {
+    fn marker(&self, idx: usize) -> f64 {
+        self.markers.get(idx).copied().unwrap_or(0.0)
+    }
+    fn drift_rising(&self) -> bool {
+        self.drift_rising
+    }
+    fn window(&self) -> &[Snapshot] {
+        self.window
+    }
+    fn now_seconds(&self) -> i64 {
+        self.seconds
+    }
+}
 
 /// Everything the fraud domain remembers per card. The core stores it opaquely; callers
 /// read the public fields (e.g. `first_flag_ts`) via `Engine::state`.
@@ -30,6 +66,9 @@ pub struct FraudState {
     /// passes every "within the last hour" test) or as impossible travel (a negative gap), and it
     /// is counted here instead: a non-zero value means the feed is not ordered per card.
     pub late_events: u64,
+    /// Recent per-transaction snapshots, for the DSL's windowed / temporal rules. Only populated
+    /// when the domain is DSL-driven; the hand-written path does not use it.
+    dsl_window: VecDeque<Snapshot>,
     card: String,
     tx_index: u64,
 }
@@ -64,6 +103,9 @@ impl Default for FraudConfig {
 
 pub struct Fraud {
     rules: RulePack<Indicator>,
+    /// Optional DSL-compiled pack. When set, scoring uses it (bonus + dampen via the tree-walker)
+    /// instead of the hand-written `rules`. `None` reproduces the original behaviour byte for byte.
+    dsl: Option<CompiledPack>,
     weights: [f64; 7],
     ema_alpha: f64,
 }
@@ -76,8 +118,103 @@ impl Fraud {
     pub fn from_config(cfg: FraudConfig) -> Self {
         Fraud {
             rules: rules::default_pack(),
+            dsl: None,
             weights: cfg.weights,
             ema_alpha: cfg.ema_alpha,
+        }
+    }
+
+    /// Builds a domain that scores via a DSL-compiled rule pack (e.g. compiled from
+    /// `rules/fraud.rules`) rather than the hand-written `default_pack`. The snapshots it feeds
+    /// the pack are stamped with the transaction's epoch seconds, so the pack must use the default
+    /// `timebase seconds`.
+    pub fn from_dsl(cfg: FraudConfig, pack: CompiledPack) -> Self {
+        Fraud {
+            dsl: Some(pack),
+            ..Self::from_config(cfg)
+        }
+    }
+
+    /// Compiles DSL source against the fraud indicator registry and builds a DSL-driven domain.
+    /// This is the runtime rule-loading entry point: hand it rule text read at runtime.
+    pub fn from_dsl_str(
+        cfg: FraudConfig,
+        src: &str,
+    ) -> Result<Self, tw_core::dsl::CompileDslError> {
+        let pack = tw_core::dsl::compile_str(src, &rules::FraudRegistry)?;
+        Ok(Self::from_dsl(cfg, pack))
+    }
+
+    /// Scores one transaction, returning the score, the weighted parts, the keyed triggers and the
+    /// ids of the fired DSL rules. Two paths, selected by whether a DSL pack is loaded (the same
+    /// split as gambling's `score_day`, minus the corroboration gate fraud does not have):
+    ///
+    /// - hand-written (`dsl` is `None`): [`fuse`] over [`RulePack`], byte-identical to before.
+    /// - DSL-driven: the same weighted base, with the bonus and the dampener from the compiled
+    ///   pack's tree-walker over an [`EvalCtx`] whose window holds this transaction's snapshot.
+    fn score_tx(
+        &self,
+        st: &mut FraudState,
+        values: &[(Indicator, f64)],
+        ts: i64,
+        drift_rising: bool,
+    ) -> Scored {
+        let Some(pack) = &self.dsl else {
+            let fused = fuse(
+                values,
+                |ind| self.weights[ind.idx()],
+                &self.rules,
+                &mut st.ema,
+                self.ema_alpha,
+            );
+            return Scored {
+                score: fused.score,
+                parts: fused.parts,
+                triggers: fused.triggers,
+                dsl_fired: Vec::new(),
+            };
+        };
+        let mut markers = [0.0_f64; 7];
+        for &(ind, value) in values {
+            markers[ind.idx()] = value;
+        }
+        st.dsl_window.push_back(Snapshot {
+            seconds: ts,
+            markers: markers.to_vec(),
+            drift_rising,
+        });
+        while st.dsl_window.len() > WINDOW_CAP {
+            st.dsl_window.pop_front();
+        }
+        let window: Vec<Snapshot> = st.dsl_window.iter().cloned().collect();
+        let ctx = DslCtx {
+            markers,
+            drift_rising,
+            window: &window,
+            seconds: ts,
+        };
+        let out = pack.evaluate(&ctx);
+        // Same formula as the hand-written path, with the pack's bonus and dampener.
+        let mut fused = fuse_parts(
+            values.iter().copied(),
+            |ind| self.weights[ind.idx()],
+            out.bonus,
+            &mut st.ema,
+            self.ema_alpha,
+        );
+        fused.scale(out.dampen);
+        let dsl_fired = out
+            .fired
+            .iter()
+            .map(|f| pack.explain(f, &ctx).id.to_string())
+            .collect();
+        // Keyed triggers stay empty on the DSL path: a compound rule is not keyed by a single
+        // indicator. `dsl_fired` names what fired instead.
+        Scored {
+            score: fused.score,
+            parts: fused.parts,
+            triggers: Vec::new(),
+            dsl_fired,
         }
     }
 
@@ -85,16 +222,15 @@ impl Fraud {
         let iv = indicators::compute(&st.window, &rec);
         st.drift.update(rec.amount, st.tx_index as i64);
         let drift_signal = st.drift.last_signal_at();
+        let drift_rising = drift_signal == Some(st.tx_index as i64);
 
-        let fused = fuse(
-            &iv.values,
-            |ind| self.weights[ind.idx()],
-            &self.rules,
-            &mut st.ema,
-            self.ema_alpha,
-        );
-        let contributions = fused
-            .parts
+        let Scored {
+            score,
+            parts,
+            triggers,
+            dsl_fired,
+        } = self.score_tx(st, &iv.values, rec.ts, drift_rising);
+        let contributions = parts
             .iter()
             .map(|p| Contribution {
                 indicator: p.key,
@@ -108,7 +244,7 @@ impl Fraud {
                 },
             })
             .collect();
-        let level = fused.level;
+        let level = tw_core::level_of(score);
 
         let ts = rec.ts;
         let tx_index = st.tx_index;
@@ -126,10 +262,11 @@ impl Fraud {
             card: st.card.clone(),
             ts,
             tx_index,
-            score: fused.score,
+            score,
             level,
             contributions,
-            triggers: fused.triggers,
+            triggers,
+            dsl_fired,
             drift_signal,
             message: messages::message_for(level),
         }
@@ -266,5 +403,127 @@ mod tests {
         // In-order traffic, including a same-second purchase, carries on normally.
         let next = eng.ingest(purchase(day + 4 * 7_200, 250)).unwrap();
         assert_eq!(next.tx_index, 5);
+    }
+
+    /// Runs a synthetic profile through the Engine, scoring with the shipped `fraud.rules` pack.
+    fn run_dsl(profile: Profile) -> Vec<Assessment> {
+        let dom = Fraud::from_dsl_str(FraudConfig::default(), rules::DSL_SOURCE)
+            .unwrap_or_else(|e| panic!("fraud.rules must compile: {e}"));
+        let mut eng = Engine::new(dom);
+        synthetic::generate(profile)
+            .into_iter()
+            .filter_map(|ev| eng.ingest(ev))
+            .collect()
+    }
+
+    /// The transaction indices at which rule `id` fired.
+    fn fires(run: &[Assessment], id: &str) -> Vec<u64> {
+        run.iter()
+            .filter(|a| a.dsl_fired.iter().any(|f| f == id))
+            .map(|a| a.tx_index)
+            .collect()
+    }
+
+    #[test]
+    fn dsl_legit_card_triggers_no_compound_rule() {
+        // The steady card's first visit to its second merchant (tx2) is a lone novel merchant
+        // hours after the previous transaction: not a spree. Nor does it ever probe.
+        let run = run_dsl(Profile::Legit);
+        for id in [
+            "new_payee_spree",
+            "card_testing_burst",
+            "probing_then_spend",
+        ] {
+            assert_eq!(fires(&run, id), Vec::<u64>::new(), "{id} on the legit card");
+        }
+        assert!(
+            run.iter().all(|a| a.level <= 1),
+            "legit card stays below actionable"
+        );
+    }
+
+    #[test]
+    fn dsl_probe_then_spend_fires_at_the_right_transactions() {
+        // Fraud card: tx0..17 steady, tx18..21 micro authorizations two minutes apart on a new
+        // merchant/device (card-testing reaches 0.50 at tx20, 0.67 at tx21), then tx22.. large
+        // foreign charges on another new merchant (tx22: amount-anomaly 1.0, card-testing 0.67).
+        let run = run_dsl(Profile::Fraud);
+        let ct = |i: usize| run[i].contributions[Indicator::CardTesting.idx()].value;
+        assert!(ct(20) >= 0.35 && ct(21) >= 0.35 && ct(19) < 0.35);
+
+        // Card-testing high on two consecutive authorizations: first at the fourth probe.
+        assert_eq!(fires(&run, "card_testing_burst").first(), Some(&21));
+        // The first large charge after the probes, and not before it.
+        assert_eq!(fires(&run, "probing_then_spend").first(), Some(&22));
+        // Merchant 99 (tx18) then merchant 77 (tx22), eight minutes apart: the spree fires on the
+        // second first-time merchant, exactly once.
+        assert_eq!(fires(&run, "new_payee_spree"), vec![22]);
+    }
+
+    #[test]
+    fn dsl_spree_counts_back_to_back_novel_merchants_within_the_span() {
+        // Two first-time merchants on CONSECUTIVE transactions form one run of the novelty signal
+        // (a single rise), so the spree must still see the second one - but only when the two are
+        // close in time.
+        use crate::event::{Amount, Transaction, TxKind};
+        let tx = |ts: i64, merchant: u16| Transaction {
+            card: "c".to_string(),
+            ts,
+            kind: TxKind::Purchase {
+                amount: Amount(4_000),
+                merchant,
+                country: 250,
+                device: 1,
+            },
+        };
+        let spree_at = |gap: i64| {
+            let dom = Fraud::from_dsl_str(FraudConfig::default(), rules::DSL_SOURCE).unwrap();
+            let mut eng = Engine::new(dom);
+            let mut evs: Vec<Transaction> = (0..6).map(|i| tx(i * 21_600, 5)).collect();
+            evs.push(tx(200_000, 40));
+            evs.push(tx(200_000 + gap, 41));
+            let run: Vec<Assessment> = evs.into_iter().filter_map(|e| eng.ingest(e)).collect();
+            fires(&run, "new_payee_spree")
+        };
+        assert_eq!(
+            spree_at(120),
+            vec![7],
+            "two new merchants two minutes apart"
+        );
+        assert_eq!(
+            spree_at(21_600),
+            Vec::<u64>::new(),
+            "six hours apart is no spree"
+        );
+    }
+
+    #[test]
+    fn dsl_path_matches_the_hand_written_path_until_a_compound_rule_fires() {
+        // The DSL's simple rules are default_pack(); so as long as no DSL-only rule has fired, the
+        // DSL-driven domain must score exactly like the hand-written one.
+        let simple: Vec<&str> = rules::default_pack().rules.iter().map(|r| r.id).collect();
+        for profile in [Profile::Legit, Profile::Fraud] {
+            let dsl = run_dsl(profile);
+            let mut eng = Engine::new(Fraud::new());
+            let hand: Vec<Assessment> = synthetic::generate(profile)
+                .into_iter()
+                .filter_map(|ev| eng.ingest(ev))
+                .collect();
+            assert_eq!(dsl.len(), hand.len());
+            for (d, h) in dsl.iter().zip(&hand) {
+                let hand_ids: Vec<&str> = h.triggers.iter().map(|t| t.id).collect();
+                let dsl_simple: Vec<&str> = d
+                    .dsl_fired
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| simple.contains(id))
+                    .collect();
+                assert_eq!(dsl_simple, hand_ids, "{profile:?} tx{}", d.tx_index);
+                if d.dsl_fired.len() > dsl_simple.len() {
+                    break; // a compound rule added its bonus: the EMA diverges from here on
+                }
+                assert_eq!(d.score, h.score, "{profile:?} tx{}", d.tx_index);
+            }
+        }
     }
 }

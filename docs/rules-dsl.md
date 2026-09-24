@@ -9,7 +9,7 @@ evaluate a rule live in the browser.
 This is the Maloya lineage. It has two layers over ONE grammar, parser, resolver and evaluator:
 
 - a LEVEL layer (the classic one): a rule fires WHILE a boolean/windowed combination of markers
-  holds. This is all the reference packs use, and it is unchanged.
+  holds. The gambling pack uses only this layer, and it is unchanged.
 - a TEMPORAL layer (Maloya, added 2026-07-16): a rule fires ON THE INSTANT a Maloya EVENT fires,
   where events are built from operators derived from Allen's interval algebra (`becomes`,
   `occurs while`, `during`, `no ... during` (absence), `precedes`, `overlapping`, `{ or }`,
@@ -32,8 +32,8 @@ operator fed the wrong sort (a state where it needs an event, or vice versa) is 
   ticks - it never touches a raw domain event.
 - It is domain-agnostic. Gambling and fraud use the SAME grammar, parser, resolver, evaluator
   and AST. Only marker names, the time unit, and the optional channel/alert blocks differ. See
-  `rules/gambling.rules` and `rules/fraud.rules`. Both reference packs are level-only today; the
-  temporal layer is real and tested, but no shipped pack uses it yet.
+  `rules/gambling.rules` and `rules/fraud.rules`. The gambling pack is level-only; the fraud pack
+  uses the temporal layer (`new_payee_spree` is a `precedes within` event rule).
 
 ## CEP boundary (what this is not, and will not become)
 
@@ -577,7 +577,7 @@ witness a structural render of the matched branch plus its instant, built only f
 What is NOT touched (so no regression): the level layer, the two reference packs (both still
 level-only), the byte-for-byte `default_pack()` equivalence, the corroboration-gate equivalence,
 and the live scoring path. The temporal layer is a tested capability with no shipped pack using it
-yet; its coverage is the parser/eval unit tests: parse-side (`parses_becomes_and_occurs_while`,
+yet (since then, `fraud.rules`' `new_payee_spree` uses it, tested end to end in tw-fraud); its coverage is the parser/eval unit tests: parse-side (`parses_becomes_and_occurs_while`,
 `parses_occurs_of_two_states`, `precedes_rejects_a_state_operand`, `parses_the_operator_family`)
 and eval-side, one per operator plus the run-length filter and both provenance renders
 (`becomes_fires_only_on_the_rising_edge`, `occurs_while_fires_on_the_first_event_of_the_state_run`,

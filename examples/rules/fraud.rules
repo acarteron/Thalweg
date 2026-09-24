@@ -9,7 +9,7 @@
 #
 # The SIMPLE rules reproduce tw_fraud::rules::default_pack BYTE FOR BYTE (id, threshold, bonus,
 # reason) plus the bonus cap - proven by tw-fraud's `dsl_simple_rules_match_default_pack` test.
-# The remaining rules (windowed / compound) are the DSL-only tail.
+# The remaining rules (windowed / compound / temporal) are the DSL-only tail.
 
 bonus cap 25
 
@@ -36,17 +36,25 @@ rule card_testing:
   because "Burst of small-value authorizations (likely card testing)."
 
 # --- compound / windowed rules: the DSL-only tail (not in default_pack) ----------------------
+#
+# card-testing is itself a fraction: the share of micro authorizations among the last six
+# transactions, so `card-testing high` (>= 0.35) already means at least three of them. On a card
+# seen every few hours a ten-minute window covers a single tick, so a universal time window
+# (`x high over the last 10 minutes`) can never mean "several x": count ticks, or order events.
 
+# Repetition: the probing signal holds on two consecutive authorizations, not just one.
 rule card_testing_burst:
-  when card-testing high over the last 6 events
+  when card-testing high over the last 2 events
   then add 6 points
-  because "Burst of small-value authorizations, likely probing a stolen card."
+  because "Card-testing signal on consecutive authorizations, likely probing a stolen card."
 
+# The large charge is not itself a micro amount, so a card-testing signal seen on or before it
+# within ten minutes means the probing came first.
 rule probing_then_spend:
-  when card-testing high over the last 6 events
-   and amount-anomaly above 0.80
+  when amount-anomaly above 0.80
+   and card-testing high at least once over the last 10 minutes
   then add 16 points
-  because "Small probing authorizations followed by a large charge."
+  because "Small probing authorizations followed within minutes by a large charge."
 
 rule account_takeover:
   when (amount-anomaly high or velocity above 0.70)
@@ -55,7 +63,13 @@ rule account_takeover:
   then add 14 points
   because "High-value or rapid spend from a new device or location at an unusual hour."
 
+# Each novel tick is a DIFFERENT merchant (once seen, it is no longer novel), so a spree is a
+# first-time merchant preceded within ten minutes by another. The language has no count, so the
+# second novel tick is spelled out: a fresh rise of the novelty signal, or a second novel tick in
+# a row (a run of two, which a single `becomes` would treat as one rise).
 rule new_payee_spree:
-  when merchant-novelty high over the last 10 minutes
+  when becomes merchant-novelty high
+       precedes within 10 minutes
+       { becomes merchant-novelty high or becomes merchant-novelty high over the last 2 events }
   then add 8 points
-  because "Rapid succession of first-time merchants."
+  because "Two or more first-time merchants within ten minutes."
