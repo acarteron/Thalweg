@@ -923,7 +923,9 @@ fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
         Predicate::Marker { marker, cmp } => ctx.marker(*marker) >= cmp.threshold(),
         Predicate::AnyHigh(idxs) => idxs.iter().any(|&i| ctx.marker(i) >= 0.35),
         Predicate::AllHigh(idxs) => !idxs.is_empty() && idxs.iter().all(|&i| ctx.marker(i) >= 0.35),
-        Predicate::NoneHigh(idxs) => idxs.iter().all(|&i| ctx.marker(i) < 0.35),
+        // Defined as the negation of `AnyHigh`, not as "every marker is below 0.35": a NaN marker
+        // is not high (NaN >= 0.35 is false), so it must not make `none of` false either.
+        Predicate::NoneHigh(idxs) => !idxs.iter().any(|&i| ctx.marker(i) >= 0.35),
         Predicate::DriftRising => ctx.drift_rising(),
         Predicate::AbovePopQuantile { marker, q } => {
             ctx.marker(*marker) > ctx.quantile(*marker, *q)
@@ -933,37 +935,15 @@ fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
     }
 }
 
-/// A [`Snapshot`]-scoped view: marker/drift reads come from the snapshot, the rest delegates to
-/// the parent context. Lets [`eval_condition`] re-run an inner condition over a past tick.
-struct SnapCtx<'a> {
-    snap: &'a Snapshot,
-    parent: &'a dyn EvalCtx,
-}
-
-impl EvalCtx for SnapCtx<'_> {
-    fn marker(&self, idx: usize) -> f64 {
-        self.snap.markers.get(idx).copied().unwrap_or(0.0)
-    }
-    fn drift_rising(&self) -> bool {
-        self.snap.drift_rising
-    }
-    fn quantile(&self, idx: usize, q: f64) -> f64 {
-        self.parent.quantile(idx, q)
-    }
-    fn now_seconds(&self) -> i64 {
-        self.snap.seconds
-    }
-    fn score(&self) -> f64 {
-        self.parent.score()
-    }
-    fn score_quantile(&self, q: f64) -> f64 {
-        self.parent.score_quantile(q)
-    }
-}
-
 /// `inner` must hold across the ticks the span covers: the last N consecutive ticks for
 /// `Events`/`Days`, every tick within the duration for `Units`. Reuses the sustained
-/// mechanism. With too little history to fill an `Events`/`Days` window, the condition is false.
+/// mechanism. With too little history to fill the window, the condition is false: for
+/// `Events`/`Days` that is fewer than N ticks, for `Units` it is a history whose oldest retained
+/// tick is younger than the cutoff (`now - span`), whether because the session is young or
+/// because the host's window cap trimmed the older ticks away.
+///
+/// `inner` is evaluated as-of each covered tick through a [`PrefixCtx`], so a window nested in
+/// `inner` sees the history up to that tick, not an empty one.
 ///
 /// With [`WindowQuantifier::AtLeastOnce`] the quantifier flips to existential, and so do the two
 /// edge cases, each for the same reason - a window nothing can be true in is false, not vacuously
@@ -979,8 +959,8 @@ fn eval_windowed(
     quantifier: WindowQuantifier,
     ctx: &dyn EvalCtx,
 ) -> bool {
-    let window = ctx.window();
-    let holds = |snap: &Snapshot| eval_condition(inner, &SnapCtx { snap, parent: ctx });
+    let w = ctx.window();
+    let holds = |t: usize| eval_condition(inner, &PrefixCtx { w, t, parent: ctx });
     match span {
         Span::Events(k) | Span::Days(k) => {
             let k = k as usize;
@@ -989,27 +969,28 @@ fn eval_windowed(
                     if k == 0 {
                         return true;
                     }
-                    if window.len() < k {
+                    if w.len() < k {
                         return false;
                     }
-                    window.iter().rev().take(k).all(holds)
+                    (w.len() - k..w.len()).all(holds)
                 }
                 WindowQuantifier::AtLeastOnce => {
                     if k == 0 {
                         return false;
                     }
-                    window.iter().rev().take(k).any(holds)
+                    (w.len().saturating_sub(k)..w.len()).any(holds)
                 }
             }
         }
         Span::Units(s) => {
             let cutoff = ctx.now_seconds() - s as i64;
-            let mut covered = window
-                .iter()
-                .filter(|snap| snap.seconds >= cutoff)
-                .peekable();
+            let mut covered = (0..w.len()).filter(|&t| w[t].seconds >= cutoff).peekable();
             match quantifier {
-                WindowQuantifier::Each => covered.peek().is_some() && covered.all(&holds),
+                WindowQuantifier::Each => {
+                    // The history must reach back to the cutoff, or the span is only partly seen.
+                    let reaches_cutoff = w.first().is_some_and(|oldest| oldest.seconds <= cutoff);
+                    reaches_cutoff && covered.peek().is_some() && covered.all(holds)
+                }
                 WindowQuantifier::AtLeastOnce => covered.any(holds),
             }
         }
@@ -1046,6 +1027,10 @@ mod tests {
         }
         fn window(&self) -> &[Snapshot] {
             &self.window
+        }
+        // As the FFI host does: the current tick is the last snapshot of the window.
+        fn now_seconds(&self) -> i64 {
+            self.window.last().map(|s| s.seconds).unwrap_or(0)
         }
         fn score(&self) -> f64 {
             self.score
@@ -1756,5 +1741,147 @@ mod tests {
         assert_eq!(p.evaluate(&ctx).bonus, 1.0);
         let ctx = win(vec![snap3(0.0, 0.9, 0.0), snap3(0.0, 0.9, 0.0)]);
         assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    /// A snapshot of marker `a` at time `seconds`.
+    fn at(seconds: i64, a: f64) -> Snapshot {
+        Snapshot {
+            seconds,
+            markers: vec![a, 0.0, 0.0],
+            drift_rising: false,
+        }
+    }
+
+    #[test]
+    fn universal_time_window_refuses_a_partial_history() {
+        let p = pack(
+            "rule w:\n when a high over the last 3 hours\n then add 5 points\n because \"x\"\n",
+        );
+        // A single snapshot: the span is not covered, so the universal window refuses, exactly as
+        // `over the last 3 events` does with one tick.
+        assert_eq!(p.evaluate(&win(vec![at(20_000, 0.9)])).bonus, 0.0);
+        // History younger than 3 hours, every tick high: still only part of the span.
+        assert_eq!(
+            p.evaluate(&win(vec![
+                at(10_000, 0.9),
+                at(15_000, 0.9),
+                at(20_000, 0.9)
+            ]))
+            .bonus,
+            0.0
+        );
+        // History reaching back past the cutoff (20000 - 10800 = 9200): the span is covered and
+        // every tick inside it is high. The older tick only proves coverage; it is not judged.
+        assert_eq!(
+            p.evaluate(&win(vec![
+                at(0, 0.1),
+                at(10_000, 0.9),
+                at(15_000, 0.9),
+                at(20_000, 0.9),
+            ]))
+            .bonus,
+            5.0
+        );
+        // A tick exactly at the cutoff covers the span, and is judged.
+        assert_eq!(
+            p.evaluate(&win(vec![at(9_200, 0.9), at(20_000, 0.9)]))
+                .bonus,
+            5.0
+        );
+        assert_eq!(
+            p.evaluate(&win(vec![at(9_200, 0.1), at(20_000, 0.9)]))
+                .bonus,
+            0.0
+        );
+        // Covered, but one tick in the span is low.
+        assert_eq!(
+            p.evaluate(&win(vec![at(0, 0.9), at(10_000, 0.1), at(20_000, 0.9)]))
+                .bonus,
+            0.0
+        );
+    }
+
+    #[test]
+    fn existential_time_window_answers_from_a_partial_history() {
+        let p = pack(
+            "rule w:\n when a high at least once over the last 3 hours\n then add 5 points\n because \"x\"\n",
+        );
+        assert_eq!(p.evaluate(&win(vec![at(20_000, 0.9)])).bonus, 5.0);
+        assert_eq!(
+            p.evaluate(&win(vec![at(15_000, 0.9), at(20_000, 0.1)]))
+                .bonus,
+            5.0
+        );
+        // The only high tick is older than the span: it does not count.
+        assert_eq!(
+            p.evaluate(&win(vec![at(0, 0.9), at(20_000, 0.1)])).bonus,
+            0.0
+        );
+    }
+
+    #[test]
+    fn nested_windows_see_the_history_as_of_each_tick() {
+        let always = || win((0..5).map(|t| at(t, 0.9)).collect());
+        let p = pack(
+            "rule n:\n when (a high over the last 2 events) over the last 2 events\n then add 5 points\n because \"x\"\n",
+        );
+        assert_eq!(p.evaluate(&always()).bonus, 5.0);
+        // The inner window needs 2 ticks as of the OLDER of the two outer ticks: 3 in all.
+        assert_eq!(p.evaluate(&win(vec![at(0, 0.9), at(1, 0.9)])).bonus, 0.0);
+        assert_eq!(
+            p.evaluate(&win(vec![at(0, 0.9), at(1, 0.9), at(2, 0.9)]))
+                .bonus,
+            5.0
+        );
+        // The inner window at the older outer tick reaches a low tick: false.
+        assert_eq!(
+            p.evaluate(&win(vec![at(0, 0.1), at(1, 0.9), at(2, 0.9)]))
+                .bonus,
+            0.0
+        );
+        let p = pack(
+            "rule n:\n when (a high over the last 2 events) at least once over the last 2 events\n then add 5 points\n because \"x\"\n",
+        );
+        assert_eq!(p.evaluate(&always()).bonus, 5.0);
+        assert_eq!(
+            p.evaluate(&win(vec![at(0, 0.1), at(1, 0.9), at(2, 0.9)]))
+                .bonus,
+            5.0
+        );
+    }
+
+    #[test]
+    fn none_high_is_the_negation_of_any_high_even_with_nan() {
+        let any = pack(
+            "rule r:\n when any of g is high\n then add 1 points\n because \"x\"\n\
+             group g = [a, b]\n",
+        );
+        let none = pack(
+            "rule r:\n when none of g is high\n then add 1 points\n because \"x\"\n\
+             group g = [a, b]\n",
+        );
+        for markers in [
+            vec![f64::NAN, 0.0, 0.0],
+            vec![f64::NAN, 0.9, 0.0],
+            vec![f64::NAN, f64::NAN, 0.0],
+            vec![0.1, 0.1, 0.0],
+            vec![0.9, 0.1, 0.0],
+        ] {
+            let ctx = Toy {
+                markers: markers.clone(),
+                ..Default::default()
+            };
+            assert_ne!(
+                any.evaluate(&ctx).bonus,
+                none.evaluate(&ctx).bonus,
+                "any/none disagree on {markers:?}"
+            );
+        }
+        // NaN is not high: with the other marker low, `none of` holds.
+        let ctx = Toy {
+            markers: vec![f64::NAN, 0.0, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(none.evaluate(&ctx).bonus, 1.0);
     }
 }

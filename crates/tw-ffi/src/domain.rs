@@ -627,4 +627,43 @@ rule hot:
             "la fenetre est plafonnee par le config"
         );
     }
+
+    /// A universal time window needs the history to reach back to its cutoff. When `window_cap`
+    /// trims the older ticks away, the span is only partly seen and the rule must refuse, exactly
+    /// as it does for a young session - rather than judge the span on the ticks that survived.
+    #[test]
+    fn a_time_window_truncated_by_the_cap_does_not_cover_its_span() {
+        const SPIKE: &str = "\
+rule spree:
+  when spike high over the last 2 minutes
+  then add 20 points
+  because \"pic soutenu\"
+";
+        let fired = |cap: usize| {
+            let domain = MarkerDomain::new(
+                Config {
+                    window_cap: cap,
+                    ..config()
+                },
+                SPIKE,
+            )
+            .expect("le pack doit compiler");
+            let mut engine = Engine::new(domain);
+            let mut last = Verdict::default();
+            for ts in (0..=180).step_by(20) {
+                last = engine
+                    .ingest(Sample {
+                        subject: "s".into(),
+                        ts,
+                        raw: vec![0.0, 1.0],
+                    })
+                    .expect("chaque tick rend un verdict");
+            }
+            last.bonus
+        };
+        // 10 ticks at 20 s: a cap of 16 keeps ts=0, older than the cutoff 180-120=60.
+        assert_eq!(fired(16), 20.0, "la fenetre couvre les 2 minutes");
+        // A cap of 4 keeps ts=120..180 only: the span is not covered.
+        assert_eq!(fired(4), 0.0, "fenetre tronquee par le plafond");
+    }
 }
