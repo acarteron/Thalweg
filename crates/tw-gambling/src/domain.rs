@@ -139,8 +139,16 @@ pub struct GamblingState {
     /// Recent per-day indicator snapshots, for the DSL's windowed rules. Only populated when the
     /// domain is DSL-driven; the hand-written path does not use it.
     dsl_window: VecDeque<Snapshot>,
+    /// Events dropped because their day was already closed or older than the open one. The day
+    /// a late event belongs to has either been assessed (its drift and smoothing updates cannot
+    /// be undone) or was skipped, and folding it into the open day would misattribute it, so it
+    /// is counted here instead: a non-zero value means the feed is not ordered per account.
+    pub late_events: u64,
     account: String,
     cur_day: Option<i64>,
+    /// The last day closed (by a later day, `flush` or `advance_to`). A closed day is final:
+    /// events for it or anything earlier are late.
+    closed_through: Option<i64>,
     acc: DailyFeatures,
 }
 
@@ -386,6 +394,7 @@ impl Gambling {
     /// Closes the open day, pushes it into the history, and runs detection on it.
     fn close_and_assess(&self, st: &mut GamblingState) -> Assessment {
         let day = st.cur_day.take().unwrap();
+        st.closed_through = Some(day);
         let mut feat = std::mem::take(&mut st.acc);
         let set_products = feat.day_products.len() as u8;
         feat.products = feat.products.max(set_products);
@@ -397,7 +406,7 @@ impl Gambling {
 
         let iv = indicators::compute(&st.history);
         st.drift.update(feat.loss, day);
-        let drift_day = st.drift.last_signal_day;
+        let drift_day = st.drift.last_signal_at();
 
         let (score, parts, triggers) = self.score_day(st, &iv, day, drift_day);
         let contributions = parts
@@ -469,11 +478,24 @@ impl Domain for Gambling {
     type State = GamblingState;
     type Assessment = Assessment;
 
+    fn new_state(&self) -> GamblingState {
+        GamblingState::default()
+    }
+
+    /// Events must come in non-decreasing time per account. One whose day is older than the open
+    /// day, or not later than the last closed day, is dropped and counted in
+    /// [`GamblingState::late_events`].
     fn ingest(&self, st: &mut GamblingState, ev: &PlayerEvent) -> Option<Assessment> {
         if st.account.is_empty() {
             st.account = ev.account.clone();
         }
         let day = ev.day();
+        let before_open = st.cur_day.is_some_and(|d| day < d);
+        let already_closed = st.closed_through.is_some_and(|c| day <= c);
+        if before_open || already_closed {
+            st.late_events += 1;
+            return None;
+        }
         let mut out = None;
         match st.cur_day {
             Some(d) if day > d => {
@@ -487,11 +509,23 @@ impl Domain for Gambling {
         out
     }
 
+    /// Closes the open day, if any. The day is then final: a second flush returns `None`, and a
+    /// later event for the same day is late (see [`Self::ingest`]) rather than reopening it, since
+    /// reopening would feed the drift detector and the EMA the same day twice.
     fn flush(&self, st: &mut GamblingState) -> Option<Assessment> {
         if st.cur_day.is_some() {
             Some(self.close_and_assess(st))
         } else {
             None
+        }
+    }
+
+    /// Closes the open day once the watermark `ts` falls on a later day. An account that stops
+    /// playing otherwise never has its last day assessed until end of stream.
+    fn advance_to(&self, st: &mut GamblingState, ts: i64) -> Option<Assessment> {
+        match st.cur_day {
+            Some(d) if ts.div_euclid(SECONDS_PER_DAY) > d => Some(self.close_and_assess(st)),
+            _ => None,
         }
     }
 }

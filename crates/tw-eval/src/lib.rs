@@ -10,7 +10,7 @@
 //! implements them on its own `Assessment` / `State` (see `tw_gambling::eval`,
 //! `tw_fraud::eval`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tw_core::{Domain, Engine, Event};
 
 /// What the harness reads from a single emitted assessment.
@@ -385,21 +385,23 @@ pub fn best_operating_point(points: &[(f64, bool)], fpr_budget: f64) -> Option<(
 
 /// Replays `events` through `Engine<D>` and collects a [`Report`]. Subjects are discovered
 /// from the stream (so the harness needs no subject list), flushed at end of stream, and
-/// their final state is read through [`Labeled`].
+/// their final state is read through [`Labeled`]. The events are replayed sorted by
+/// (account, timestamp), and the subjects are reported sorted by account.
 pub fn evaluate<D>(domain: D, events: Vec<D::Event>) -> Report
 where
     D: Domain,
     D::Assessment: Outcome,
     D::State: Labeled,
 {
-    let mut order = Vec::new();
-    let mut seen = HashSet::new();
-    for ev in &events {
-        let id = ev.account();
-        if seen.insert(id.to_string()) {
-            order.push(id.to_string());
-        }
-    }
+    // The engine expects timestamps non-decreasing per account and the domains drop what is
+    // not. A recorded dataset owes no such order, so the replay establishes it: stable, so
+    // same-time events keep their recorded order.
+    let mut events = events;
+    events.sort_by(|a, b| {
+        a.account()
+            .cmp(b.account())
+            .then(a.timestamp().cmp(&b.timestamp()))
+    });
 
     let mut engine = Engine::new(domain);
     let mut series: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
@@ -421,23 +423,22 @@ where
             record(&a, &mut series, &mut exposure);
         }
     }
-    for id in &order {
-        if let Some(a) = engine.flush(id) {
-            record(&a, &mut series, &mut exposure);
-        }
+    for a in engine.flush_all() {
+        record(&a, &mut series, &mut exposure);
     }
 
-    let subjects = order
+    let subjects = engine
+        .accounts()
         .into_iter()
         .map(|id| {
-            let st = engine.state(&id);
+            let st = engine.state(id);
             Subject {
                 label_time: st.and_then(|s| s.label_time()),
                 first_flag_time: st.and_then(|s| s.first_flag_time()),
                 exposure_flag_time: st.and_then(|s| s.exposure_flag_time()),
-                series: series.remove(&id).unwrap_or_default(),
-                exposure_series: exposure.remove(&id).unwrap_or_default(),
-                id,
+                series: series.remove(id).unwrap_or_default(),
+                exposure_series: exposure.remove(id).unwrap_or_default(),
+                id: id.to_string(),
             }
         })
         .collect();

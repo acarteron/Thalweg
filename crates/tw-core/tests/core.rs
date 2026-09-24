@@ -31,7 +31,7 @@ fn page_hinkley_fires_on_sustained_upward_drift() {
         }
     }
     assert!(fired, "a sustained upward drift must fire Page-Hinkley");
-    assert!(ph.last_signal_day.is_some());
+    assert!(ph.last_signal_at().is_some());
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn fires(ph: &mut PageHinkley, series: &[f64]) -> Vec<i64> {
 
 /// THE property, and the reason the default is what it is: keeping the mean makes a change point
 /// recur forever, because the reference never reaches the regime that broke it. Harmless for a
-/// reader that only wants `last_signal_day`, which is why the per-day domains never saw it; fatal
+/// reader that only wants `last_signal_at`, which is why the per-day domains never saw it; fatal
 /// for one that reads the signal every tick. Opting back in must still BE possible, and must still
 /// behave this way - that is what this pins.
 #[test]
@@ -189,12 +189,12 @@ fn step_fire_counts_match_the_documented_figures() {
     assert_eq!(k.len(), 188, "mean kept: 188 signals");
     assert_eq!(k.first(), Some(&607), "first signal 7 s after the break");
     assert_eq!(k.last(), Some(&1794), "still firing at the end of the run");
-    assert_eq!(kept.last_signal_day, Some(1794));
+    assert_eq!(kept.last_signal_at(), Some(1794));
 
     let mut restarted = PageHinkley::with_restart(0.02, 1.0, true);
     let r = fires(&mut restarted, &series);
     assert_eq!(r, vec![607], "restart: a single signal at t=607");
-    assert_eq!(restarted.last_signal_day, Some(607));
+    assert_eq!(restarted.last_signal_at(), Some(607));
 }
 
 /// A FRESH detector on the same step: fed the smoothed series from the break (t=600) on, with no
@@ -427,6 +427,10 @@ impl Domain for Summer {
     type Event = Tick;
     type State = Acc;
     type Assessment = (i64, i64);
+
+    fn new_state(&self) -> Acc {
+        Acc::default()
+    }
 
     fn ingest(&self, st: &mut Acc, ev: &Tick) -> Option<(i64, i64)> {
         st.seen.push(ev.v);

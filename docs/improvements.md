@@ -154,7 +154,7 @@ minutes of history behind it, the identical in-game event fires 188 times. (A fr
 point in it at all.) The verdict is a function of how long the session has been running rather than of
 what happened.
 
-**Why gambling never saw it.** The gambling and fraud domains read `last_signal_day` off a per-day
+**Why gambling never saw it.** The gambling and fraud domains read `last_signal_day` (now `PageHinkley::last_signal_at()`) off a per-day
 series a hundred points long, and ask "has this subject escalated". Re-firing is invisible to that
 question, and arguably correct for it: the escalation has not gone away because it was reported once.
 It only becomes a defect when a host reads `drift_rising` as a per-tick boolean, which is exactly
@@ -185,7 +185,7 @@ The reason is structural rather than lucky: gambling's numbers key off the FIRST
 the PEAK score, both fixed at or near the first detection, and the restart by construction can only
 change what happens AFTER a signal. Nothing in the validated set measures that.
 
-**Which turns the argument around.** That moved line is `last_signal_day`, and under the current
+**Which turns the argument around.** That moved line is `last_signal_day` (now `last_signal_at()`), and under the current
 default it can land AFTER the first actionable alert (day 62, when the alert was day 52): it reports
 the last time the detector re-noticed the same break, not when the regime changed. With the restart
 it reads day 51, one day before the alert it explains. So the policy that was kept for fidelity to

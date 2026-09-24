@@ -25,6 +25,11 @@ pub struct FraudState {
     pub fraud_label_ts: Option<i64>,
     /// First transaction time at which the card reached an actionable level.
     pub first_flag_ts: Option<i64>,
+    /// Purchases dropped because they were older than the last one scored. The window indicators
+    /// measure time elapsed since earlier transactions, so a late one would read as a burst (it
+    /// passes every "within the last hour" test) or as impossible travel (a negative gap), and it
+    /// is counted here instead: a non-zero value means the feed is not ordered per card.
+    pub late_events: u64,
     card: String,
     tx_index: u64,
 }
@@ -79,7 +84,7 @@ impl Fraud {
     fn assess(&self, st: &mut FraudState, rec: TxRecord) -> Assessment {
         let iv = indicators::compute(&st.window, &rec);
         st.drift.update(rec.amount, st.tx_index as i64);
-        let drift_signal = st.drift.last_signal_day;
+        let drift_signal = st.drift.last_signal_at();
 
         let fused = fuse(
             &iv.values,
@@ -142,6 +147,13 @@ impl Domain for Fraud {
     type State = FraudState;
     type Assessment = Assessment;
 
+    fn new_state(&self) -> FraudState {
+        FraudState::default()
+    }
+
+    /// Events must come in non-decreasing time per card. A purchase older than the last one
+    /// scored is dropped and counted in [`FraudState::late_events`]; a label is recorded
+    /// whenever it arrives, since it scores nothing.
     fn ingest(&self, st: &mut FraudState, ev: &Transaction) -> Option<Assessment> {
         if st.card.is_empty() {
             st.card = ev.card.clone();
@@ -157,6 +169,10 @@ impl Domain for Fraud {
                 country,
                 device,
             } => {
+                if st.window.back().is_some_and(|prev| ev.ts < prev.ts) {
+                    st.late_events += 1;
+                    return None;
+                }
                 let rec = TxRecord {
                     ts: ev.ts,
                     amount: amount.as_units(),
@@ -217,5 +233,38 @@ mod tests {
             first <= label,
             "the flag ({first}) should land no later than the confirmed-fraud label ({label})"
         );
+    }
+
+    fn purchase(ts: i64, country: u16) -> Transaction {
+        Transaction {
+            card: "c".to_string(),
+            ts,
+            kind: TxKind::Purchase {
+                amount: crate::event::Amount(2_500),
+                merchant: 1,
+                country,
+                device: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn a_delayed_transaction_is_dropped_and_counted_not_scored() {
+        let mut eng = Engine::new(Fraud::new());
+        let day = 86_400;
+        for i in 0..5 {
+            assert!(eng.ingest(purchase(day + i * 7_200, 250)).is_some());
+        }
+        // A foreign purchase from 8 hours before the last one, delivered late. Scored, it would
+        // read as a zero-gap country change (impossible travel) and as part of a burst.
+        let late = eng.ingest(purchase(day, 840));
+        assert!(late.is_none(), "a late purchase must not be scored");
+        let st = eng.state("c").unwrap();
+        assert_eq!(st.late_events, 1);
+        assert_eq!(st.window.len(), 5, "and must not enter the window");
+
+        // In-order traffic, including a same-second purchase, carries on normally.
+        let next = eng.ingest(purchase(day + 4 * 7_200, 250)).unwrap();
+        assert_eq!(next.tx_index, 5);
     }
 }

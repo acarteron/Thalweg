@@ -196,7 +196,7 @@ impl Replay {
         let my = st.sum_y / st.n as f64;
         let ph = st.ph.as_mut().expect("detector created on first event");
         let drift = ph.update(mx, bucket);
-        let last_signal_day = ph.last_signal_day;
+        let last_signal_day = ph.last_signal_at();
         let values = [
             (Key::X, mx),
             (Key::Y, my),
@@ -224,6 +224,10 @@ impl Domain for Replay {
     type Event = Ev;
     type State = State;
     type Assessment = Assessment;
+
+    fn new_state(&self) -> State {
+        State::default()
+    }
 
     fn ingest(&self, st: &mut State, ev: &Ev) -> Option<Assessment> {
         if st.ph.is_none() {
