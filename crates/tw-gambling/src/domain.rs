@@ -177,6 +177,13 @@ pub struct GamblingConfig {
     pub weights: [f64; 10],
     /// EMA smoothing applied to the per-day raw score.
     pub ema_alpha: f64,
+    /// The source is known to record withdrawals for every account (e.g. a full payments feed).
+    /// When set, every account reads as withdrawal-carrying from its first day, so an account
+    /// that deposits and has never withdrawn is the imbalance it looks like. When unset (the
+    /// default), an account only becomes withdrawal-carrying on its first `Withdrawal` event or a
+    /// `DailyActivity` that declares `withdrawals`, which is the safe reading for aggregates
+    /// without a withdrawal column but stays blind to a never-withdrawn account.
+    pub withdrawals_recorded: bool,
 }
 
 impl GamblingConfig {
@@ -207,6 +214,7 @@ impl GamblingConfig {
         GamblingConfig {
             weights: [0.15, 0.11, 0.10, 0.13, 0.09, 0.18, 0.05, 0.08, 0.06, 0.05],
             ema_alpha: 0.45,
+            withdrawals_recorded: false,
         }
     }
 
@@ -227,6 +235,7 @@ impl GamblingConfig {
         GamblingConfig {
             weights: [0.30, 0.19, 0.06, 0.07, 0.06, 0.03, 0.03, 0.15, 0.06, 0.05],
             ema_alpha: 0.45,
+            withdrawals_recorded: false,
         }
     }
 }
@@ -247,6 +256,7 @@ pub struct Gambling {
     dsl: Option<CompiledPack>,
     weights: [f64; 10],
     ema_alpha: f64,
+    withdrawals_recorded: bool,
 }
 
 impl Gambling {
@@ -260,6 +270,7 @@ impl Gambling {
             dsl: None,
             weights: cfg.weights,
             ema_alpha: cfg.ema_alpha,
+            withdrawals_recorded: cfg.withdrawals_recorded,
         }
     }
 
@@ -455,7 +466,7 @@ impl Gambling {
         let set_products = feat.day_products.len() as u8;
         feat.products = feat.products.max(set_products);
         feat.day_products.clear();
-        feat.withdrawals_known = st.withdrawals_known;
+        feat.withdrawals_known = st.withdrawals_known || self.withdrawals_recorded;
         st.history.push_back(feat.clone());
         if st.history.len() > HISTORY_CAP {
             st.history.pop_front();
@@ -882,8 +893,12 @@ mod tests {
 
     /// Deposit/withdrawal imbalance of the last closed day, fed through the real `ingest`.
     fn imbalance_after(events: &[crate::event::PlayerEvent]) -> f64 {
+        imbalance_with(GamblingConfig::default(), events)
+    }
+
+    fn imbalance_with(cfg: GamblingConfig, events: &[crate::event::PlayerEvent]) -> f64 {
         use tw_core::Domain;
-        let dom = Gambling::new();
+        let dom = Gambling::from_config(cfg);
         let mut st = GamblingState::default();
         for ev in events {
             dom.ingest(&mut st, ev);
@@ -967,5 +982,56 @@ mod tests {
             evs.push(dep(d));
         }
         assert_eq!(imbalance_after(&evs), 1.0);
+    }
+
+    /// Twenty deposits over ten days on an event stream, never a withdrawal.
+    fn never_withdrawn() -> Vec<crate::event::PlayerEvent> {
+        use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+        use crate::money::Money;
+        (1..=10)
+            .flat_map(|d| {
+                (0..2).map(move |i| PlayerEvent {
+                    account: "u".into(),
+                    ts: d * SECONDS_PER_DAY + i,
+                    product: None,
+                    kind: EventKind::Deposit {
+                        amount: Money::from_units(50.0),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_never_withdrawn_account_is_blind_unless_the_source_records_withdrawals() {
+        // Default: nothing has shown this source records withdrawals, so the ratio stays inert.
+        assert_eq!(imbalance_after(&never_withdrawn()), 0.0);
+        // Declared at the source: money in, never out, from the first day.
+        let cfg = GamblingConfig {
+            withdrawals_recorded: true,
+            ..GamblingConfig::default()
+        };
+        assert_eq!(imbalance_with(cfg, &never_withdrawn()), 1.0);
+    }
+
+    #[test]
+    fn declaring_withdrawals_changes_nothing_once_they_are_seen() {
+        // The switch only fills the gap before the first withdrawal: with one seen, both agree.
+        use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+        use crate::money::Money;
+        let mut evs = vec![PlayerEvent {
+            account: "u".into(),
+            ts: SECONDS_PER_DAY - 1,
+            product: None,
+            kind: EventKind::Withdrawal {
+                amount: Money::from_units(80.0),
+            },
+        }];
+        evs.extend(never_withdrawn());
+        let cfg = GamblingConfig {
+            withdrawals_recorded: true,
+            ..GamblingConfig::default()
+        };
+        assert_eq!(imbalance_after(&evs), imbalance_with(cfg, &evs));
     }
 }
