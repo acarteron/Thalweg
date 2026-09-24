@@ -17,11 +17,26 @@ pub trait IndicatorRegistry {
 }
 
 /// A resolution failure, with a message suitable for showing the rule author.
+///
+/// A failure inside a rule, channel or group comes wrapped in [`CompileError::InRule`] /
+/// [`CompileError::InChannel`] / [`CompileError::InGroup`], so the message names WHERE it happened
+/// ("in rule 'r': unknown marker 'zz'") and not only what. [`CompileError::cause`] strips the
+/// context for a caller that wants to match on the failure itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompileError {
     UnknownMarker(String),
     UnknownGroup(String),
     DuplicateGroup(String),
+    /// Two rules share an id: provenance names a rule by its id, so it would be ambiguous.
+    DuplicateRule(String),
+    /// Two channels share an id: an alert names a channel by its id, so it would be ambiguous.
+    DuplicateChannel(String),
+    /// A channel lists the same marker twice in its weights (which would pass the sum check with
+    /// the marker counted twice).
+    DuplicateWeight {
+        channel: String,
+        marker: String,
+    },
     /// A channel's weights did not sum to 1.0 (within tolerance).
     BadChannelWeights {
         channel: String,
@@ -29,6 +44,37 @@ pub enum CompileError {
     },
     /// An alert referenced a channel that was never declared.
     UnknownChannel(String),
+    /// A `score` predicate outside a channel's `actionable` condition. The score is a CHANNEL's
+    /// banded score; a rule has none to read (the context default of 0 would make `score >= 0`
+    /// always true and `score >= 1` never).
+    ScoreOutsideChannel,
+    /// `error` happened while resolving rule `rule`.
+    InRule {
+        rule: String,
+        error: Box<CompileError>,
+    },
+    /// `error` happened while resolving channel `channel`.
+    InChannel {
+        channel: String,
+        error: Box<CompileError>,
+    },
+    /// `error` happened while resolving group `group`.
+    InGroup {
+        group: String,
+        error: Box<CompileError>,
+    },
+}
+
+impl CompileError {
+    /// The failure itself, with any rule / channel / group context stripped.
+    pub fn cause(&self) -> &CompileError {
+        match self {
+            CompileError::InRule { error, .. }
+            | CompileError::InChannel { error, .. }
+            | CompileError::InGroup { error, .. } => error.cause(),
+            other => other,
+        }
+    }
 }
 
 impl core::fmt::Display for CompileError {
@@ -37,11 +83,26 @@ impl core::fmt::Display for CompileError {
             CompileError::UnknownMarker(m) => write!(f, "unknown marker '{m}'"),
             CompileError::UnknownGroup(g) => write!(f, "unknown group '{g}'"),
             CompileError::DuplicateGroup(g) => write!(f, "group '{g}' declared twice"),
+            CompileError::DuplicateRule(r) => write!(f, "rule '{r}' declared twice"),
+            CompileError::DuplicateChannel(c) => write!(f, "channel '{c}' declared twice"),
+            CompileError::DuplicateWeight { channel, marker } => write!(
+                f,
+                "channel '{channel}' weights marker '{marker}' more than once"
+            ),
             CompileError::BadChannelWeights { channel, sum } => write!(
                 f,
                 "channel '{channel}' weights sum to {sum:.4}, must sum to 1.0"
             ),
             CompileError::UnknownChannel(c) => write!(f, "alert references unknown channel '{c}'"),
+            CompileError::ScoreOutsideChannel => write!(
+                f,
+                "a score predicate is only valid in a channel's actionable condition"
+            ),
+            CompileError::InRule { rule, error } => write!(f, "in rule '{rule}': {error}"),
+            CompileError::InChannel { channel, error } => {
+                write!(f, "in channel '{channel}': {error}")
+            }
+            CompileError::InGroup { group, error } => write!(f, "in group '{group}': {error}"),
         }
     }
 }
@@ -94,49 +155,73 @@ pub fn resolve(
         if groups.contains_key(&g.name) {
             return Err(CompileError::DuplicateGroup(g.name.clone()));
         }
-        let mut members = Vec::with_capacity(g.members.len());
-        for m in &g.members {
-            members.push(marker(reg, m)?);
-        }
+        let members = g
+            .members
+            .iter()
+            .map(|m| marker(reg, m))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| CompileError::InGroup {
+                group: g.name.clone(),
+                error: Box::new(error),
+            })?;
         groups.insert(g.name.clone(), members);
     }
 
-    let rules = prog
-        .rules
-        .iter()
-        .map(|r| {
-            Ok(Rule {
-                id: r.id.clone(),
-                when: resolve_trigger(&r.when, reg, &groups)?,
-                then: r.then.clone(),
-                because: r.because.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let channels = prog
-        .channels
-        .iter()
-        .map(|c| {
-            let mut weights = Vec::with_capacity(c.weights.len());
-            let mut sum = 0.0;
-            for (name, w) in &c.weights {
-                weights.push((marker(reg, name)?, *w));
-                sum += *w;
+    let mut rules: Vec<Rule<Resolved>> = Vec::with_capacity(prog.rules.len());
+    for r in &prog.rules {
+        if rules.iter().any(|seen| seen.id == r.id) {
+            return Err(CompileError::DuplicateRule(r.id.clone()));
+        }
+        // A rule has no score of its own: `score` predicates belong to channel conditions only.
+        let when = resolve_trigger(&r.when, reg, &groups, false).map_err(|error| {
+            CompileError::InRule {
+                rule: r.id.clone(),
+                error: Box::new(error),
             }
-            if (sum - 1.0).abs() > WEIGHT_SUM_TOL {
-                return Err(CompileError::BadChannelWeights {
+        })?;
+        rules.push(Rule {
+            id: r.id.clone(),
+            when,
+            then: r.then.clone(),
+            because: r.because.clone(),
+        });
+    }
+
+    let mut channels: Vec<Channel<Resolved>> = Vec::with_capacity(prog.channels.len());
+    for c in &prog.channels {
+        if channels.iter().any(|seen| seen.id == c.id) {
+            return Err(CompileError::DuplicateChannel(c.id.clone()));
+        }
+        let in_channel = |error| CompileError::InChannel {
+            channel: c.id.clone(),
+            error: Box::new(error),
+        };
+        let mut weights: Vec<(usize, f64)> = Vec::with_capacity(c.weights.len());
+        let mut sum = 0.0;
+        for (name, w) in &c.weights {
+            let idx = marker(reg, name).map_err(in_channel)?;
+            // By index, not by name, so two names the registry binds to one marker are caught too.
+            if weights.iter().any(|(seen, _)| *seen == idx) {
+                return Err(CompileError::DuplicateWeight {
                     channel: c.id.clone(),
-                    sum,
+                    marker: name.clone(),
                 });
             }
-            Ok(Channel {
-                id: c.id.clone(),
-                weights,
-                actionable: resolve_condition(&c.actionable, reg, &groups)?,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            weights.push((idx, *w));
+            sum += *w;
+        }
+        if (sum - 1.0).abs() > WEIGHT_SUM_TOL {
+            return Err(CompileError::BadChannelWeights {
+                channel: c.id.clone(),
+                sum,
+            });
+        }
+        channels.push(Channel {
+            id: c.id.clone(),
+            weights,
+            actionable: resolve_condition(&c.actionable, reg, &groups, true).map_err(in_channel)?,
+        });
+    }
 
     if let Some(alert) = &prog.alert {
         for ch in &alert.channels {
@@ -178,33 +263,38 @@ fn group(groups: &HashMap<String, Vec<usize>>, name: &str) -> Result<Vec<usize>,
         .ok_or_else(|| CompileError::UnknownGroup(name.to_string()))
 }
 
+/// `score_ok` is whether `score` predicates are allowed here: true only under a channel's
+/// `actionable` condition.
 fn resolve_condition(
     c: &Condition<Parsed>,
     reg: &dyn IndicatorRegistry,
     groups: &HashMap<String, Vec<usize>>,
+    score_ok: bool,
 ) -> Result<Condition<Resolved>, CompileError> {
     Ok(match c {
         Condition::All(v) => Condition::All(
             v.iter()
-                .map(|c| resolve_condition(c, reg, groups))
+                .map(|c| resolve_condition(c, reg, groups, score_ok))
                 .collect::<Result<_, _>>()?,
         ),
         Condition::Any(v) => Condition::Any(
             v.iter()
-                .map(|c| resolve_condition(c, reg, groups))
+                .map(|c| resolve_condition(c, reg, groups, score_ok))
                 .collect::<Result<_, _>>()?,
         ),
-        Condition::Not(inner) => Condition::Not(Box::new(resolve_condition(inner, reg, groups)?)),
+        Condition::Not(inner) => {
+            Condition::Not(Box::new(resolve_condition(inner, reg, groups, score_ok)?))
+        }
         Condition::Windowed {
             inner,
             span,
             quantifier,
         } => Condition::Windowed {
-            inner: Box::new(resolve_condition(inner, reg, groups)?),
+            inner: Box::new(resolve_condition(inner, reg, groups, score_ok)?),
             span: *span,
             quantifier: *quantifier,
         },
-        Condition::Pred(p) => Condition::Pred(resolve_predicate(p, reg, groups)?),
+        Condition::Pred(p) => Condition::Pred(resolve_predicate(p, reg, groups, score_ok)?),
     })
 }
 
@@ -213,10 +303,11 @@ fn resolve_trigger(
     t: &Trigger<Parsed>,
     reg: &dyn IndicatorRegistry,
     groups: &HashMap<String, Vec<usize>>,
+    score_ok: bool,
 ) -> Result<Trigger<Resolved>, CompileError> {
     Ok(match t {
-        Trigger::Level(c) => Trigger::Level(resolve_condition(c, reg, groups)?),
-        Trigger::Event(e) => Trigger::Event(resolve_event(e, reg, groups)?),
+        Trigger::Level(c) => Trigger::Level(resolve_condition(c, reg, groups, score_ok)?),
+        Trigger::Event(e) => Trigger::Event(resolve_event(e, reg, groups, score_ok)?),
     })
 }
 
@@ -224,9 +315,10 @@ fn resolve_event(
     e: &EventExpr<Parsed>,
     reg: &dyn IndicatorRegistry,
     groups: &HashMap<String, Vec<usize>>,
+    score_ok: bool,
 ) -> Result<EventExpr<Resolved>, CompileError> {
-    let ev = |e: &EventExpr<Parsed>| resolve_event(e, reg, groups);
-    let st = |s: &StateExpr<Parsed>| resolve_state(s, reg, groups);
+    let ev = |e: &EventExpr<Parsed>| resolve_event(e, reg, groups, score_ok);
+    let st = |s: &StateExpr<Parsed>| resolve_state(s, reg, groups, score_ok);
     Ok(match e {
         EventExpr::Becomes(s) => EventExpr::Becomes(st(s)?),
         EventExpr::Occurs { event, state } => EventExpr::Occurs {
@@ -273,9 +365,10 @@ fn resolve_state(
     s: &StateExpr<Parsed>,
     reg: &dyn IndicatorRegistry,
     groups: &HashMap<String, Vec<usize>>,
+    score_ok: bool,
 ) -> Result<StateExpr<Resolved>, CompileError> {
     Ok(StateExpr {
-        cond: resolve_condition(&s.cond, reg, groups)?,
+        cond: resolve_condition(&s.cond, reg, groups, score_ok)?,
         duration: s.duration,
     })
 }
@@ -284,6 +377,7 @@ fn resolve_predicate(
     p: &Predicate<Parsed>,
     reg: &dyn IndicatorRegistry,
     groups: &HashMap<String, Vec<usize>>,
+    score_ok: bool,
 ) -> Result<Predicate<Resolved>, CompileError> {
     Ok(match p {
         Predicate::Marker { marker: m, cmp } => Predicate::Marker {
@@ -298,6 +392,9 @@ fn resolve_predicate(
             marker: marker(reg, m)?,
             q: *q,
         },
+        Predicate::ScoreAtLeast(_) | Predicate::ScoreAbovePopQuantile(_) if !score_ok => {
+            return Err(CompileError::ScoreOutsideChannel);
+        }
         Predicate::ScoreAtLeast(n) => Predicate::ScoreAtLeast(*n),
         Predicate::ScoreAbovePopQuantile(q) => Predicate::ScoreAbovePopQuantile(*q),
     })
@@ -348,10 +445,83 @@ mod tests {
     fn unknown_marker_is_a_compile_error() {
         let prog =
             parse("rule r:\n  when zzz above 0.5\n  then add 1 points\n  because \"x\"\n").unwrap();
+        let err = resolve(&prog, &Toy).unwrap_err();
+        assert_eq!(err.cause(), &CompileError::UnknownMarker("zzz".into()));
+        // The message names the rule, and still names the marker (tw-ffi's smoke test relies on it).
+        assert_eq!(err.to_string(), "in rule 'r': unknown marker 'zzz'");
+    }
+
+    #[test]
+    fn errors_name_the_channel_or_group_they_happened_in() {
+        let prog = parse("group g = [a, zz]\n").unwrap();
+        assert_eq!(
+            resolve(&prog, &Toy).unwrap_err().to_string(),
+            "in group 'g': unknown marker 'zz'"
+        );
+        let prog =
+            parse("channel c:\n  weights { a 0.5, zz 0.5 }\n  actionable when score >= 45\n")
+                .unwrap();
+        assert_eq!(
+            resolve(&prog, &Toy).unwrap_err().to_string(),
+            "in channel 'c': unknown marker 'zz'"
+        );
+    }
+
+    #[test]
+    fn duplicate_rule_id_is_a_compile_error() {
+        let rule = "rule r:\n  when a above 0.5\n  then add 1 points\n  because \"x\"\n";
+        let prog = parse(&format!("{rule}{rule}")).unwrap();
         assert_eq!(
             resolve(&prog, &Toy).err(),
-            Some(CompileError::UnknownMarker("zzz".into()))
+            Some(CompileError::DuplicateRule("r".into()))
         );
+    }
+
+    #[test]
+    fn duplicate_channel_id_is_a_compile_error() {
+        let ch = "channel c:\n  weights { a 0.5, b 0.5 }\n  actionable when score >= 45\n";
+        let prog = parse(&format!("{ch}{ch}")).unwrap();
+        assert_eq!(
+            resolve(&prog, &Toy).err(),
+            Some(CompileError::DuplicateChannel("c".into()))
+        );
+    }
+
+    /// `a 0.5, a 0.5` sums to 1.0, so the sum check alone let it through.
+    #[test]
+    fn duplicate_weight_is_a_compile_error() {
+        let prog = parse("channel c:\n  weights { a 0.5, a 0.5 }\n  actionable when score >= 45\n")
+            .unwrap();
+        assert_eq!(
+            resolve(&prog, &Toy).err(),
+            Some(CompileError::DuplicateWeight {
+                channel: "c".into(),
+                marker: "a".into()
+            })
+        );
+    }
+
+    /// A rule has no score: `score >= 0` would read the context default and always fire. Rejected
+    /// wherever it hides in a rule (top level, under a boolean, inside a temporal state).
+    #[test]
+    fn score_predicate_outside_a_channel_is_a_compile_error() {
+        for when in [
+            "score >= 0",
+            "a above 0.5 and score above population quantile 0.9",
+            "becomes score >= 10",
+        ] {
+            let prog = parse(&format!(
+                "rule r:\n  when {when}\n  then add 1 points\n  because \"x\"\n"
+            ))
+            .unwrap();
+            let err = resolve(&prog, &Toy).unwrap_err();
+            assert_eq!(err.cause(), &CompileError::ScoreOutsideChannel, "{when}");
+            assert!(err.to_string().starts_with("in rule 'r': "), "{err}");
+        }
+        // ...and still accepted where it means something.
+        let prog = parse("channel c:\n  weights { a 0.5, b 0.5 }\n  actionable when score >= 45\n")
+            .unwrap();
+        assert!(resolve(&prog, &Toy).is_ok());
     }
 
     #[test]

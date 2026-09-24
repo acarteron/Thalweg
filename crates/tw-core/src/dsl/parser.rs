@@ -252,16 +252,29 @@ impl Parser {
             marker_names: Vec::new(),
         };
         let mut timebase_declared = false;
+        // The singleton directives: a second declaration used to overwrite the first in silence,
+        // so which value a pack ran with depended on reading it to the end. Rejected like a second
+        // `timebase`.
+        let mut bonus_cap_declared = false;
         while self.peek().is_some() {
             match self.peek_word() {
                 Some("group") => prog.groups.push(self.group()?),
                 Some("rule") => prog.rules.push(self.rule()?),
                 Some("channel") => prog.channels.push(self.channel()?),
-                Some("alert") => prog.alert = Some(self.alert()?),
+                Some("alert") => {
+                    if prog.alert.is_some() {
+                        return self.err("alert is declared twice");
+                    }
+                    prog.alert = Some(self.alert()?);
+                }
                 Some("bonus") => {
                     self.expect_word("bonus")?;
                     self.expect_word("cap")?;
+                    if bonus_cap_declared {
+                        return self.err("bonus cap is declared twice");
+                    }
                     prog.bonus_cap = self.number()?;
+                    bonus_cap_declared = true;
                 }
                 // `timebase <unit>`. Read here rather than pre-scanned so that a MARKER called
                 // `timebase` still parses: keywords are not reserved in this grammar, and only the
@@ -1160,6 +1173,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prog.rules[0].then, Effect::Dampen(0.5));
+    }
+
+    #[test]
+    fn a_singleton_directive_declared_twice_is_an_error() {
+        for (src, what) in [
+            (
+                "bonus cap 10\nbonus cap 20\n",
+                "bonus cap is declared twice",
+            ),
+            (
+                "alert = drift\nalert = exposure present separately\n",
+                "alert is declared twice",
+            ),
+        ] {
+            let err = parse(src).unwrap_err();
+            assert_eq!(err.msg, what);
+            assert_eq!(err.line, 2, "the error points at the second declaration");
+        }
     }
 
     #[test]
