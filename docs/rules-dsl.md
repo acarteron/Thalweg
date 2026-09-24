@@ -103,7 +103,7 @@ atom       = predicate | "(" condition ")" ;
 
 window     = [ "at least once" ] "over the last" number unit
            | "sustained over" number "days" ;        (* sugar: maps to Days *)
-unit       = "events" | "days" | "hours" | "minutes" ;
+unit       = "event[s]" | "day[s]" | timeunit ;      (* event/day counts must be whole *)
 
 predicate  = marker comparator
            | "any of" ident "is high"
@@ -133,7 +133,8 @@ event      = "becomes" state                          (* rising edge of a state 
 bound      = "within" span                            (* upper bound on the composition span *)
            | "by" span                                (* precedes: lower bound on the gap *)
            | "for" span ;                             (* overlapping / occurs: lower bound *)
-span       = number ( "seconds" | "minutes" | "hours" ) ;
+span       = number timeunit ;
+timeunit   = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]" ;   (* one table: spans and windows *)
 ```
 
 ### Lexical rules
@@ -196,10 +197,18 @@ rule riposte:
   ...
 ```
 
-Durations are always AUTHORED in human units (`seconds`, `minutes`, `hours`); the directive only
-says how to count them out on the host's axis. With `timebase milliseconds`, `within 2 seconds`
-compiles to `2000`, and the host is expected to stamp milliseconds. Seconds is the default and the
+Durations are always AUTHORED in human units (`milliseconds`, `seconds`, `minutes`, `hours`, each
+also in the singular); the directive only says how to count them out on the host's axis. With
+`timebase milliseconds`, `within 2 seconds` compiles to `2000`, and the host is expected to stamp
+milliseconds. Seconds is the default and the
 identity, so a pack that says nothing behaves exactly as packs did before the directive existed.
+
+The authored value is scaled first and only then required to be a whole number of axis units, so
+`within 0.5 seconds` is `500` under `timebase milliseconds` but a compile error under seconds, and
+`500 milliseconds` is likewise refused under seconds (`2000 milliseconds` is fine: it is `2`). A
+duration that does not fit the axis (`5000000 hours` exceeds a u32 under either timebase) is also a
+compile error, never a silently saturated or truncated bound. Window counts (`events`, `days`) must
+be whole numbers: `over the last 2.9 events` is refused rather than read as 2.
 
 It exists because the unit used to be implicit. A host sampling faster than 1 Hz cannot stamp whole
 seconds without making every event inside one second simultaneous, so it stamps ticks instead - and
@@ -407,7 +416,8 @@ just `rule R fired`.
 - Every marker and group name resolves to an index against the domain's indicator registry.
   An unknown name is a COMPILE ERROR, not a silent miss.
 - A channel's weights must sum to 1.0 (validate, error otherwise).
-- `hours`/`minutes` lower to `Seconds`.
+- `hours`/`minutes`/`seconds`/`milliseconds` lower to `Seconds` (timebase units); a value that is
+  not a whole number of those units, or that overflows them, is an error.
 
 ## Domain boundary (NOT in the DSL)
 

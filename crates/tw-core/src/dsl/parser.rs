@@ -44,6 +44,37 @@ struct Parser {
     timebase: Timebase,
 }
 
+/// A human time unit an author may write a duration in. Parser-only: it is lowered to axis units
+/// as it is read, so nothing downstream ever sees it.
+#[derive(Clone, Copy)]
+enum TimeUnit {
+    Millisecond,
+    Second,
+    Minute,
+    Hour,
+}
+
+impl TimeUnit {
+    /// Seconds per unit as an exact ratio `(numerator, denominator)`.
+    fn seconds_ratio(self) -> (u32, u32) {
+        match self {
+            TimeUnit::Millisecond => (1, 1000),
+            TimeUnit::Second => (1, 1),
+            TimeUnit::Minute => (60, 1),
+            TimeUnit::Hour => (3600, 1),
+        }
+    }
+
+    fn plural(self) -> &'static str {
+        match self {
+            TimeUnit::Millisecond => "milliseconds",
+            TimeUnit::Second => "seconds",
+            TimeUnit::Minute => "minutes",
+            TimeUnit::Hour => "hours",
+        }
+    }
+}
+
 /// A parsed operand of a temporal operator, tagged with its SORT so the infix dispatch can enforce
 /// well-formedness (e.g. `precedes` needs two events, `overlapping` two states).
 enum Operand {
@@ -227,19 +258,54 @@ impl Parser {
         }
     }
 
-    /// Converts a duration the author wrote in whole seconds into the declared axis units. The one
-    /// place the conversion happens, so nothing downstream of the parser knows about units at all.
-    fn to_units(&self, seconds: u32) -> Result<u32, ParseError> {
-        seconds
-            .checked_mul(self.timebase.units_per_second())
-            .map_or_else(
-                || {
-                    self.err(format!(
-                        "duration of {seconds}s overflows the declared timebase"
-                    ))
-                },
-                Ok,
-            )
+    /// Converts a duration the author wrote as `n` of a human `unit` into the declared axis units.
+    /// The one place the conversion happens, so nothing downstream of the parser knows about units
+    /// at all. The scaling is done on the authored value BEFORE any rounding, so `0.5 seconds` under
+    /// `timebase milliseconds` is `500`; a result that is not a whole number of axis units (`0.5
+    /// seconds` under the default timebase, `500 milliseconds` under seconds), negative, or too
+    /// large for the axis is refused rather than truncated or saturated.
+    fn to_units(&self, n: f64, unit: TimeUnit) -> Result<u32, ParseError> {
+        let (per, div) = unit.seconds_ratio();
+        let units =
+            n * f64::from(self.timebase.units_per_second()) * f64::from(per) / f64::from(div);
+        let whole = units.round();
+        // The authored value is a decimal the lexer read into an f64, so `1.1 seconds` scales to
+        // 1100.0000000000002: tolerate that representation noise, never a real fraction.
+        if !units.is_finite() || units < 0.0 || (units - whole).abs() > 1e-9 * whole.max(1.0) {
+            return self.err(format!(
+                "duration of {n} {} is not a whole number of the declared timebase unit ({})",
+                unit.plural(),
+                self.timebase.suffix()
+            ));
+        }
+        if whole > f64::from(u32::MAX) {
+            return self.err(format!(
+                "duration of {n} {} overflows the declared timebase",
+                unit.plural()
+            ));
+        }
+        Ok(whole as u32)
+    }
+
+    /// A count that must be a whole, non-negative number (`over the last N events`, `N days`):
+    /// `2.9 events` is a typo, not two events.
+    fn whole_count(&self, n: f64) -> Result<u32, ParseError> {
+        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX) {
+            Ok(n as u32)
+        } else {
+            self.err(format!("expected a whole count, found {n}"))
+        }
+    }
+
+    /// The ONE table of human time units, shared by operator bounds, state durations and windows.
+    fn time_unit(w: &str) -> Option<TimeUnit> {
+        match w {
+            "millisecond" | "milliseconds" => Some(TimeUnit::Millisecond),
+            "second" | "seconds" => Some(TimeUnit::Second),
+            "minute" | "minutes" => Some(TimeUnit::Minute),
+            "hour" | "hours" => Some(TimeUnit::Hour),
+            _ => None,
+        }
     }
 
     fn group(&mut self) -> Result<Group, ParseError> {
@@ -557,19 +623,16 @@ impl Parser {
     }
 
     /// A duration written in human units, returned in the pack's timebase units:
-    /// `<n> ( second[s] | minute[s] | hour[s] )`.
+    /// `<n> ( millisecond[s] | second[s] | minute[s] | hour[s] )`.
     fn secs(&mut self) -> Result<u32, ParseError> {
-        let n = self.number()? as u32;
-        let seconds = match self.bump() {
-            Some(Tok::Word(w)) => match w.as_str() {
-                "second" | "seconds" => n,
-                "minute" | "minutes" => n.saturating_mul(60),
-                "hour" | "hours" => n.saturating_mul(3600),
-                other => return self.err(format!("unknown duration unit '{other}'")),
+        let n = self.number()?;
+        match self.bump() {
+            Some(Tok::Word(w)) => match Self::time_unit(&w) {
+                Some(unit) => self.to_units(n, unit),
+                None => self.err(format!("unknown duration unit '{w}'")),
             },
-            _ => return self.err("expected a duration unit (seconds / minutes / hours)"),
-        };
-        self.to_units(seconds)
+            _ => self.err("expected a duration unit (milliseconds / seconds / minutes / hours)"),
+        }
     }
 
     fn state(&mut self) -> Result<StateExpr<Parsed>, ParseError> {
@@ -677,12 +740,13 @@ impl Parser {
         if self.eat_word("over") {
             self.expect_word("the")?;
             self.expect_word("last")?;
-            let n = self.number()? as u32;
+            let n = self.number()?;
             self.unit(n).map(|span| Some((span, quantifier)))
         } else if self.at_word("sustained") {
             self.pos += 1;
             self.expect_word("over")?;
-            let n = self.number()? as u32;
+            let n = self.number()?;
+            let n = self.whole_count(n)?;
             self.expect_word("days")?;
             // `sustained` says universal in its own name; the existential prefix is caught above
             // before it can reach here.
@@ -692,16 +756,21 @@ impl Parser {
         }
     }
 
-    fn unit(&mut self, n: u32) -> Result<Span, ParseError> {
+    /// The unit of a window span. Counts (`events`, `days`) must be whole; time units share the
+    /// bound table, so a window accepts exactly the durations a bound does.
+    fn unit(&mut self, n: f64) -> Result<Span, ParseError> {
         match self.bump() {
             Some(Tok::Word(w)) => match w.as_str() {
-                "events" => Ok(Span::Events(n)),
-                "days" => Ok(Span::Days(n)),
-                "hours" => Ok(Span::Units(self.to_units(n.saturating_mul(3600))?)),
-                "minutes" => Ok(Span::Units(self.to_units(n.saturating_mul(60))?)),
-                other => self.err(format!("unknown time unit '{other}'")),
+                "event" | "events" => Ok(Span::Events(self.whole_count(n)?)),
+                "day" | "days" => Ok(Span::Days(self.whole_count(n)?)),
+                other => match Self::time_unit(other) {
+                    Some(unit) => Ok(Span::Units(self.to_units(n, unit)?)),
+                    None => self.err(format!("unknown time unit '{other}'")),
+                },
             },
-            _ => self.err("expected a time unit (events / days / hours / minutes)"),
+            _ => self.err(
+                "expected a time unit (events / days / hours / minutes / seconds / milliseconds)",
+            ),
         }
     }
 
@@ -1064,6 +1133,120 @@ mod tests {
             "the error names the bad unit: {}",
             err.msg
         );
+    }
+
+    /// The bound of the first rule of `src`, which must be a `precedes`.
+    fn precedes_bound(src: &str) -> Option<Bound> {
+        match parse(src).unwrap().rules[0].when.clone() {
+            Trigger::Event(EventExpr::Precedes { bound, .. }) => bound,
+            other => panic!("expected a precedes: {other:?}"),
+        }
+    }
+
+    /// The span of the first rule of `src`, which must be a windowed level.
+    fn window_span(src: &str) -> Span {
+        match parse(src).unwrap().rules[0].when.clone() {
+            Trigger::Level(Condition::Windowed { span, .. }) => span,
+            other => panic!("expected a windowed level: {other:?}"),
+        }
+    }
+
+    fn precedes_within(dur: &str) -> String {
+        format!(
+            "rule r:\n  when becomes a high precedes within {dur} becomes b high\n  then add 1 points\n  because \"x\"\n"
+        )
+    }
+
+    fn over_the_last(span: &str) -> String {
+        format!(
+            "rule r:\n  when a high over the last {span}\n  then add 1 points\n  because \"x\"\n"
+        )
+    }
+
+    /// The example docs/rules-dsl.md gives for `timebase` must itself compile.
+    #[test]
+    fn the_documented_millisecond_example_parses() {
+        let src = format!(
+            "timebase milliseconds\n{}",
+            precedes_within("500 milliseconds")
+        );
+        assert_eq!(precedes_bound(&src), Some(Bound::Within(500)));
+        let src = format!(
+            "timebase milliseconds\n{}",
+            precedes_within("1 millisecond")
+        );
+        assert_eq!(precedes_bound(&src), Some(Bound::Within(1)));
+    }
+
+    /// Under the default timebase a millisecond duration is accepted only when it is a whole number
+    /// of seconds: `500 milliseconds` cannot be counted on a seconds axis.
+    #[test]
+    fn milliseconds_under_seconds_must_be_whole_seconds() {
+        assert_eq!(
+            precedes_bound(&precedes_within("2000 milliseconds")),
+            Some(Bound::Within(2))
+        );
+        let err = parse(&precedes_within("500 milliseconds")).expect_err("half a second");
+        assert!(err.msg.contains("whole number"), "{}", err.msg);
+    }
+
+    /// The authored value is scaled BEFORE it is made integral: half a second is 500 ms, not 0.
+    #[test]
+    fn a_fractional_duration_is_scaled_before_rounding() {
+        let src = format!("timebase milliseconds\n{}", precedes_within("0.5 seconds"));
+        assert_eq!(precedes_bound(&src), Some(Bound::Within(500)));
+        let src = format!("timebase milliseconds\n{}", precedes_within("1.1 seconds"));
+        assert_eq!(precedes_bound(&src), Some(Bound::Within(1100)));
+        let src = format!("timebase milliseconds\n{}", over_the_last("0.5 minutes"));
+        assert_eq!(window_span(&src), Span::Units(30_000));
+        let err = parse(&precedes_within("0.5 seconds")).expect_err("not a whole second");
+        assert!(err.msg.contains("whole number"), "{}", err.msg);
+        let err = parse(&precedes_within("1.5 seconds")).expect_err("not a whole second");
+        assert!(err.msg.contains("whole number"), "{}", err.msg);
+    }
+
+    /// Overflow is an error under EVERY timebase, never a silent saturation to u32::MAX.
+    #[test]
+    fn an_overflowing_duration_is_refused_under_every_timebase() {
+        for prefix in ["", "timebase milliseconds\n"] {
+            let err = parse(&format!("{prefix}{}", precedes_within("5000000 hours")))
+                .expect_err("5e6 hours does not fit");
+            assert!(err.msg.contains("overflows"), "{prefix:?}: {}", err.msg);
+            let err = parse(&format!("{prefix}{}", over_the_last("5000000 hours")))
+                .expect_err("5e6 hours does not fit");
+            assert!(err.msg.contains("overflows"), "{prefix:?}: {}", err.msg);
+        }
+    }
+
+    /// A count is a count: `2.9 events` is refused rather than read as 2.
+    #[test]
+    fn a_fractional_window_count_is_refused() {
+        for span in ["2.9 events", "1.5 days"] {
+            let err = parse(&over_the_last(span)).expect_err(span);
+            assert!(err.msg.contains("whole count"), "{span}: {}", err.msg);
+        }
+        let err = parse(
+            "rule r:\n  when a high sustained over 2.5 days\n  then add 1 points\n  because \"x\"\n",
+        )
+        .expect_err("sustained over 2.5 days");
+        assert!(err.msg.contains("whole count"), "{}", err.msg);
+    }
+
+    /// Windows and bounds read time units from the same table: singulars, seconds and
+    /// milliseconds all work in a window too.
+    #[test]
+    fn window_units_match_bound_units() {
+        assert_eq!(window_span(&over_the_last("1 hour")), Span::Units(3600));
+        assert_eq!(window_span(&over_the_last("1 minute")), Span::Units(60));
+        assert_eq!(window_span(&over_the_last("30 seconds")), Span::Units(30));
+        assert_eq!(window_span(&over_the_last("1 second")), Span::Units(1));
+        assert_eq!(window_span(&over_the_last("1 event")), Span::Events(1));
+        assert_eq!(window_span(&over_the_last("1 day")), Span::Days(1));
+        let src = format!(
+            "timebase milliseconds\n{}",
+            over_the_last("250 milliseconds")
+        );
+        assert_eq!(window_span(&src), Span::Units(250));
     }
 
     #[test]
