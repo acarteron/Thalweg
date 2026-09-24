@@ -20,6 +20,9 @@ struct InEvent {
     loss: f64,
     bets: u32,
     deposits: u32,
+    /// Absent (or null) when the source does not record withdrawals.
+    #[serde(default)]
+    withdrawals: Option<u32>,
     products: u8,
 }
 
@@ -113,6 +116,7 @@ fn trajectory(events_json: &str) -> Result<String, String> {
                 loss: Money::from_units(ev.loss),
                 bets: ev.bets,
                 deposits: ev.deposits,
+                withdrawals: ev.withdrawals,
                 products: ev.products,
             },
         };

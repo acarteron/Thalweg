@@ -149,6 +149,9 @@ pub struct GamblingState {
     /// alert). Reset to 0 on any day below the band and on any day without play (an explicit
     /// zero day or a missing one alike: a gap breaks consecutiveness).
     exposure_run: u32,
+    /// Set once this account's source has shown it carries withdrawal data (see
+    /// [`DailyFeatures::withdrawals_known`]). Never reset: a source does not stop recording them.
+    withdrawals_known: bool,
     /// Recent per-day indicator snapshots, for the DSL's windowed rules. Only populated when the
     /// domain is DSL-driven; the hand-written path does not use it.
     dsl_window: VecDeque<Snapshot>,
@@ -316,19 +319,27 @@ impl Gambling {
             }
             EventKind::BetLost => {} // the stake was already counted at placement
             EventKind::Deposit { .. } => st.acc.deposits += 1,
-            EventKind::Withdrawal { .. } => st.acc.withdrawals += 1,
+            EventKind::Withdrawal { .. } => {
+                st.acc.withdrawals += 1;
+                st.withdrawals_known = true;
+            }
             EventKind::DepositDeclined { .. } => st.acc.declined_deposits += 1,
             EventKind::DailyActivity {
                 stake,
                 loss,
                 bets,
                 deposits,
+                withdrawals,
                 products,
             } => {
                 st.acc.stake = stake.as_units();
                 st.acc.loss = loss.as_units();
                 st.acc.bets = *bets;
                 st.acc.deposits = *deposits;
+                if let Some(w) = withdrawals {
+                    st.acc.withdrawals = *w;
+                    st.withdrawals_known = true;
+                }
                 st.acc.products = *products;
             }
             EventKind::SelfExclusion => {
@@ -444,6 +455,7 @@ impl Gambling {
         let set_products = feat.day_products.len() as u8;
         feat.products = feat.products.max(set_products);
         feat.day_products.clear();
+        feat.withdrawals_known = st.withdrawals_known;
         st.history.push_back(feat.clone());
         if st.history.len() > HISTORY_CAP {
             st.history.pop_front();
@@ -697,6 +709,7 @@ mod tests {
                 loss: Money::from_units(200.0),
                 bets: 40,
                 deposits: 0,
+                withdrawals: None,
                 products: 4,
             },
         };
@@ -727,6 +740,7 @@ mod tests {
                 loss: Money::from_units(loss),
                 bets,
                 deposits,
+                withdrawals: None,
                 products: if stake > 0.0 { 2 } else { 0 },
             },
         }
@@ -864,5 +878,94 @@ mod tests {
         );
         dom.ingest(&mut st, &heavy(7)); // closes day 6: days 4, 5, 6 in a row
         assert_eq!(st.first_exposure_day, Some(6));
+    }
+
+    /// Deposit/withdrawal imbalance of the last closed day, fed through the real `ingest`.
+    fn imbalance_after(events: &[crate::event::PlayerEvent]) -> f64 {
+        use tw_core::Domain;
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        for ev in events {
+            dom.ingest(&mut st, ev);
+        }
+        dom.flush(&mut st);
+        indicators::compute(&st.history).get(Indicator::DepositWithdrawalRatio)
+    }
+
+    fn daily_with(d: i64, deposits: u32, withdrawals: Option<u32>) -> crate::event::PlayerEvent {
+        use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+        use crate::money::Money;
+        PlayerEvent {
+            account: "u".into(),
+            ts: d * SECONDS_PER_DAY,
+            product: None,
+            kind: EventKind::DailyActivity {
+                stake: Money::from_units(20.0),
+                loss: Money::from_units(10.0),
+                bets: 4,
+                deposits,
+                withdrawals,
+                products: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn imbalance_is_inert_on_aggregates_without_withdrawal_data() {
+        // Ten days of two deposits each on an aggregate with no withdrawal column: the zero
+        // withdrawal count is missing data, not a player who never cashes out.
+        let evs: Vec<_> = (1..=10).map(|d| daily_with(d, 2, None)).collect();
+        assert_eq!(imbalance_after(&evs), 0.0);
+    }
+
+    #[test]
+    fn imbalance_reads_aggregates_that_declare_withdrawals() {
+        // The same days, declared as withdrawal-carrying with none made: money in, never out.
+        let evs: Vec<_> = (1..=10).map(|d| daily_with(d, 2, Some(0))).collect();
+        assert_eq!(imbalance_after(&evs), 1.0);
+    }
+
+    #[test]
+    fn imbalance_is_computed_on_sources_with_withdrawal_events() {
+        use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+        use crate::money::Money;
+        let ev = |d: i64, kind: EventKind| PlayerEvent {
+            account: "u".into(),
+            ts: d * SECONDS_PER_DAY,
+            product: None,
+            kind,
+        };
+        let dep = |d| {
+            ev(
+                d,
+                EventKind::Deposit {
+                    amount: Money::from_units(50.0),
+                },
+            )
+        };
+        let wd = |d| {
+            ev(
+                d,
+                EventKind::Withdrawal {
+                    amount: Money::from_units(80.0),
+                },
+            )
+        };
+        // Twenty deposits, one withdrawal early on: rate 0.05, half the LOW_WITHDRAWAL_RATE floor.
+        let mut evs = vec![wd(1)];
+        for d in 1..=10 {
+            evs.push(dep(d));
+            evs.push(dep(d));
+        }
+        let v = imbalance_after(&evs);
+        assert!((v - 0.5).abs() < 1e-9, "rate 1/20 -> 0.5, got {v}");
+
+        // The known flag is sticky: once the only withdrawal has left the 28-day window, the
+        // account still reads as withdrawal-carrying, and a month of deposits saturates.
+        let mut evs = vec![wd(1)];
+        for d in 2..=40 {
+            evs.push(dep(d));
+        }
+        assert_eq!(imbalance_after(&evs), 1.0);
     }
 }

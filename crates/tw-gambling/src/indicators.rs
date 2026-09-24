@@ -223,11 +223,14 @@ pub fn compute(h: &VecDeque<DailyFeatures>) -> IndicatorVector {
     // ratio is noise). An ABSOLUTE pattern, like the source paper's cluster property, so it is a
     // LEVEL marker (it corroborates rather than fires alone - see is_trajectory in domain.rs); a
     // baseline-relative RISE version is a future refinement, deferred like the others. Inert (0)
-    // on sources without withdrawal data (e.g. the bwin betting table). Uncalibrated defaults.
+    // unless the account's source is known to carry withdrawal data (`withdrawals_known`): on a
+    // deposit-carrying aggregate without a withdrawal column the count is 0 by absence, not by
+    // behaviour, and would otherwise saturate the ratio after a handful of deposits.
+    // Uncalibrated defaults.
     let w28 = last_k(h, 28);
     let dep28: f64 = w28.iter().map(|d| d.deposits as f64).sum();
     let wd28: f64 = w28.iter().map(|d| d.withdrawals as f64).sum();
-    let dw_ratio = if dep28 >= MIN_DEPOSITS_FOR_RATIO {
+    let dw_ratio = if cur.withdrawals_known && dep28 >= MIN_DEPOSITS_FOR_RATIO {
         let withdrawal_rate = wd28 / dep28;
         clamp01((LOW_WITHDRAWAL_RATE - withdrawal_rate) / LOW_WITHDRAWAL_RATE)
     } else {
@@ -423,6 +426,7 @@ mod tests {
         healthy.push_back(DailyFeatures {
             deposits: 10,
             withdrawals: 3,
+            withdrawals_known: true,
             ..Default::default()
         });
         let cyc = compute(&healthy).get(Indicator::DepositWithdrawalRatio);
@@ -433,6 +437,7 @@ mod tests {
         trapped.push_back(DailyFeatures {
             deposits: 12,
             withdrawals: 0,
+            withdrawals_known: true,
             ..Default::default()
         });
         let imb = compute(&trapped).get(Indicator::DepositWithdrawalRatio);
@@ -446,12 +451,26 @@ mod tests {
         sparse.push_back(DailyFeatures {
             deposits: 1,
             withdrawals: 0,
+            withdrawals_known: true,
             ..Default::default()
         });
         assert_eq!(
             compute(&sparse).get(Indicator::DepositWithdrawalRatio),
             0.0,
             "too few deposits to judge the ratio"
+        );
+
+        // Same deposits, no withdrawals, but a source that does not record withdrawals: the zero
+        // is an absence of data, not of cashing out, so the signal stays inert.
+        let mut unknown: VecDeque<DailyFeatures> = VecDeque::new();
+        unknown.push_back(DailyFeatures {
+            deposits: 12,
+            ..Default::default()
+        });
+        assert_eq!(
+            compute(&unknown).get(Indicator::DepositWithdrawalRatio),
+            0.0,
+            "no withdrawal data -> inert"
         );
     }
 

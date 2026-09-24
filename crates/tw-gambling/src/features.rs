@@ -15,6 +15,10 @@ pub struct DailyFeatures {
     /// Successful withdrawals that day. Tracked so the deposit-to-withdrawal balance is
     /// observable on payment-carrying sources; 0 on betting-only aggregates (e.g. bwin).
     pub withdrawals: u32,
+    /// True once the account's source is known to carry withdrawal data (a `Withdrawal` event,
+    /// or a `DailyActivity` declaring `withdrawals`). Sticky per account, stamped on each closed
+    /// day, so a zero `withdrawals` count is only read as "did not withdraw" when it is true.
+    pub withdrawals_known: bool,
     /// Declined deposit ATTEMPTS that day (see [`crate::event::EventKind::DepositDeclined`]).
     /// Feeds the DeclinedDeposit indicator; 0 on sources without decline status.
     pub declined_deposits: u32,

@@ -14,6 +14,7 @@ fn daily(day: i64, stake: f64, loss: f64, bets: u32, deposits: u32, products: u8
             loss: Money::from_units(loss),
             bets,
             deposits,
+            withdrawals: None,
             products,
         },
     }
