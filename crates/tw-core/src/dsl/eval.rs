@@ -290,7 +290,9 @@ impl CompiledPack {
                     reason: &r.reason,
                     witness: Witness {
                         detail: format!(
-                            "{} >= {:.2}",
+                            // `{}` is the shortest round-trip form, as in the compiled path:
+                            // `{:.2}` would render a threshold of 0.349 as 0.35.
+                            "{} >= {}",
                             marker_label(&self.marker_names, r.marker),
                             r.threshold
                         ),
@@ -492,8 +494,8 @@ fn render_pred(p: &Predicate<Resolved>, voc: Vocab) -> String {
 /// Human label of a marker: the NAME the pack used, or `m{idx}` when the table has no entry (a
 /// pack compiled before the table existed, or a marker the pack never referenced).
 ///
-/// This is the whole point of carrying the table: a witness reading `rapid-losses >= 0.70` can be
-/// checked against the rule that produced it, while `m3 >= 0.70` asks the reader to hold the
+/// This is the whole point of carrying the table: a witness reading `rapid-losses >= 0.7` can be
+/// checked against the rule that produced it, while `m3 >= 0.7` asks the reader to hold the
 /// registry's index order in their head - which stops being possible at all around twenty markers.
 fn marker_label(names: &[String], idx: usize) -> String {
     match names.get(idx) {
@@ -1326,7 +1328,13 @@ mod tests {
         };
         let out = s.evaluate(&ctx);
         let w = s.explain(&out.fired[0], &ctx).witness;
-        assert!(w.detail.contains("a >= 0.70"), "detail: {}", w.detail);
+        assert!(w.detail.contains("a >= 0.7"), "detail: {}", w.detail);
+
+        // The threshold is rendered exactly, never rounded: 0.349 is not 0.35.
+        let s = pack("rule s:\n when a above 0.349\n then add 9 points\n because \"x\"\n");
+        let out = s.evaluate(&ctx);
+        let w = s.explain(&out.fired[0], &ctx).witness;
+        assert_eq!(w.detail, "a >= 0.349");
     }
 
     /// A witness names its markers, and never falls back to an index when the pack named them.
