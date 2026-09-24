@@ -238,14 +238,11 @@ fn ema_blends_with_alpha() {
 }
 
 #[test]
-fn ema_alpha_extremes_track_or_hold() {
+fn ema_alpha_one_tracks_the_input() {
+    // alpha 0 would freeze on the seed, which is why it is refused (see ema.rs).
     let mut track = Ema::new();
     track.update(1.0, 1.0);
     assert_eq!(track.update(7.0, 1.0), 7.0, "alpha 1 follows the input");
-
-    let mut hold = Ema::new();
-    hold.update(1.0, 0.0);
-    assert_eq!(hold.update(7.0, 0.0), 1.0, "alpha 0 keeps the seed");
 }
 
 #[test]
@@ -528,4 +525,41 @@ fn engine_forget_drops_one_account_and_the_name_starts_afresh() {
             flushed: 0
         }
     );
+}
+
+/// One corrupt sample must not blind the detector: it is skipped, and the same drift that fires on
+/// a clean series still fires with NaN and infinities sprinkled into it, on the same day.
+#[test]
+fn page_hinkley_ignores_non_finite_samples() {
+    let clean: Vec<i64> = {
+        let mut ph = PageHinkley::new();
+        (0..120).filter(|&d| ph.update(d as f64 * 1.5, d)).collect()
+    };
+    let mut ph = PageHinkley::new();
+    assert!(!ph.update(f64::NAN, -3));
+    assert!(!ph.update(f64::INFINITY, -2));
+    assert!(!ph.update(f64::NEG_INFINITY, -1));
+    let dirty: Vec<i64> = (0..120).filter(|&d| ph.update(d as f64 * 1.5, d)).collect();
+    assert!(!clean.is_empty(), "the reference series must fire");
+    assert_eq!(dirty, clean, "non-finite samples leave no trace");
+}
+
+#[test]
+#[should_panic(expected = "lambda")]
+fn page_hinkley_rejects_a_zero_lambda() {
+    PageHinkley::with_params(0.5, 0.0);
+}
+
+#[test]
+#[should_panic(expected = "delta")]
+fn page_hinkley_rejects_a_nan_delta() {
+    PageHinkley::with_restart(f64::NAN, 1.0, true);
+}
+
+/// NaN has no band. It maps to 0 on purpose (no evidence is no signal), not by falling through.
+#[test]
+fn a_nan_score_is_no_signal() {
+    assert_eq!(level_of(f64::NAN), 0);
+    assert_eq!(level_of(f64::INFINITY), 3);
+    assert_eq!(level_of(-5.0), 0);
 }

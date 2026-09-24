@@ -11,7 +11,7 @@ use crate::indicators::{self, Indicator, IndicatorVector};
 use crate::{messages, rules};
 use std::collections::VecDeque;
 use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
-use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse};
+use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
 
 const HISTORY_CAP: usize = 180;
 
@@ -317,8 +317,9 @@ impl Gambling {
     ///   before this method existed.
     /// - DSL-driven (`dsl` is `Some`): the same weighted base, but the bonus AND the dampener
     ///   come from the compiled pack's tree-walker over an [`EvalCtx`] (the `level_only` rule IS
-    ///   the corroboration gate). Both compose the same way: `raw = base*100 + bonus`, EMA-smooth,
-    ///   then multiply by the dampener - so the only difference is the extra DSL-only rules.
+    ///   the corroboration gate). Both go through the same formula ([`fuse_parts`], then
+    ///   [`tw_core::Fused::scale`] by the gate or the dampener) - so the only difference is the
+    ///   extra DSL-only rules.
     fn score_day(
         &self,
         st: &mut GamblingState,
@@ -328,7 +329,7 @@ impl Gambling {
     ) -> (f64, Vec<Part<Indicator>>, Vec<RuleTrigger<Indicator>>) {
         match &self.dsl {
             None => {
-                let fused = fuse(
+                let mut fused = fuse(
                     &iv.values,
                     |ind| self.weights[ind.idx()],
                     &self.rules,
@@ -338,24 +339,13 @@ impl Gambling {
                 // Corroboration gate: a lone elevated level signal is damped so it cannot alone
                 // reach the actionable level. Applied to the smoothed score, NOT the EMA state, so
                 // the trajectory keeps tracking the raw signal.
-                let score = fused.score * corroboration_factor(&iv.values);
-                (score, fused.parts, fused.triggers)
+                fused.scale(corroboration_factor(&iv.values));
+                (fused.score, fused.parts, fused.triggers)
             }
             Some(pack) => {
-                // Weighted base + parts (identical to fuse's base computation).
                 let mut markers = [0.0_f64; 10];
-                let mut parts = Vec::with_capacity(iv.values.len());
-                let mut base = 0.0;
                 for &(ind, value) in &iv.values {
-                    let weight = self.weights[ind.idx()];
                     markers[ind.idx()] = value;
-                    base += value * weight;
-                    parts.push(Part {
-                        key: ind,
-                        value,
-                        weight,
-                        contribution: value * weight,
-                    });
                 }
                 // Push today's snapshot (so a `sustained over N days` window includes today), then
                 // evaluate the pack: bonus feeds the score, dampen replaces the gate.
@@ -377,11 +367,18 @@ impl Gambling {
                     seconds,
                 };
                 let out = pack.evaluate(&ctx);
-                let raw = (base * 100.0 + out.bonus).min(100.0);
-                let score = st.ema.update(raw, self.ema_alpha) * out.dampen;
+                // Same formula as the hand-written path, with the pack's bonus and dampener.
+                let mut fused = fuse_parts(
+                    iv.values.iter().copied(),
+                    |ind| self.weights[ind.idx()],
+                    out.bonus,
+                    &mut st.ema,
+                    self.ema_alpha,
+                );
+                fused.scale(out.dampen);
                 // Triggers (keyed explanation) stay empty on the DSL path: a compound rule is not
                 // keyed by a single indicator. The score and the weighted parts are unaffected.
-                (score, parts, Vec::new())
+                (fused.score, fused.parts, Vec::new())
             }
         }
     }

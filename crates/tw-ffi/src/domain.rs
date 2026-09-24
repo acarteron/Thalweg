@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 
 use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot, Timebase};
-use tw_core::{Domain, Ema, Event, PageHinkley, level_of};
+use tw_core::{Domain, Ema, Event, PageHinkley, fuse_parts};
 
 /// How the core maintains one marker across the stream.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,6 +111,37 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Checks every parameter the core primitives assert on: each alpha in `(0, 1]` ([`Ema`]),
+    /// and the drift detector's `delta >= 0` and `lambda > 0`, both finite ([`PageHinkley`]).
+    fn validate(&self) -> Result<(), String> {
+        let alpha_ok = |a: f64| a > 0.0 && a <= 1.0;
+        if !alpha_ok(self.score_alpha) {
+            return Err(format!(
+                "score_alpha doit etre dans ]0, 1], recu {}",
+                self.score_alpha
+            ));
+        }
+        for m in &self.markers {
+            if let Smoothing::Ema { alpha } = m.smoothing
+                && !alpha_ok(alpha)
+            {
+                return Err(format!(
+                    "l'alpha du marqueur {} doit etre dans ]0, 1], recu {alpha}",
+                    m.name
+                ));
+            }
+        }
+        if let Some(d) = &self.drift {
+            if !(d.delta.is_finite() && d.delta >= 0.0) {
+                return Err(format!("delta doit etre fini et >= 0, recu {}", d.delta));
+            }
+            if !(d.lambda.is_finite() && d.lambda > 0.0) {
+                return Err(format!("lambda doit etre fini et > 0, recu {}", d.lambda));
+            }
+        }
+        Ok(())
+    }
+
     /// Index of a marker by name, for the DSL registry.
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.markers.iter().position(|m| m.name == name)
@@ -164,7 +195,7 @@ pub struct Verdict {
     pub dampen: f64,
     /// The fused, smoothed, dampened score, `0..=100`.
     pub score: f64,
-    /// [`level_of`] banding of `score`.
+    /// [`tw_core::level_of`] banding of `score`.
     pub level: u8,
     /// The drift detector fired on this tick.
     pub drift: bool,
@@ -228,8 +259,10 @@ pub struct MarkerDomain {
 impl MarkerDomain {
     /// Compiles `rules_src` against `config`. Fails if the pack names a marker the config does not
     /// declare - which is the error worth catching early, since the alternative is a rule that
-    /// silently never fires.
+    /// silently never fires. Also fails on a smoothing or drift parameter out of range, which the
+    /// core would otherwise only reject (by panicking) on the first tick.
     pub fn new(config: Config, rules_src: &str) -> Result<Self, String> {
+        config.validate()?;
         let pack = {
             let registry = Registry(&config);
             tw_core::dsl::compile_str(rules_src, &registry).map_err(|e| e.to_string())?
@@ -326,26 +359,24 @@ impl Domain for MarkerDomain {
         };
         let (outcome, why) = outcome;
 
-        // 5. Fuse, exactly as `tw_core::fusion` documents it: weighted base scaled to 0..100, plus
-        // the capped rule bonus, clamped, smoothed, then dampened and banded. (We cannot call
-        // `fuse` itself: it takes a hand-written `RulePack<K>`, while the bonus here comes from the
-        // DSL pack. Same formula, one source of truth for it - that module's doc comment.)
-        let base: f64 = self
-            .config
-            .markers
-            .iter()
-            .enumerate()
-            .map(|(i, spec)| st.values[i] * spec.weight)
-            .sum();
-        let raw_score = (base * 100.0 + outcome.bonus).min(100.0);
-        let score = st.score_ema.update(raw_score, self.config.score_alpha) * outcome.dampen;
+        // 5. Fuse, through the formula every domain shares (`tw_core::fusion`): weighted base
+        // scaled to 0..100, plus the pack's capped bonus, clamped, smoothed, then dampened,
+        // clamped again and banded.
+        let mut fused = fuse_parts(
+            st.values.iter().copied().enumerate(),
+            |i| self.config.markers[i].weight,
+            outcome.bonus,
+            &mut st.score_ema,
+            self.config.score_alpha,
+        );
+        fused.scale(outcome.dampen);
 
         st.last = Verdict {
-            base,
-            bonus: outcome.bonus,
+            base: fused.base,
+            bonus: fused.bonus,
             dampen: outcome.dampen,
-            score,
-            level: level_of(score),
+            score: fused.score,
+            level: fused.level,
             drift,
             flags: outcome.flags,
             directives: outcome.directives,
@@ -502,6 +533,73 @@ rule hot:
             err.contains("nosuchmarker"),
             "l'erreur doit nommer le marqueur fautif; err = {err:?}"
         );
+    }
+
+    /// One NaN tick used to fuse as `NaN.min(100.0) == 100`, and the score EMA carried it: 24 calm
+    /// ticks later the subject still read 99.92, level 3. A non-finite push is now no evidence,
+    /// for the smoothed marker, the raw one and the drift detector alike.
+    #[test]
+    fn a_nan_tick_does_not_pin_the_level() {
+        let domain = MarkerDomain::new(config(), RULES).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+        let mut push = |ts, raw: Vec<f64>| {
+            engine
+                .ingest(Sample {
+                    subject: "s".into(),
+                    ts,
+                    raw,
+                })
+                .expect("chaque tick rend un verdict")
+        };
+        push(0, vec![0.0, 0.0]);
+        let v = push(1, vec![f64::NAN, f64::INFINITY]);
+        assert!(v.score.is_finite() && v.level == 0, "score = {}", v.score);
+        let mut last = v;
+        for ts in 2..26 {
+            last = push(ts, vec![0.0, 0.0]);
+        }
+        assert_eq!(last.level, 0, "score = {}", last.score);
+        assert!(last.score < 1e-9, "score = {}", last.score);
+    }
+
+    /// A `dampen` factor above 1 used to multiply the score past 100 (300 for `dampen by 3`).
+    #[test]
+    fn a_dampen_above_one_is_clamped() {
+        let rules = format!(
+            "{RULES}\nrule boost:\n  when rate high\n  then dampen by 3\n  because \"y\"\n"
+        );
+        let domain = MarkerDomain::new(config(), &rules).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+        let mut last = Verdict::default();
+        for ts in 0..12 {
+            last = engine
+                .ingest(Sample {
+                    subject: "s".into(),
+                    ts,
+                    raw: vec![1.0, 0.0],
+                })
+                .expect("chaque tick rend un verdict");
+        }
+        assert!(last.dampen > 1.0, "le facteur a tire; why = {:?}", last.why);
+        assert_eq!(last.score, 100.0);
+        assert_eq!(last.level, 3);
+    }
+
+    /// A parameter the core would panic on at the first tick is refused up front, with an error
+    /// the host can print.
+    #[test]
+    fn an_out_of_range_parameter_is_rejected() {
+        let mut bad_alpha = config();
+        bad_alpha.markers[0].smoothing = Smoothing::Ema { alpha: 1.5 };
+        let mut bad_score = config();
+        bad_score.score_alpha = 0.0;
+        let mut bad_lambda = config();
+        bad_lambda.drift.as_mut().unwrap().lambda = f64::NAN;
+        for cfg in [bad_alpha, bad_score, bad_lambda] {
+            if MarkerDomain::new(cfg, RULES).is_ok() {
+                panic!("un parametre hors bornes doit etre refuse");
+            }
+        }
     }
 
     /// The window is bounded by the config: a long session cannot grow state without limit.
