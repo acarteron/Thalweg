@@ -57,7 +57,7 @@ pub struct FraudState {
     pub window: VecDeque<TxRecord>,
     pub ema: Ema,
     pub drift: PageHinkley,
-    /// Ground-truth fraud time (for backtests), set by a `FraudLabel` event.
+    /// Ground-truth fraud time (for backtests): the earliest `FraudLabel` event.
     pub fraud_label_ts: Option<i64>,
     /// First transaction time at which the card reached an actionable level.
     pub first_flag_ts: Option<i64>,
@@ -297,7 +297,9 @@ impl Domain for Fraud {
         }
         match &ev.kind {
             TxKind::FraudLabel => {
-                st.fraud_label_ts = Some(ev.ts);
+                // First label wins: a repeated confirmation must not move the fraud time
+                // later and inflate the lead (`min` also tolerates out-of-order labels).
+                st.fraud_label_ts = Some(st.fraud_label_ts.map_or(ev.ts, |x| x.min(ev.ts)));
                 None
             }
             TxKind::Purchase {
@@ -525,5 +527,18 @@ mod tests {
                 assert_eq!(d.score, h.score, "{profile:?} tx{}", d.tx_index);
             }
         }
+    }
+
+    #[test]
+    fn a_repeated_fraud_label_keeps_the_first() {
+        let mut eng = Engine::new(Fraud::new());
+        for ts in [5_000, 50_000] {
+            eng.ingest(Transaction {
+                card: "c".to_string(),
+                ts,
+                kind: TxKind::FraudLabel,
+            });
+        }
+        assert_eq!(eng.state("c").and_then(|s| s.fraud_label_ts), Some(5_000));
     }
 }

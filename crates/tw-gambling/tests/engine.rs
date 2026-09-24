@@ -281,3 +281,23 @@ fn established_player_loss_spike_still_fires_acute_loss() {
         );
     }
 }
+
+#[test]
+fn a_second_intervention_keeps_the_first_label_day() {
+    // Interventions on day 5 and day 50: the label is day 5, not 50 (last-wins would inflate
+    // the lead of any flag by 45 days).
+    let mut engine = Engine::new(Gambling::new());
+    engine.ingest(daily(1, 10.0, 4.0, 3, 0, 1));
+    for day in [5, 50] {
+        engine.ingest(PlayerEvent {
+            account: "t".to_string(),
+            ts: day * SECONDS_PER_DAY,
+            product: None,
+            kind: EventKind::RgIntervention {
+                reason: "alert".to_string(),
+            },
+        });
+    }
+    engine.flush("t");
+    assert_eq!(engine.state("t").and_then(|s| s.intervention_day), Some(5));
+}
