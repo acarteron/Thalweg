@@ -1,8 +1,9 @@
 //! The rules DSL abstract syntax tree. Domain-agnostic: markers and groups are names until
-//! [`super::resolve`] binds them to indices against a domain's indicator registry. The tree is
-//! generic over how a name is represented ([`Names`]): the parser produces a [`Parsed`] tree
-//! (names are `String`), the resolver produces a [`Resolved`] tree (a marker is a `usize` index,
-//! a group is the `Vec<usize>` of its members). Same grammar, two stages, one set of types.
+//! [`super::resolve`](fn@super::resolve) binds them to indices against a domain's indicator
+//! registry. The tree is generic over how a name is represented ([`Names`]): the parser produces
+//! a [`Parsed`] tree (names are `String`), the resolver produces a [`Resolved`] tree (a marker is
+//! a `usize` index, a group is the `Vec<usize>` of its members). Same grammar, two stages, one
+//! set of types.
 
 /// How a stage of the pipeline represents the two kinds of name a condition can reference: a
 /// single MARKER (an indicator) and a GROUP (a named set of markers). Parsing leaves both as

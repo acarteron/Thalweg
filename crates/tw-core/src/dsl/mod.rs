@@ -7,10 +7,11 @@
 //! only combines already-computed scalars. Domain-agnostic: gambling and fraud share one grammar,
 //! parser, resolver and evaluator, differing only in marker names and the time unit.
 //!
-//! Pipeline: [`parse`] (text -> [`ast::Program<ast::Parsed>`]) -> [`resolve`] (bind names to
-//! indices against an [`resolve::IndicatorRegistry`]) -> [`eval::compile`] ([`eval::CompiledPack`])
-//! -> [`eval::CompiledPack::evaluate`] over an [`eval::EvalCtx`]. No external crate; std-only, so
-//! it ships in WASM with the rest of the core and a rule can be parsed/evaluated in the browser.
+//! Pipeline: [`parse`] (text -> [`ast::Program<ast::Parsed>`]) -> [`resolve`](fn@resolve)
+//! (bind names to indices against an [`resolve::IndicatorRegistry`]) -> [`eval::compile`]
+//! ([`eval::CompiledPack`]) -> [`eval::CompiledPack::evaluate`] over an [`eval::EvalCtx`]. No
+//! external crate; std-only, so it ships in WASM with the rest of the core and a rule can be
+//! parsed/evaluated in the browser.
 //!
 //! See `docs/rules-dsl.md` for the grammar and the design rationale, and `rules/*.rules` for the
 //! reference packs each domain proves reproduce its hand-written `default_pack` (the rule packs

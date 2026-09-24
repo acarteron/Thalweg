@@ -38,7 +38,7 @@ event, to read data the domain already had in hand. It is pure waste, since the 
 **How much it actually costs, measured rather than estimated.** This entry originally motivated the
 fix with an interactive host paying the copy "~64 times a second" at 8 Hz across 8 subjects. The one
 interactive host that exists does not pay it at all: `tw-ffi`'s marker domain keeps its window in a
-`Vec` precisely to avoid the memcpy (`tw-ffi/src/domain.rs:175-179`), and the Unreal director ticks
+`Vec` precisely to avoid the memcpy (the doc comment on `State::window` in `tw-ffi/src/domain.rs`), and the Unreal director ticks
 it at **1 Hz across 17 subjects**. The per-tick allocations that do remain (the subject `String`,
 `raw.to_vec()`, the snapshot's `values.clone()`, the rendered `why`, the `flags` vector) come to
 ~17 a second, which is nothing against a 60 Hz frame budget.
@@ -144,11 +144,14 @@ after ten quiet minutes:
 |---|---|
 | mean kept (the behaviour up to now) | **188**, one every ~6 s, still firing at t=1800 |
 | mean re-based on the new regime | **1**, at t=607 |
-| mean kept, *fresh detector* on the same step | **0** |
+| mean kept, *fresh detector* started at t=600 on the same smoothed series | **2**, at t=618 and t=642 |
+| mean re-based, *fresh detector* started at t=600 on the same smoothed series | **1**, at t=618 |
 
-That third row is the real defect. With no prior history the mean chases the value, `x - mean`
-collapses, and nothing fires; with ten minutes of history behind it, the identical in-game event
-fires 188 times. The verdict is a function of how long the session has been running rather than of
+That third row is the real defect. With no prior history the mean chases the EMA's climb, `x - mean`
+collapses once the smoothed marker settles, and the detector goes quiet after two signals; with ten
+minutes of history behind it, the identical in-game event fires 188 times. (A fresh detector reads
+**0** only if the marker EMA restarts at t=600 too: it then sees a flat 0.50 series with no change
+point in it at all.) The verdict is a function of how long the session has been running rather than of
 what happened.
 
 **Why gambling never saw it.** The gambling and fraud domains read `last_signal_day` off a per-day
