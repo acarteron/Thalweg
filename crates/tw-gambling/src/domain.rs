@@ -279,6 +279,21 @@ impl Gambling {
         Ok(Self::from_dsl(cfg, pack))
     }
 
+    /// Every window the indicators read (7/14/21/28-day, the baselines, the DSL's `over the last N
+    /// days`) is taken by position over one entry per closed day, so the days strictly between
+    /// `last` (the last closed day) and `day` that had NO event are closed here as zero-activity
+    /// days: the history, EMA, drift detector and DSL snapshots then advance exactly as if the feed
+    /// had emitted an explicit empty day. Their assessments are not emitted (none was before).
+    /// Bounded by HISTORY_CAP: an absence that long has already zeroed every window, so padding
+    /// further would only burn time on untrusted timestamps.
+    fn close_missing_days(&self, st: &mut GamblingState, last: i64, day: i64) {
+        let gap = (day - last - 1).min(HISTORY_CAP as i64);
+        for missing in last + 1..=last + gap {
+            self.start_day(st, missing);
+            self.close_and_assess(st);
+        }
+    }
+
     fn start_day(&self, st: &mut GamblingState, day: i64) {
         st.cur_day = Some(day);
         st.acc = DailyFeatures::default();
@@ -536,21 +551,17 @@ impl Domain for Gambling {
         match st.cur_day {
             Some(d) if day > d => {
                 out = Some(self.close_and_assess(st));
-                // Every window the indicators read (7/14/21/28-day, the baselines, the DSL's
-                // `over the last N days`) is taken by position over one entry per closed day, so
-                // the days this account had NO event are closed here as zero-activity days: the
-                // history, EMA, drift detector and DSL snapshots then advance exactly as if the
-                // feed had emitted an explicit empty day. Their assessments are not emitted (none
-                // was before). Bounded by HISTORY_CAP: an absence that long has already zeroed
-                // every window, so padding further would only burn time on untrusted timestamps.
-                let gap = (day - d - 1).min(HISTORY_CAP as i64);
-                for missing in d + 1..=d + gap {
-                    self.start_day(st, missing);
-                    self.close_and_assess(st);
+                self.close_missing_days(st, d, day);
+                self.start_day(st, day);
+            }
+            None => {
+                // After a flush or a watermark close the open day is gone, but the days between the
+                // last closed one and this event are just as missing.
+                if let Some(c) = st.closed_through {
+                    self.close_missing_days(st, c, day);
                 }
                 self.start_day(st, day);
             }
-            None => self.start_day(st, day),
             _ => {}
         }
         self.fold(st, ev);
@@ -801,6 +812,39 @@ mod tests {
             assert_eq!(sa.first_flag_day, sb.first_flag_day);
             assert_eq!(sa.first_exposure_day, sb.first_exposure_day);
             assert_eq!(sa.first_alert_day, sb.first_alert_day);
+        }
+    }
+
+    #[test]
+    fn a_watermark_close_still_pads_the_days_that_follow() {
+        // The same sparse feed, once closed only by its next event and once closed every night by
+        // a watermark (`advance_to` at the next midnight). After a watermark close the open day is
+        // gone, so the gap to the next play day must be padded from the last CLOSED day: both runs
+        // must keep one history entry per calendar day and score every play day identically.
+        let events: Vec<PlayerEvent> = (0..20)
+            .map(|w| day_activity(1 + 3 * w, 20.0 + w as f64, 10.0 + w as f64, 3, 1))
+            .collect();
+        let dom = Gambling::new();
+        let (by_event, st_a) = run(&dom, &events);
+
+        let mut st_b = GamblingState::default();
+        let mut by_watermark = Vec::new();
+        for e in &events {
+            by_watermark.extend(dom.ingest(&mut st_b, e));
+            let next_midnight = (e.day() + 1) * SECONDS_PER_DAY;
+            by_watermark.extend(dom.advance_to(&mut st_b, next_midnight));
+        }
+        by_watermark.extend(dom.flush(&mut st_b));
+
+        assert_eq!(
+            st_b.history.len(),
+            st_a.history.len(),
+            "one entry per calendar day"
+        );
+        assert_eq!(by_watermark.len(), by_event.len());
+        for (x, y) in by_event.iter().zip(&by_watermark) {
+            assert_eq!(x.day, y.day);
+            assert_eq!(x.score, y.score, "score on day {}", x.day);
         }
     }
 
