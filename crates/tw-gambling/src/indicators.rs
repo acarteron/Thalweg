@@ -7,7 +7,7 @@ use crate::features::DailyFeatures;
 use std::collections::VecDeque;
 use tw_core::stats::{clamp01, last_k, mean, slope, std_dev};
 
-/// Active days of prior history an account needs before the baseline-relative indicators
+/// Calendar days of prior history an account needs before the baseline-relative indicators
 /// (Intensity, Variability) and the gated level indicators (Frequency, MultiProduct) are
 /// allowed to fire. Below this the per-player norm has not formed, so a heavy- or irregular-
 /// from-the-start player would otherwise trip them on day one (a level signal masquerading as
@@ -160,7 +160,8 @@ pub fn compute(h: &VecDeque<DailyFeatures>) -> IndicatorVector {
     }
     let cur = h.get(n - 1).unwrap();
 
-    // Per-account baseline: up to 28 prior days, EXCLUDING the current day. The relative
+    // Per-account baseline: up to 28 prior calendar days (days without play count as zero-
+    // activity days: the history holds one entry per calendar day), EXCLUDING the current day. The relative
     // indicators read off it; the gated level indicators only fire once it has formed.
     let start = n.saturating_sub(29);
     let baseline: Vec<&DailyFeatures> = (start..n - 1).filter_map(|i| h.get(i)).collect();
@@ -261,8 +262,9 @@ pub fn compute(h: &VecDeque<DailyFeatures>) -> IndicatorVector {
     v.set(Indicator::Frequency, freq);
 
     // Variability: a RISE in stake irregularity above the account's OWN historical irregularity,
-    // not an absolute coefficient of variation. The recent CV (stakes over the last 14 active
-    // days) minus the baseline CV (active days before that window, looking back up to ~90 days);
+    // not an absolute coefficient of variation. The recent CV (stakes of the active days among the
+    // last 14 calendar days) minus the baseline CV (active days before that window, looking back
+    // up to ~90 days);
     // only an INCREASE lights it, so a chronically irregular-but-stable player reads ~0. This
     // makes it a genuine baseline-relative trajectory marker (the same treatment as Intensity),
     // which is what justifies both its heavy weight (variance-in-bet is the single most
