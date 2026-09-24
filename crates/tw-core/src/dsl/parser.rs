@@ -1,8 +1,9 @@
 //! A recursive-descent parser for the rules DSL. Produces a [`Program<Parsed>`] (names still
-//! text) from the token stream; [`super::resolve`] binds the names afterwards. No external
-//! crate, no parser generator. Keywords are not reserved: multi-word phrases ("over the last",
-//! "above population quantile") are matched here against the word stream, and a marker named
-//! after a keyword still parses because the parser disambiguates by lookahead.
+//! text) from the token stream; [`super::resolve`](fn@super::resolve) binds the names
+//! afterwards. No external crate, no parser generator. Keywords are not reserved: multi-word
+//! phrases ("over the last", "above population quantile") are matched here against the word
+//! stream, and a marker named after a keyword still parses because the parser disambiguates by
+//! lookahead.
 
 use super::ast::*;
 use super::lexer::{Tok, Token, lex};

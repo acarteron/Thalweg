@@ -1,5 +1,5 @@
-//! Default score-to-level mapping. Domain-agnostic; a domain may override
-//! [`crate::Domain::level_of`] with its own thresholds.
+//! Default score-to-level mapping. Domain-agnostic; [`crate::fuse`] bands with [`level_of`], and
+//! a domain that needs its own thresholds ignores the returned level and re-bands the score.
 
 /// Level thresholds: 0 no signal, 1 watch, 2 moderate signal, 3 strong signal.
 pub fn level_of(score: f64) -> u8 {

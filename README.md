@@ -72,17 +72,19 @@ thalweg/
       assessment.rs  Contribution + Assessment (the explanation object)
       messages.rs    the Message type + graduated prevention messages (content as data)
       domain.rs      Gambling + GamblingState: day bucketing, fold, fusion, scoring
+      eval.rs        the tw-eval Outcome/Labeled impls for the gambling types
     tw-fraud/        a second domain: payment fraud, scored per transaction (genericity proof)
+      synthetic.rs   deterministic fraud cards (legit, card-testing then takeover), kept in-crate
     tw-connectors/   SYNTHETIC source adapters only (real-data readers live in the private repo)
-      synthetic.rs   deterministic trajectories (gambling profiles, fraud cards)
+      synthetic.rs   deterministic gambling trajectories (the three demo profiles)
     tw-eval/         the generic measurement harness: Outcome/Labeled traits, evaluate<D>, roc_auc
     tw-demo/         binary: synthetic narrative + domain-parametric metrics (Engine in replay)
-    tw-wasm/         wasm-bindgen wrapper (run_trajectory) powering the web dashboard scope
+    tw-wasm/         wasm-bindgen wrapper (run_trajectory), for the web dashboard's future scope
     tw-ffi/          C ABI surface: the core for native hosts (game engines, C++ services)
       domain.rs      the marker-driven domain: a host DECLARES markers/smoothing/drift, no Rust
       lib.rs         the C ABI (marshalling only), include/tw_thalweg.h is the contract
   examples/rules/    default (uncalibrated) DSL packs: gambling.rules, fraud.rules
-  web/               the validation/pitch dashboard (synthetic scope + example JSON)
+  web/               dashboard stub (build/run notes + example validation JSON, no live scope yet)
 ```
 
 Real-data connectors, study runners and validated (calibrated) rule packs live in a
@@ -102,13 +104,17 @@ cargo run -p tw-demo           # the synthetic demonstration (narrative + metric
 
 `cargo run -p tw-demo` replays the three synthetic gambling trajectories and a synthetic
 fraud population through the real engine: recreational with no actionable signal, chasing
-flagged ~12 days before the incident, escalation ~25 days before, each with its
+flagged 11 days before the incident (day 52, incident day 63), escalation 25 days before
+(day 58, incident day 83), each with its
 explanation and graduated message, followed by the domain-parametric metrics.
 
 ### Web dashboard (mechanism showcase)
 
-The dashboard's live risk scope runs the real core compiled to WASM in the browser. Build
-the WASM package, then serve `web/` (it must be served over HTTP, not opened as a file):
+`web/index.html` is currently a STUB: it loads the example `validation.json` (placeholder
+values) and documents the WASM entry point, but it does not import `web/pkg` yet, so no live
+risk scope runs in the browser today (see the TODO in the page). `tw-wasm` itself builds and
+exposes `run_trajectory`; to build the package the scope will use, then serve `web/` (it must
+be served over HTTP, not opened as a file):
 
 ```
 # needs wasm-pack (cargo install wasm-pack) and the wasm32-unknown-unknown target
@@ -147,22 +153,21 @@ any domain-defined fields.
 
 ## Plugging in real data
 
-The `csv_daily` connector reads lines
-`account,day,stake,loss,bets,deposits,products` and explodes each line into a stream of
-timestamped events (deposits, bets placed, winning/losing settlements) spread across the
-day: downstream then sees the same grain as a real-time operator stream. The day's totals
-(stake, net loss, bet/deposit counts, products) are reconstructed exactly; the details
-missing from the aggregate (timing, deposit amounts, the outcome of each bet) are
-fabricated deterministically. For a backtest on the Transparency Project trigger dataset
-(labelled RG cases), map its columns to this format, feed `Engine`, and compare
-`first_flag_day` against `intervention_day`.
+This repo ships no real-data connector: the readers for real datasets live in the private
+repo. The public contract is the `EventSource` trait (`tw_core::EventSource`, re-exported by
+`tw-connectors`): a source declares its `Event` type and turns its raw input into a
+`Vec` of canonical, timestamped events via `into_events`. `tw-connectors::SyntheticSource`
+is the worked example. To backtest on a labelled dataset (e.g. the Transparency Project
+trigger dataset of RG cases), implement `EventSource` over it (emitting `RgIntervention`
+events for the ground truth), feed `Engine`, and compare `first_flag_day` against
+`intervention_day`.
 
 ## Upcoming surfaces
 
 - `tw-service`: the core behind an API / stream consumer, deployed at the operator (data
   residency), feeding its compliance case management.
-- `tw-wasm`: the same core compiled to WASM for the on-device player app, running on the
-  player's GDPR export, with raw data never leaving the machine.
+- The on-device player app: the same core, through the existing `tw-wasm` build, running on
+  the player's GDPR export, with raw data never leaving the machine.
 
 ## Caveats
 

@@ -129,7 +129,7 @@ pub struct GamblingState {
     /// channel only). The exposure channel and the combined alert are tracked separately below.
     pub first_flag_day: Option<i64>,
     /// First day the chronic-exposure channel raised a SUSTAINED actionable alert (the exposure
-    /// band held for [`EXPOSURE_SUSTAIN`] consecutive active days - see `close_and_assess`).
+    /// band held for `EXPOSURE_SUSTAIN` (3) consecutive active days - see `close_and_assess`).
     pub first_exposure_day: Option<i64>,
     /// First day EITHER channel reached actionable (the combined alert: drift OR exposure).
     pub first_alert_day: Option<i64>,
