@@ -33,6 +33,9 @@ pub struct Assessment {
     pub exposure_level: u8,
     pub contributions: Vec<Contribution>,
     pub triggers: Vec<RuleTrigger<Indicator>>,
+    /// Ids of the DSL rules that fired on this day, in pack order. Empty on the hand-written
+    /// path, which reports through `triggers` instead.
+    pub dsl_fired: Vec<String>,
     pub drift_day: Option<i64>,
     pub message: Message,
     /// The exposure channel's message, when the exposure level warrants one (None at level 0:

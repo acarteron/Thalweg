@@ -27,6 +27,9 @@ pub struct Assessment {
     pub level: u8,
     pub contributions: Vec<Contribution>,
     pub triggers: Vec<RuleTrigger<Indicator>>,
+    /// Ids of the DSL rules that fired on this transaction, in pack order. Empty on the
+    /// hand-written path, which reports through `triggers` instead.
+    pub dsl_fired: Vec<String>,
     /// The tx index at which the drift detector last signalled, if any.
     pub drift_signal: Option<i64>,
     pub message: Message,

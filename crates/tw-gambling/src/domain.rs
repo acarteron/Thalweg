@@ -19,6 +19,15 @@ const HISTORY_CAP: usize = 180;
 /// days`). A few weeks is ample for the gambling rule pack; capped so state stays bounded.
 const DSL_WINDOW_CAP: usize = 32;
 
+/// What scoring one day produces: the decision score, the weighted parts (for the explanation),
+/// the keyed triggers (hand-written path) and the ids of the fired DSL rules (DSL path).
+struct Scored {
+    score: f64,
+    parts: Vec<Part<Indicator>>,
+    triggers: Vec<RuleTrigger<Indicator>>,
+    dsl_fired: Vec<String>,
+}
+
 /// An indicator value at or above this counts as "elevated" for the corroboration gate.
 const CORROBORATION_FLOOR: f64 = 0.40;
 
@@ -318,7 +327,8 @@ impl Gambling {
     }
 
     /// Scores the current day, returning the decision score, the weighted parts (for the
-    /// explanation) and the fired triggers. Two paths, selected by whether a DSL pack is loaded:
+    /// explanation), the fired triggers and the ids of the fired DSL rules. Two paths, selected by
+    /// whether a DSL pack is loaded:
     ///
     /// - hand-written (`dsl` is `None`): the original behaviour - [`fuse`] over [`RulePack`],
     ///   then the hard-coded corroboration gate ([`corroboration_factor`]). Byte-identical to
@@ -334,7 +344,7 @@ impl Gambling {
         iv: &IndicatorVector,
         day: i64,
         drift_day: Option<i64>,
-    ) -> (f64, Vec<Part<Indicator>>, Vec<RuleTrigger<Indicator>>) {
+    ) -> Scored {
         match &self.dsl {
             None => {
                 let mut fused = fuse(
@@ -348,7 +358,12 @@ impl Gambling {
                 // reach the actionable level. Applied to the smoothed score, NOT the EMA state, so
                 // the trajectory keeps tracking the raw signal.
                 fused.scale(corroboration_factor(&iv.values));
-                (fused.score, fused.parts, fused.triggers)
+                Scored {
+                    score: fused.score,
+                    parts: fused.parts,
+                    triggers: fused.triggers,
+                    dsl_fired: Vec::new(),
+                }
             }
             Some(pack) => {
                 let mut markers = [0.0_f64; 10];
@@ -384,9 +399,20 @@ impl Gambling {
                     self.ema_alpha,
                 );
                 fused.scale(out.dampen);
+                let dsl_fired = out
+                    .fired
+                    .iter()
+                    .map(|f| pack.explain(f, &ctx).id.to_string())
+                    .collect();
                 // Triggers (keyed explanation) stay empty on the DSL path: a compound rule is not
-                // keyed by a single indicator. The score and the weighted parts are unaffected.
-                (fused.score, fused.parts, Vec::new())
+                // keyed by a single indicator; `dsl_fired` names what fired instead. The score and
+                // the weighted parts are unaffected.
+                Scored {
+                    score: fused.score,
+                    parts: fused.parts,
+                    triggers: Vec::new(),
+                    dsl_fired,
+                }
             }
         }
     }
@@ -408,7 +434,12 @@ impl Gambling {
         st.drift.update(feat.loss, day);
         let drift_day = st.drift.last_signal_at();
 
-        let (score, parts, triggers) = self.score_day(st, &iv, day, drift_day);
+        let Scored {
+            score,
+            parts,
+            triggers,
+            dsl_fired,
+        } = self.score_day(st, &iv, day, drift_day);
         let contributions = parts
             .iter()
             .map(|p| Contribution {
@@ -460,6 +491,7 @@ impl Gambling {
             exposure_level,
             contributions,
             triggers,
+            dsl_fired,
             drift_day,
             message: messages::message_for(level),
             exposure_message: messages::exposure_message_for(exposure_level),
