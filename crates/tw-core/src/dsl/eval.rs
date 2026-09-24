@@ -8,11 +8,13 @@
 //! Effect composition order per tick (load-bearing - a dampener must apply AFTER the bonus, to
 //! match the hard-coded corroboration gate):
 //!   1. sum all fired `Add` bonuses, cap at [`CompiledPack::bonus_cap`];
-//!   2. the caller forms `raw = min(100, base*100 + bonus)` (base = weighted marker sum);
-//!   3. multiply by the product of all fired `Dampen` factors;
-//!   4. EMA-smooth, then band.
+//!   2. the caller forms `raw = clamp(base*100 + bonus, 0, 100)` (base = weighted marker sum)
+//!      and EMA-smooths it;
+//!   3. multiply by the product of all fired `Dampen` factors, clamp to `0..=100`;
+//!   4. band.
 //!
-//! [`Outcome`] returns the bonus and the dampen product so the caller composes steps 2-4. A
+//! [`Outcome`] returns the bonus and the dampen product so the caller composes steps 2-4, with
+//! [`crate::fuse_parts`] then [`crate::Fused::scale`] (the same formula `fuse` uses). A
 //! `Flag` does not touch the score; it appears in [`Outcome::flags`].
 
 use super::ast::*;

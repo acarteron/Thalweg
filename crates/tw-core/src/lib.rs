@@ -26,6 +26,6 @@ pub use domain::{Domain, Event};
 pub use drift::PageHinkley;
 pub use ema::Ema;
 pub use engine::Engine;
-pub use fusion::{Fused, Part, fuse};
+pub use fusion::{Fused, Part, fuse, fuse_parts};
 pub use rules::{Rule, RulePack, RuleTrigger};
 pub use source::EventSource;
