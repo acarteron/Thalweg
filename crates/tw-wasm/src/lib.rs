@@ -66,23 +66,47 @@ const ACCOUNT: &str = "scope";
 
 /// Run one trajectory through the real gambling engine and return one assessment per closed day.
 ///
-/// Input: a time-ordered JSON array of `InEvent` (one entry per day). Output: a JSON array of
-/// `OutAssessment` in day order. Throws (returns `Err`) on a JSON parse error.
+/// Input: a JSON array of `InEvent`, one entry per day, days strictly increasing. Output: a JSON
+/// array of `OutAssessment` in day order. Throws (returns `Err`) on a JSON parse error, on a day
+/// that is not after the previous one, and on a day too large to express in epoch seconds.
 #[wasm_bindgen]
 pub fn run_trajectory(events_json: &str) -> Result<String, JsValue> {
-    let evs: Vec<InEvent> = serde_json::from_str(events_json)
-        .map_err(|e| JsValue::from_str(&format!("bad input: {e}")))?;
+    trajectory(events_json).map_err(|e| JsValue::from_str(&e))
+}
+
+/// [`run_trajectory`] without the JS error type, so it can be exercised natively.
+fn trajectory(events_json: &str) -> Result<String, String> {
+    let evs: Vec<InEvent> =
+        serde_json::from_str(events_json).map_err(|e| format!("bad input: {e}"))?;
 
     let mut engine = Engine::new(Gambling::new());
     let mut assessments = Vec::new();
+    let mut prev_day: Option<i64> = None;
 
     for ev in &evs {
+        // Each entry IS one day's aggregate, so a repeated or earlier day cannot be folded into
+        // anything meaningful: the engine would drop it and the output would silently have fewer
+        // days than the input. Refuse it instead.
+        if let Some(p) = prev_day
+            && ev.day <= p
+        {
+            return Err(format!(
+                "bad input: day {} does not follow day {p} (days must be strictly increasing)",
+                ev.day
+            ));
+        }
+        prev_day = Some(ev.day);
+        let ts = ev
+            .day
+            .checked_mul(SECONDS_PER_DAY)
+            .ok_or_else(|| format!("bad input: day {} is out of range", ev.day))?;
+
         // Each InEvent is a closed day, fed as a `DailyActivity` event. ingest emits an
         // assessment when the day advances (it closes the PRIOR day); the final open day is
         // closed by flush below, so we capture every day exactly once.
         let player_event = PlayerEvent {
             account: ACCOUNT.to_string(),
-            ts: ev.day * SECONDS_PER_DAY,
+            ts,
             product: None,
             kind: EventKind::DailyActivity {
                 stake: Money::from_units(ev.stake),
@@ -132,5 +156,52 @@ pub fn run_trajectory(events_json: &str) -> Result<String, JsValue> {
         })
         .collect();
 
-    serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trajectory;
+
+    fn days(ds: &[i64]) -> String {
+        let items: Vec<String> = ds
+            .iter()
+            .map(|d| {
+                format!(r#"{{"day":{d},"stake":10,"loss":4,"bets":3,"deposits":0,"products":1}}"#)
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    #[test]
+    fn increasing_days_give_one_assessment_each() {
+        let out = trajectory(&days(&[1, 2, 5])).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let got: Vec<i64> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["day"].as_i64().unwrap())
+            .collect();
+        assert_eq!(got, vec![1, 2, 5]);
+    }
+
+    #[test]
+    fn a_day_not_after_the_previous_is_refused() {
+        let back = trajectory(&days(&[2, 1])).unwrap_err();
+        assert!(back.contains("day 1 does not follow day 2"), "{back}");
+        let repeated = trajectory(&days(&[3, 3])).unwrap_err();
+        assert!(
+            repeated.contains("day 3 does not follow day 3"),
+            "{repeated}"
+        );
+    }
+
+    #[test]
+    fn a_day_beyond_epoch_seconds_is_refused_not_overflowed() {
+        let err = trajectory(&days(&[i64::MAX / 1000])).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        let err = trajectory(&days(&[i64::MIN / 1000])).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+    }
 }

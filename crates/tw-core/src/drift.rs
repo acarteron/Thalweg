@@ -21,7 +21,7 @@
 //!   but it is not a change-point test and it should be asked for explicitly.
 //!
 //! The default was the other way round until 2026-08-25. Keeping the mean makes the SAME break trip
-//! the detector every `lambda / (x - mean - delta)` steps, so `last_signal_day` can land after the
+//! the detector every `lambda / (x - mean - delta)` steps, so `last_signal_at` can land after the
 //! alert it is supposed to explain, and a per-tick reader sees a flag that depends on how long the
 //! session has run rather than on what happened. Flipping it was measured against the private
 //! validation corpus first, on both domains: every figure identical. See `D1` in
@@ -36,7 +36,7 @@ pub struct PageHinkley {
     cum: f64,
     min_cum: f64,
     n: u64,
-    pub last_signal_day: Option<i64>,
+    last_signal_at: Option<i64>,
 }
 
 impl PageHinkley {
@@ -86,16 +86,24 @@ impl PageHinkley {
             cum: 0.0,
             min_cum: 0.0,
             n: 0,
-            last_signal_day: None,
+            last_signal_at: None,
         }
     }
 
-    /// Returns `true` if a change point (upward drift) is detected on this day.
+    /// Where the last change point was declared: the `at` passed to the [`Self::update`] that
+    /// fired, in whatever unit the caller indexes its series by (a day, a transaction index, a
+    /// tick). `None` until the detector first fires.
+    pub fn last_signal_at(&self) -> Option<i64> {
+        self.last_signal_at
+    }
+
+    /// Returns `true` if a change point (upward drift) is detected on this step. `at` is the
+    /// caller's position in the series, recorded as [`Self::last_signal_at`] when it fires.
     ///
     /// A non-finite `x` (NaN or an infinity) is IGNORED and returns `false`: it is not counted
     /// in the running mean, which it would otherwise turn into NaN for good (and a NaN sum never
     /// crosses `lambda` again, so the detector would go silent forever).
-    pub fn update(&mut self, x: f64, day: i64) -> bool {
+    pub fn update(&mut self, x: f64, at: i64) -> bool {
         if !x.is_finite() {
             return false;
         }
@@ -107,7 +115,7 @@ impl PageHinkley {
         }
         let ph = self.cum - self.min_cum;
         if ph > self.lambda {
-            self.last_signal_day = Some(day);
+            self.last_signal_at = Some(at);
             self.cum = 0.0;
             self.min_cum = 0.0;
             if self.restart_on_signal {

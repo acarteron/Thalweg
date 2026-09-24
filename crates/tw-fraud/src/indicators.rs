@@ -1,7 +1,11 @@
 //! The fraud indicator set and its computation from the rolling transaction window. Each
-//! indicator is normalised to `0..=1` and is card-relative wherever possible (an amount or
-//! a velocity is judged against THIS card's own recent behaviour, not an absolute cutoff),
-//! so a high-spending card is not penalised for being a high-spending card.
+//! indicator is normalised to `0..=1`. The amount is card-relative (judged against THIS card's
+//! own recent amounts, not an absolute cutoff), so a high-spending card is not penalised for
+//! being a high-spending card. Velocity is NOT: it is an absolute count of transactions in the
+//! last hour, saturating at 8, the same for every card.
+//!
+//! The window is expected in time order and not later than the transaction being scored (the
+//! domain drops late transactions before they get here).
 
 use crate::features::TxRecord;
 use std::collections::VecDeque;
@@ -109,7 +113,7 @@ pub fn compute(window: &VecDeque<TxRecord>, cur: &TxRecord) -> IndicatorVector {
     };
     v.set(Indicator::AmountZScore, clamp01(z));
 
-    // Velocity: transactions (incl. cur) within the last hour.
+    // Velocity: transactions (incl. cur) within the last hour, as an absolute count / 8.
     let recent = window
         .iter()
         .filter(|r| cur.ts - r.ts <= VELOCITY_WINDOW_S)

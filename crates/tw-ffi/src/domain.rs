@@ -287,19 +287,21 @@ impl Domain for MarkerDomain {
     type State = State;
     type Assessment = Verdict;
 
-    fn ingest(&self, st: &mut State, ev: &Sample) -> Option<Verdict> {
+    /// Sized from the config up front: `Default` knows nothing of how many markers there are.
+    fn new_state(&self) -> State {
         let n = self.config.markers.len();
-
-        // The core creates per-subject state on first contact (`Engine` hands us a `Default` one),
-        // so sizing happens here rather than in `Default`, which knows nothing of the config.
-        if st.emas.len() != n {
-            st.emas = (0..n).map(|_| Ema::new()).collect();
-            st.values = vec![0.0; n];
-            st.drift = self
+        State {
+            emas: (0..n).map(|_| Ema::new()).collect(),
+            values: vec![0.0; n],
+            drift: self
                 .config
                 .drift
-                .map(|d| PageHinkley::with_restart(d.delta, d.lambda, d.restart_on_signal));
+                .map(|d| PageHinkley::with_restart(d.delta, d.lambda, d.restart_on_signal)),
+            ..State::default()
         }
+    }
+
+    fn ingest(&self, st: &mut State, ev: &Sample) -> Option<Verdict> {
         st.tick += 1;
 
         // 1. Maintain every marker. This is the part a host must not do for itself: the smoothing
