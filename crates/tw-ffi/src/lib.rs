@@ -18,10 +18,19 @@
 //! 2. **The caller never frees Rust memory.** Variable-length output (provenance, error messages)
 //!    is COPIED into a caller-supplied buffer. The only owned objects are the two opaque handles,
 //!    each created and destroyed by a matching pair of functions.
-//! 3. **One thread.** Neither handle is `Sync`. Game thread only, like a `UObject`.
+//! 3. **No concurrent mutation.** A handle may be used from any thread, and several threads may
+//!    READ the same handle at once, but no call may run concurrently with a call that MUTATES
+//!    that handle: `tw_engine_ingest`, `tw_engine_forget`, `tw_engine_destroy` for an engine, and
+//!    every `tw_config_*` setter plus `tw_config_free` for a config. Distinct handles are
+//!    independent. The simple way to honour it is the game thread only, like a `UObject`.
 //!
 //! Every function tolerates a null handle and returns a neutral value: a host whose initialisation
 //! failed should degrade, not crash.
+//!
+//! An engine that caught a panic while MUTATING its state (`tw_engine_ingest`, `tw_engine_forget`)
+//! is POISONED: the state may be half-updated, so from then on every call on it behaves as on a
+//! null handle. Only `tw_engine_destroy` still does its job. A neutral answer is honest; a verdict
+//! computed from a torn state is not.
 
 pub mod domain;
 
@@ -48,6 +57,25 @@ pub struct TwEngine {
     /// Axis units per second, from the pack's `timebase`. Exposed so a host can check its own
     /// clock against what the pack was written for.
     units_per_second: f64,
+    /// Set when a mutating call caught a panic: the per-subject state may be torn, so every later
+    /// call answers as on a null handle (see the module doc).
+    poisoned: bool,
+}
+
+// Proof backing the threading rule of the module doc: moving a handle across threads, or reading
+// it from several at once, is sound as far as Rust is concerned.
+const _: fn() = || {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<TwEngine>();
+    send_sync::<TwConfig>();
+};
+
+/// A handle a call may use: not null, and not poisoned by an earlier panic.
+///
+/// # Safety
+/// `handle` must be null or valid.
+unsafe fn usable(handle: *const TwEngine) -> bool {
+    !handle.is_null() && !unsafe { (*handle).poisoned }
 }
 
 /// The verdict for one tick. `#[repr(C)]`: this layout is the contract with the host.
@@ -71,6 +99,22 @@ pub struct TwVerdict {
     /// How many decision flags were raised (see `tw_engine_has_flag`).
     pub flags: u32,
 }
+
+// The layout a C host compiled against. `tw_thalweg.h` asserts the same numbers on its side, so a
+// field added, removed or reordered on either side breaks a BUILD instead of silently shifting
+// every field after it.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<TwVerdict>() == 48);
+    assert!(offset_of!(TwVerdict, base) == 0);
+    assert!(offset_of!(TwVerdict, bonus) == 8);
+    assert!(offset_of!(TwVerdict, dampen) == 16);
+    assert!(offset_of!(TwVerdict, score) == 24);
+    assert!(offset_of!(TwVerdict, level) == 32);
+    assert!(offset_of!(TwVerdict, drift) == 33);
+    assert!(offset_of!(TwVerdict, fired) == 36);
+    assert!(offset_of!(TwVerdict, flags) == 40);
+};
 
 // --- construction du domaine ----------------------------------------------------------------
 
@@ -113,7 +157,8 @@ pub unsafe extern "C" fn tw_config_add_marker(cfg: *mut TwConfig, name: *const c
 
 /// Declares a SMOOTHED marker: the core keeps an `Ema` with `alpha` and the rules see the smoothed
 /// value. `weight` is its share of the base score (0.0 for a marker that only feeds rules).
-/// Returns its index, or -1 on failure.
+/// Returns its index, or -1 on failure, which includes `alpha` outside `(0, 1]` and a non-finite
+/// `weight`: either would poison every score from the first tick on.
 ///
 /// # Safety
 /// `name` must be a valid NUL-terminated C string.
@@ -124,7 +169,16 @@ pub unsafe extern "C" fn tw_config_add_smoothed_marker(
     alpha: f64,
     weight: f64,
 ) -> i32 {
+    if !valid_alpha(alpha) || !weight.is_finite() {
+        return -1;
+    }
     unsafe { add_marker(cfg, name, Smoothing::Ema { alpha }, weight) }
+}
+
+/// A smoothing factor the `Ema` can use: `(0, 1]`. 0 would freeze the average on its seed, above 1
+/// it overshoots and oscillates, and NaN (which fails both comparisons) contaminates everything.
+fn valid_alpha(alpha: f64) -> bool {
+    alpha > 0.0 && alpha <= 1.0
 }
 
 unsafe fn add_marker(
@@ -155,7 +209,10 @@ unsafe fn add_marker(
 }
 
 /// Points the drift detector at marker `index` with Page-Hinkley parameters `delta`/`lambda`.
-/// Returns false if the index is unknown. This is the single `drift_rising` channel the DSL sees.
+/// Returns false if the index is unknown, `delta` is not a finite number `>= 0` (the per-step
+/// slack; 0 is the textbook detector with no slack), or `lambda` is not a finite number `> 0` (a
+/// threshold of 0 or below would fire on every tick). This is the single `drift_rising` channel
+/// the DSL sees.
 ///
 /// `restart_on_signal` says what a declared change point does to the detector's own reference.
 /// Pass `true` if your rules read drift as a per-tick EVENT: the detector then re-bases on the
@@ -174,6 +231,9 @@ pub unsafe extern "C" fn tw_config_track_drift(
     restart_on_signal: bool,
 ) -> bool {
     if cfg.is_null() || index < 0 {
+        return false;
+    }
+    if !(delta.is_finite() && delta >= 0.0 && lambda.is_finite() && lambda > 0.0) {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -209,17 +269,24 @@ pub unsafe extern "C" fn tw_config_set_window(cfg: *mut TwConfig, ticks: u32) {
 }
 
 /// Sets the smoothing of the fused score itself (how fast the verdict may move). Default 0.25.
+/// Returns false, and keeps the previous value, if `alpha` is outside `(0, 1]` or the handle is
+/// null.
+///
+/// The return value was added after the first release (the function returned nothing). That is
+/// binary compatible: a host built against the old header simply ignores it.
 ///
 /// # Safety
 /// `cfg` must be a valid config handle or null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tw_config_set_score_alpha(cfg: *mut TwConfig, alpha: f64) {
-    if cfg.is_null() {
-        return;
+pub unsafe extern "C" fn tw_config_set_score_alpha(cfg: *mut TwConfig, alpha: f64) -> bool {
+    if cfg.is_null() || !valid_alpha(alpha) {
+        return false;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         unsafe { &mut *cfg }.inner.score_alpha = alpha;
-    }));
+        true
+    }))
+    .unwrap_or(false)
 }
 
 // --- moteur ------------------------------------------------------------------------------------
@@ -229,7 +296,8 @@ pub unsafe extern "C" fn tw_config_set_score_alpha(cfg: *mut TwConfig, alpha: f6
 /// Returns null if the pack does not compile - typically because it names a marker the config never
 /// declared, which is exactly the failure worth catching at startup rather than wondering later why
 /// a rule never fires. When that happens the reason is written into `err` (a caller-supplied buffer;
-/// pass null to ignore it).
+/// pass null to ignore it). `err` is always left NUL-terminated when it is non-null and `err_cap >
+/// 0`: empty on success, and on a failure that has nothing to say.
 ///
 /// The config is BORROWED: the caller still owns it and must still free it.
 ///
@@ -243,6 +311,7 @@ pub unsafe extern "C" fn tw_engine_create(
     err: *mut c_char,
     err_cap: usize,
 ) -> *mut TwEngine {
+    unsafe { clear_cstr(err, err_cap) };
     if cfg.is_null() || rules_src.is_null() {
         unsafe { write_cstr("config ou regles absentes", err, err_cap) };
         return std::ptr::null_mut();
@@ -261,6 +330,7 @@ pub unsafe extern "C" fn tw_engine_create(
                     engine: Engine::new(domain),
                     marker_count,
                     units_per_second,
+                    poisoned: false,
                 }))
             }
             Err(message) => {
@@ -288,18 +358,21 @@ pub unsafe extern "C" fn tw_engine_destroy(handle: *mut TwEngine) {
 /// units of host time (see [`tw_engine_units_per_second`]). Writes the verdict to `out` (which may
 /// be null).
 ///
-/// Returns false if the call was malformed: null handle or values, unreadable subject, or `count`
-/// that is not exactly the number of markers the config declared. That last one is a REFUSAL, not
-/// a tolerance: padding a short array with zeros would pin a marker at 0 for the whole session, and
-/// a marker pinned at 0 is a rule that never fires, reported by nothing. The pack compiler already
-/// refuses a name it does not know; this is the same failure at the other end of the same contract.
+/// Returns false if the call was malformed: null or poisoned handle, null values (allowed only
+/// when `count` is 0 and the config declared no marker), unreadable subject, a value that is NaN or
+/// infinite, or `count` that is not exactly the number of markers the config declared. That last
+/// one is a REFUSAL, not a tolerance: padding a short array with zeros would pin a marker at 0 for
+/// the whole session, and a marker pinned at 0 is a rule that never fires, reported by nothing. The
+/// pack compiler already refuses a name it does not know; this is the same failure at the other
+/// end of the same contract. A non-finite value is refused for the same reason: one NaN absorbed
+/// into an `Ema` stays there for the rest of the session. A refused call changes nothing.
 ///
 /// `ts` matters: the temporal operators' bounds are expressed on this axis, so a host that always
 /// passes 0 will find that `precedes within N seconds` never matches.
 ///
 /// # Safety
-/// `handle` must be valid, `subject` a valid C string, `values` readable for `count` doubles, and
-/// `out` either null or writable.
+/// `handle` must be valid, `subject` a valid C string, `values` readable for `count` doubles (or
+/// null when `count` is 0), and `out` either null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tw_engine_ingest(
     handle: *mut TwEngine,
@@ -309,7 +382,7 @@ pub unsafe extern "C" fn tw_engine_ingest(
     count: usize,
     out: *mut TwVerdict,
 ) -> bool {
-    if handle.is_null() || subject.is_null() || values.is_null() {
+    if !unsafe { usable(handle) } || subject.is_null() || (values.is_null() && count != 0) {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -319,19 +392,35 @@ pub unsafe extern "C" fn tw_engine_ingest(
         if count != unsafe { &*handle }.marker_count {
             return false;
         }
-        let raw = unsafe { std::slice::from_raw_parts(values, count) }.to_vec();
+        // `from_raw_parts` wants a non-null pointer even for an empty slice.
+        let raw: &[f64] = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(values, count) }
+        };
+        if !raw.iter().all(|x| x.is_finite()) {
+            return false;
+        }
+        let raw = raw.to_vec();
         let handle = unsafe { &mut *handle };
         let verdict = handle.engine.ingest(Sample {
             subject: subject.to_string(),
             ts,
             raw,
         });
+        #[cfg(test)]
+        if tests::PANIC_AFTER_INGEST.with(|p| p.replace(false)) {
+            panic!("panique simulee au milieu de l'ingest");
+        }
         if let (Some(v), false) = (verdict, out.is_null()) {
             unsafe { *out = to_abi(&v) };
         }
         true
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(|_| {
+        unsafe { (*handle).poisoned = true };
+        false
+    })
 }
 
 /// Converts the domain verdict into its ABI form.
@@ -343,13 +432,7 @@ fn to_abi(v: &Verdict) -> TwVerdict {
         score: v.score,
         level: v.level,
         drift: v.drift,
-        // `why` holds one entry per fired rule, joined by "; " - counting separators is cheaper
-        // than carrying a second vector across the boundary just to report a length.
-        fired: if v.why.is_empty() {
-            0
-        } else {
-            (v.why.matches("; ").count() + 1) as u32
-        },
+        fired: v.fired as u32,
         flags: v.flags.len() as u32,
     }
 }
@@ -364,7 +447,7 @@ pub unsafe extern "C" fn tw_engine_verdict(
     subject: *const c_char,
     out: *mut TwVerdict,
 ) -> bool {
-    if handle.is_null() || subject.is_null() || out.is_null() {
+    if !unsafe { usable(handle) } || subject.is_null() || out.is_null() {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -396,7 +479,7 @@ pub unsafe extern "C" fn tw_engine_verdict(
 /// `handle` must be valid or null; `subject` a valid C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tw_engine_forget(handle: *mut TwEngine, subject: *const c_char) -> bool {
-    if handle.is_null() || subject.is_null() {
+    if !unsafe { usable(handle) } || subject.is_null() {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -405,11 +488,14 @@ pub unsafe extern "C" fn tw_engine_forget(handle: *mut TwEngine, subject: *const
         };
         unsafe { &mut *handle }.engine.forget(subject)
     }))
-    .unwrap_or(false)
+    .unwrap_or_else(|_| {
+        unsafe { (*handle).poisoned = true };
+        false
+    })
 }
 
 /// How many `ts` units make one second, as the pack's `timebase` directive declares (1 for the
-/// default seconds, 1000 for milliseconds). 0 if the handle is null.
+/// default seconds, 1000 for milliseconds). 0 if the handle is null or poisoned.
 ///
 /// Check this against your own clock at startup. The pack writes its bounds in seconds and the host
 /// stamps whatever it stamps; nothing else in this surface can notice when the two stop agreeing,
@@ -419,7 +505,7 @@ pub unsafe extern "C" fn tw_engine_forget(handle: *mut TwEngine, subject: *const
 /// `handle` must be valid or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tw_engine_units_per_second(handle: *const TwEngine) -> f64 {
-    if handle.is_null() {
+    if !unsafe { usable(handle) } {
         return 0.0;
     }
     catch_unwind(AssertUnwindSafe(|| unsafe { &*handle }.units_per_second)).unwrap_or(0.0)
@@ -436,7 +522,7 @@ pub unsafe extern "C" fn tw_engine_has_flag(
     subject: *const c_char,
     flag: *const c_char,
 ) -> bool {
-    if handle.is_null() || subject.is_null() || flag.is_null() {
+    if !unsafe { usable(handle) } || subject.is_null() || flag.is_null() {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -474,7 +560,7 @@ pub unsafe extern "C" fn tw_engine_directive(
     name: *const c_char,
     out: *mut f64,
 ) -> bool {
-    if handle.is_null() || subject.is_null() || name.is_null() || out.is_null() {
+    if !unsafe { usable(handle) } || subject.is_null() || name.is_null() || out.is_null() {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -508,7 +594,7 @@ pub unsafe extern "C" fn tw_engine_marker(
     subject: *const c_char,
     index: i32,
 ) -> f64 {
-    if handle.is_null() || subject.is_null() || index < 0 {
+    if !unsafe { usable(handle) } || subject.is_null() || index < 0 {
         return 0.0;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -527,6 +613,10 @@ pub unsafe extern "C" fn tw_engine_marker(
 /// Copies the PROVENANCE of `subject`'s last tick into `buf`, NUL-terminated: which rules fired,
 /// on what witness, at what instant. Returns bytes written, excluding the NUL; 0 if none fired.
 ///
+/// Whenever `buf` is non-null and `cap > 0` it is left NUL-terminated, on EVERY path: an unknown
+/// subject, a null or poisoned handle and an absorbed panic all leave the empty string, so a host
+/// that prints `buf` without checking the return never reads uninitialised memory.
+///
 /// This is the explainability crossing the ABI. Without it the host sees a number move and cannot
 /// say why, and Thalweg is just a score.
 ///
@@ -539,7 +629,8 @@ pub unsafe extern "C" fn tw_engine_why(
     buf: *mut c_char,
     cap: usize,
 ) -> usize {
-    if handle.is_null() || subject.is_null() {
+    unsafe { clear_cstr(buf, cap) };
+    if !unsafe { usable(handle) } || subject.is_null() {
         return 0;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -620,9 +711,25 @@ unsafe fn write_cstr(src: &str, buf: *mut c_char, cap: usize) -> usize {
     n
 }
 
+/// Makes a caller's buffer the empty string, so that no exit path of the call leaves it
+/// uninitialised. A no-op for a null buffer or a zero capacity, exactly like [`write_cstr`].
+unsafe fn clear_cstr(buf: *mut c_char, cap: usize) {
+    if !buf.is_null() && cap > 0 {
+        unsafe { *buf = 0 };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Makes the next `tw_engine_ingest` on this thread panic AFTER the core has updated the
+        /// subject's state, the torn case poisoning exists for. No real input reaches a panic, so
+        /// the test has to plant one.
+        pub(super) static PANIC_AFTER_INGEST: Cell<bool> = const { Cell::new(false) };
+    }
 
     /// The one-call proof of life a new host makes first.
     #[test]
@@ -939,6 +1046,297 @@ mod tests {
                 &mut verdict
             ));
             assert_eq!(verdict.score, 0.0);
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// A two-marker engine (smoothed `rate`, raw `spike`) for the boundary tests below.
+    unsafe fn two_marker_engine(rules: &CStr) -> *mut TwEngine {
+        unsafe {
+            let cfg = tw_config_new();
+            tw_config_add_smoothed_marker(cfg, c"rate".as_ptr(), 0.3, 1.0);
+            tw_config_add_marker(cfg, c"spike".as_ptr());
+            let engine = tw_engine_create(cfg, rules.as_ptr(), std::ptr::null_mut(), 0);
+            tw_config_free(cfg);
+            assert!(!engine.is_null(), "le pack de test doit compiler");
+            engine
+        }
+    }
+
+    const HOT: &CStr = c"rule hot:\n  when rate high\n  then add 10 points\n  because \"x\"\n";
+
+    /// A NaN or an infinity is REFUSED, and the refusal changes nothing: absorbed into an `Ema`, a
+    /// single NaN would stay there for the rest of the session.
+    #[test]
+    fn a_non_finite_value_is_refused() {
+        unsafe {
+            let engine = two_marker_engine(HOT);
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let values = [bad, 0.0];
+                assert!(
+                    !tw_engine_ingest(
+                        engine,
+                        c"s".as_ptr(),
+                        0,
+                        values.as_ptr(),
+                        2,
+                        std::ptr::null_mut()
+                    ),
+                    "{bad} doit etre refuse"
+                );
+            }
+            let mut verdict = TwVerdict::default();
+            assert!(
+                !tw_engine_verdict(engine, c"s".as_ptr(), &mut verdict),
+                "un ingest refuse ne cree pas le sujet"
+            );
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// A config with no marker has nothing to push: `values` may then be null, and only then.
+    #[test]
+    fn a_markerless_config_accepts_null_values() {
+        unsafe {
+            let cfg = tw_config_new();
+            let rules = c"rule r:\n  when drift rising\n  then flag on x\n  because \"y\"\n";
+            let engine = tw_engine_create(cfg, rules.as_ptr(), std::ptr::null_mut(), 0);
+            tw_config_free(cfg);
+            assert!(!engine.is_null(), "un pack sans marqueur compile");
+            assert!(tw_engine_ingest(
+                engine,
+                c"s".as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut()
+            ));
+            tw_engine_destroy(engine);
+
+            let engine = two_marker_engine(HOT);
+            assert!(
+                !tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    2,
+                    std::ptr::null_mut()
+                ),
+                "des valeurs nulles avec un compte non nul restent refusees"
+            );
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// Parameters that would poison every score (NaN, a frozen or overshooting alpha, a drift
+    /// threshold that fires on every tick) are refused at declaration, where the host can see it.
+    #[test]
+    fn invalid_parameters_are_refused() {
+        unsafe {
+            let cfg = tw_config_new();
+            for alpha in [f64::NAN, 0.0, -0.1, 1.5, f64::INFINITY] {
+                assert_eq!(
+                    tw_config_add_smoothed_marker(cfg, c"a".as_ptr(), alpha, 1.0),
+                    -1,
+                    "alpha {alpha} doit etre refuse"
+                );
+            }
+            for weight in [f64::NAN, f64::INFINITY] {
+                assert_eq!(
+                    tw_config_add_smoothed_marker(cfg, c"a".as_ptr(), 0.5, weight),
+                    -1,
+                    "weight {weight} doit etre refuse"
+                );
+            }
+            assert_eq!(
+                tw_config_add_smoothed_marker(cfg, c"a".as_ptr(), 1.0, 1.0),
+                0,
+                "alpha 1 est valide, et les refus n'ont consomme aucun indice"
+            );
+
+            for (delta, lambda) in [
+                (f64::NAN, 0.1),
+                (-0.01, 0.1),
+                (f64::INFINITY, 0.1),
+                (0.01, 0.0),
+                (0.01, -1.0),
+                (0.01, f64::NAN),
+                (0.01, f64::INFINITY),
+            ] {
+                assert!(
+                    !tw_config_track_drift(cfg, 0, delta, lambda, true),
+                    "delta {delta}, lambda {lambda} doit etre refuse"
+                );
+            }
+            assert!(
+                tw_config_track_drift(cfg, 0, 0.0, 0.1, true),
+                "delta 0 est le detecteur sans tolerance, il est valide"
+            );
+
+            for alpha in [f64::NAN, 0.0, -1.0, 2.0] {
+                assert!(
+                    !tw_config_set_score_alpha(cfg, alpha),
+                    "score_alpha {alpha} doit etre refuse"
+                );
+            }
+            assert_eq!((*cfg).inner.score_alpha, 0.25, "le refus garde la valeur");
+            assert!(tw_config_set_score_alpha(cfg, 0.5));
+            assert_eq!((*cfg).inner.score_alpha, 0.5);
+            assert!(!tw_config_set_score_alpha(std::ptr::null_mut(), 0.5));
+            tw_config_free(cfg);
+        }
+    }
+
+    /// The out-buffers are NUL-terminated on EVERY path, including the ones that have nothing to
+    /// say: a C host printing them without checking the return must not read garbage.
+    #[test]
+    fn out_buffers_are_always_terminated() {
+        unsafe {
+            let engine = two_marker_engine(HOT);
+            let mut buf = [0x7f as c_char; 32];
+            let cap = buf.len();
+
+            assert_eq!(
+                tw_engine_why(engine, c"jamais-vu".as_ptr(), buf.as_mut_ptr(), cap),
+                0
+            );
+            assert_eq!(buf[0], 0, "sujet inconnu: chaine vide");
+
+            buf[0] = 0x7f;
+            tw_engine_why(std::ptr::null(), c"s".as_ptr(), buf.as_mut_ptr(), cap);
+            assert_eq!(buf[0], 0, "handle nul: chaine vide");
+
+            buf[0] = 0x7f;
+            tw_engine_why(engine, std::ptr::null(), buf.as_mut_ptr(), cap);
+            assert_eq!(buf[0], 0, "sujet nul: chaine vide");
+
+            // Success of tw_engine_create leaves `err` empty too, not whatever the host had there.
+            let cfg = tw_config_new();
+            tw_config_add_marker(cfg, c"rate".as_ptr());
+            let mut err = [0x7f as c_char; 32];
+            let ok = tw_engine_create(cfg, HOT.as_ptr(), err.as_mut_ptr(), err.len());
+            assert!(!ok.is_null());
+            assert_eq!(err[0], 0, "succes: erreur vide");
+            tw_engine_destroy(ok);
+            tw_config_free(cfg);
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// Truncation keeps room for the NUL and says how much it wrote.
+    #[test]
+    fn why_truncates_to_capacity() {
+        unsafe {
+            let engine = two_marker_engine(HOT);
+            let values = [1.0, 0.0];
+            tw_engine_ingest(
+                engine,
+                c"s".as_ptr(),
+                0,
+                values.as_ptr(),
+                2,
+                std::ptr::null_mut(),
+            );
+            let mut full = [0 as c_char; 256];
+            let whole = tw_engine_why(engine, c"s".as_ptr(), full.as_mut_ptr(), full.len());
+            assert!(whole > 8, "la provenance depasse la petite capacite");
+
+            let mut tiny = [0x7f as c_char; 8];
+            let n = tw_engine_why(engine, c"s".as_ptr(), tiny.as_mut_ptr(), tiny.len());
+            assert_eq!(n, tiny.len() - 1);
+            assert_eq!(tiny[tiny.len() - 1], 0, "le nul est a sa place");
+            assert_eq!(CStr::from_ptr(tiny.as_ptr()).to_bytes().len(), n);
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// `fired` is the number of rules that fired, not a count of separators in the rendering meant
+    /// for humans: a witness containing "; " must not inflate it.
+    #[test]
+    fn fired_counts_rules_not_separators() {
+        let v = Verdict {
+            fired: 1,
+            why: "r[a; b @ 3s]".into(),
+            ..Verdict::default()
+        };
+        assert_eq!(to_abi(&v).fired, 1);
+
+        unsafe {
+            let engine = two_marker_engine(
+                c"rule hot:\n  when rate high\n  then add 10 points\n  because \"x\"\n\nrule burst:\n  when spike high\n  then flag on alarm\n  because \"y\"\n",
+            );
+            let values = [1.0, 1.0];
+            let mut verdict = TwVerdict::default();
+            tw_engine_ingest(engine, c"s".as_ptr(), 0, values.as_ptr(), 2, &mut verdict);
+            assert_eq!(verdict.fired, 2, "les deux regles ont tire");
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// A panic caught mid-ingest may leave the subject's state torn. The engine is then poisoned:
+    /// every later call answers as on a null handle, and destroy still frees it.
+    #[test]
+    fn a_caught_panic_poisons_the_engine() {
+        unsafe {
+            let engine = two_marker_engine(HOT);
+            let values = [1.0, 0.0];
+            assert!(tw_engine_ingest(
+                engine,
+                c"s".as_ptr(),
+                0,
+                values.as_ptr(),
+                2,
+                std::ptr::null_mut()
+            ));
+
+            PANIC_AFTER_INGEST.with(|p| p.set(true));
+            assert!(
+                !tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    1,
+                    values.as_ptr(),
+                    2,
+                    std::ptr::null_mut()
+                ),
+                "la panique est absorbee"
+            );
+
+            assert!(
+                !tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    2,
+                    values.as_ptr(),
+                    2,
+                    std::ptr::null_mut()
+                ),
+                "un moteur empoisonne refuse l'ingest"
+            );
+            let mut verdict = TwVerdict::default();
+            assert!(!tw_engine_verdict(engine, c"s".as_ptr(), &mut verdict));
+            assert_eq!(tw_engine_marker(engine, c"s".as_ptr(), 0), 0.0);
+            assert!(!tw_engine_has_flag(
+                engine,
+                c"s".as_ptr(),
+                c"alarm".as_ptr()
+            ));
+            let mut out = -1.0;
+            assert!(!tw_engine_directive(
+                engine,
+                c"s".as_ptr(),
+                c"x".as_ptr(),
+                &mut out
+            ));
+            let mut buf = [0x7f as c_char; 16];
+            assert_eq!(
+                tw_engine_why(engine, c"s".as_ptr(), buf.as_mut_ptr(), buf.len()),
+                0
+            );
+            assert_eq!(buf[0], 0);
+            assert_eq!(tw_engine_units_per_second(engine), 0.0);
+            assert!(!tw_engine_forget(engine, c"s".as_ptr()));
             tw_engine_destroy(engine);
         }
     }

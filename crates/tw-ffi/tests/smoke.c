@@ -9,11 +9,12 @@
  * It also doubles as the worked example of the surface: declare markers, compile a pack, push
  * ticks, read the verdict and the explanation.
  *
- * Build:
+ * `cargo test -p tw-ffi` compiles and runs it (tests/smoke.rs), so it cannot rot unnoticed. By hand:
  *   cargo build --release -p tw-ffi
- *   clang tests/smoke.c -Iinclude ../../target/release/libtw_ffi.a -lm -ldl -lpthread -o smoke
+ *   clang -std=c11 tests/smoke.c -Iinclude ../../target/release/libtw_ffi.a -lm -ldl -lpthread -o smoke
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -175,11 +176,42 @@ int main(void)
 	check(!tw_engine_has_flag(NULL, "s", "f"), "flag sur NULL: faux");
 	check(!tw_engine_forget(NULL, "s"), "oubli sur NULL: faux");
 	check(tw_engine_units_per_second(NULL) == 0.0, "axe sur NULL: neutre");
+	/* subject-c vient de tirer `sustained` et `burst`: sa provenance deborde largement 8 octets. */
 	char tiny[8];
-	check(tw_engine_why(engine, "subject-a", tiny, sizeof tiny) < sizeof tiny,
-	      "capacite minuscule: tronque, garde la place du nul");
+	memset(tiny, 'x', sizeof tiny);
+	size_t cut = tw_engine_why(engine, "subject-c", tiny, sizeof tiny);
+	check(cut == sizeof tiny - 1, "capacite minuscule: tronque au plus juste");
+	check(tiny[sizeof tiny - 1] == '\0', "et garde la place du nul");
+	check(strlen(tiny) == sizeof tiny - 1, "la chaine tronquee a la longueur rendue");
 	tw_engine_destroy(NULL); /* comme free(NULL) */
 	tw_config_free(NULL);
+
+	/* 12. La frontiere REFUSE ce qui empoisonnerait le score, et ne laisse jamais un tampon sale. */
+	printf("\n[12] entrees non finies, parametres invalides, tampons\n");
+	check(sizeof(TwVerdict) == 48, "TwVerdict fait 48 octets des deux cotes");
+	double poison[2] = { NAN, 0.0 };
+	check(!tw_engine_ingest(engine, "subject-d", 24, poison, 2, NULL), "un NaN est refuse");
+	double inf[2] = { 0.0, INFINITY };
+	check(!tw_engine_ingest(engine, "subject-d", 24, inf, 2, NULL), "un infini aussi");
+	check(!tw_engine_verdict(engine, "subject-d", &vb), "et le refus n'a pas cree le sujet");
+	char dirty[16];
+	memset(dirty, 'x', sizeof dirty);
+	check(tw_engine_why(engine, "jamais-vu", dirty, sizeof dirty) == 0 && dirty[0] == '\0',
+	      "sujet inconnu: le tampon est une chaine vide, pas de la memoire sale");
+	memset(dirty, 'x', sizeof dirty);
+	tw_engine_why(NULL, "s", dirty, sizeof dirty);
+	check(dirty[0] == '\0', "handle NULL: pareil");
+	TwConfig *bad_cfg = tw_config_new();
+	check(tw_config_add_smoothed_marker(bad_cfg, "p", NAN, 1.0) == -1, "alpha NaN: refuse");
+	check(tw_config_add_smoothed_marker(bad_cfg, "p", 1.5, 1.0) == -1, "alpha > 1: refuse");
+	check(tw_config_add_smoothed_marker(bad_cfg, "p", 0.0, 1.0) == -1, "alpha 0: refuse");
+	check(tw_config_add_smoothed_marker(bad_cfg, "p", 0.3, NAN) == -1, "poids NaN: refuse");
+	check(tw_config_add_smoothed_marker(bad_cfg, "p", 0.3, 1.0) == 0, "les refus n'ont pas pris d'indice");
+	check(!tw_config_track_drift(bad_cfg, 0, 0.01, 0.0, true), "lambda 0: refuse");
+	check(!tw_config_track_drift(bad_cfg, 0, -0.01, 0.15, true), "delta negatif: refuse");
+	check(!tw_config_set_score_alpha(bad_cfg, NAN), "score_alpha NaN: refuse");
+	check(tw_config_set_score_alpha(bad_cfg, 0.5), "score_alpha 0.5: accepte");
+	tw_config_free(bad_cfg);
 
 	tw_engine_destroy(engine);
 

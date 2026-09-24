@@ -199,6 +199,9 @@ pub struct Verdict {
     pub level: u8,
     /// The drift detector fired on this tick.
     pub drift: bool,
+    /// How many rules fired. Counted from the outcome itself rather than re-derived from `why`,
+    /// whose rendering is for humans and carries no guarantee about its separators.
+    pub fired: usize,
     /// Channel names raised by fired `flag` effects: the host's decision hooks.
     pub flags: Vec<String>,
     /// Named numbers published by fired `set` effects: the QUANTIFIED decision hooks. Same
@@ -380,6 +383,7 @@ impl Domain for MarkerDomain {
             score: fused.score,
             level: fused.level,
             drift,
+            fired: outcome.fired.len(),
             flags: outcome.flags,
             directives: outcome.directives,
             why,

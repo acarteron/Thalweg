@@ -3,7 +3,10 @@
  *
  * Written BY HAND rather than generated: this header IS the contract, so it should be readable and
  * explain itself, independently of the Rust crate's internals. It must stay in step with
- * `src/lib.rs`; `tests/smoke.c` fails at link time if the two drift apart.
+ * `src/lib.rs`, and two guards catch it when it does not: `tests/smoke.c` fails to LINK if a
+ * function is missing or renamed, and the static assertions below TwVerdict (mirrored by const
+ * assertions in `src/lib.rs`) fail to COMPILE if its layout changes on either side. Neither guard
+ * sees a changed parameter list; that part is still on whoever edits the two files.
  *
  * WHAT THIS IS. tw-core is a domain-agnostic detection substrate: it routes a timestamped event
  * stream per subject, maintains detection primitives over it (exponential smoothing, Page-Hinkley
@@ -32,9 +35,18 @@
  *   1. No panic crosses: every call absorbs and returns a neutral value.
  *   2. The caller never frees Rust memory: variable-length output is copied into YOUR buffer. The
  *      only owned objects are the two handles, each with a matching destructor.
- *   3. One thread. Neither handle is synchronised. Game thread only.
+ *   3. No concurrent mutation. A handle may be used from any thread, and several threads may READ
+ *      the same handle at once, but no call may run at the same time as a call that MUTATES that
+ *      handle: tw_engine_ingest, tw_engine_forget and tw_engine_destroy for an engine, every
+ *      tw_config_* setter and tw_config_free for a config. Distinct handles are independent. The
+ *      simple way to honour it is the game thread only.
  *
  * Every call tolerates a null handle: a host whose init failed should degrade, not crash.
+ *
+ * An engine that absorbed a panic while updating its state (in tw_engine_ingest or
+ * tw_engine_forget) is POISONED: its state may be half-written, so from then on every call on it
+ * answers as on a NULL handle. Only tw_engine_destroy still does its job. Destroy it and create a
+ * new one.
  */
 
 #ifndef TW_THALWEG_H
@@ -67,6 +79,29 @@ typedef struct TwVerdict {
 } TwVerdict;
 
 /*
+ * The layout of TwVerdict IS the binary contract, so it is checked at compile time: if this header
+ * and the Rust struct stop agreeing, the host build fails here instead of reading every field after
+ * the change at the wrong offset. Needs C11 or C++11; older compilers simply skip the check.
+ */
+#if defined(__cplusplus) && __cplusplus >= 201103L
+#define TW_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define TW_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+#ifdef TW_STATIC_ASSERT
+TW_STATIC_ASSERT(sizeof(TwVerdict) == 48, "TwVerdict: la taille ne correspond plus a src/lib.rs");
+TW_STATIC_ASSERT(offsetof(TwVerdict, base) == 0, "TwVerdict.base a bouge");
+TW_STATIC_ASSERT(offsetof(TwVerdict, bonus) == 8, "TwVerdict.bonus a bouge");
+TW_STATIC_ASSERT(offsetof(TwVerdict, dampen) == 16, "TwVerdict.dampen a bouge");
+TW_STATIC_ASSERT(offsetof(TwVerdict, score) == 24, "TwVerdict.score a bouge");
+TW_STATIC_ASSERT(offsetof(TwVerdict, level) == 32, "TwVerdict.level a bouge");
+TW_STATIC_ASSERT(offsetof(TwVerdict, drift) == 33, "TwVerdict.drift a bouge");
+TW_STATIC_ASSERT(offsetof(TwVerdict, fired) == 36, "TwVerdict.fired a bouge");
+TW_STATIC_ASSERT(offsetof(TwVerdict, flags) == 40, "TwVerdict.flags a bouge");
+#undef TW_STATIC_ASSERT
+#endif
+
+/*
  * SELF TEST: builds a throwaway domain, pushes `ticks` of a rising signal, returns the score
  * reached. No handles, no pointers. THE FIRST CALL TO MAKE from a new host: a value > 0 means the
  * entire stack works inside this process - the link, the DSL, the smoothing, the fusion, the
@@ -97,7 +132,8 @@ int32_t tw_config_add_marker(TwConfig *cfg, const char *name);
 /*
  * Declares a SMOOTHED marker: the core keeps an exponential moving average with `alpha` and the
  * rules see the SMOOTHED value. `weight` is its share of the base score - pass 0.0 for a marker
- * that exists only for the rules to reason about. Returns its index, or -1.
+ * that exists only for the rules to reason about. Returns its index, or -1, which includes `alpha`
+ * outside (0, 1] and a `weight` that is NaN or infinite.
  *
  * Smoothing is what turns a jittery per-event signal into a STATE that an interval operator
  * (`during`, `overlapping`) can reason about. Impulses stay raw; levels and rates get smoothed.
@@ -108,10 +144,11 @@ int32_t tw_config_add_smoothed_marker(TwConfig *cfg, const char *name, double al
  * Points the Page-Hinkley drift detector at marker `index`. This is the single `drift_rising`
  * channel the rules can test. It detects a SUSTAINED CHANGE OF REGIME, which is a different
  * question from "is this value high" - that is what makes it worth having. Returns false if the
- * index is unknown.
+ * index is unknown or a parameter is out of range.
  *
  * `delta` is the tolerated slope, `lambda` the accumulated deviation that trips it. Lower lambda =
- * quicker and noisier.
+ * quicker and noisier. Both must be finite; `delta` >= 0 (0 is the detector with no slack) and
+ * `lambda` > 0.
  *
  * `restart_on_signal` decides what a declared change point does to the detector's own reference,
  * and it is the difference between drift being an EVENT and drift being a state:
@@ -130,14 +167,19 @@ bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double la
  */
 void tw_config_set_window(TwConfig *cfg, uint32_t ticks);
 
-/* Smoothing of the fused score itself: how fast the verdict may move. Default 0.25. */
-void tw_config_set_score_alpha(TwConfig *cfg, double alpha);
+/*
+ * Smoothing of the fused score itself: how fast the verdict may move. Default 0.25. Returns false,
+ * and keeps the previous value, if `alpha` is outside (0, 1]. (It used to return void; a host built
+ * against that older declaration keeps working and simply ignores the result.)
+ */
+bool tw_config_set_score_alpha(TwConfig *cfg, double alpha);
 
 /* --- running it ----------------------------------------------------------------------------- */
 
 /*
  * Compiles `rules_src` against `cfg` and returns a running engine, or NULL on failure with the
- * reason written into `err` (pass NULL to ignore it).
+ * reason written into `err` (pass NULL to ignore it). A non-NULL `err` with `err_cap` > 0 is
+ * always left NUL-terminated: the empty string on success.
  *
  * The usual failure is a pack naming a marker the config never declared - catch it at startup
  * rather than wondering during play why a rule never fires.
@@ -155,6 +197,10 @@ void tw_engine_destroy(TwEngine *handle);
  * marker at 0 for the rest of the session, and a marker pinned at 0 is a rule that never fires,
  * reported by nothing. The pack compiler already refuses a marker name it does not know; this is
  * the same contract enforced at the other end.
+ *
+ * A value that is NaN or infinite is REFUSED too (false, nothing changes): absorbed into a smoothed
+ * marker it would stay there for the rest of the session. `values` may be NULL only when `count` is
+ * 0, which is only valid for a config that declared no marker.
  *
  * `subject` is any string: one per patrol, per player, per account. The core keeps a separate
  * series and separate state for each, which is what lets one subject escalate while another stays
@@ -219,6 +265,10 @@ double tw_engine_marker(const TwEngine *handle, const char *subject, int32_t ind
 /*
  * Copies the PROVENANCE of this subject's last tick into `buf`, NUL-terminated: which rules fired,
  * on what evidence, at what instant. Returns bytes written excluding the NUL; 0 if none fired.
+ *
+ * A non-NULL `buf` with `cap` > 0 is ALWAYS left NUL-terminated, whatever happens: unknown subject,
+ * NULL handle or subject, poisoned engine all give the empty string. Output longer than `cap` - 1
+ * bytes is truncated (never inside a multi-byte character) and still terminated.
  *
  * This is the explainability crossing the ABI, and it is not decoration: without it the host sees a
  * number move and cannot say why, which is the thing Thalweg exists to avoid.
