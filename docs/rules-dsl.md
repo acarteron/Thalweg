@@ -239,6 +239,14 @@ already-computed scalars and their history - it never inspects a raw domain even
 no-CEP-over-raw-events principle holds. The `no` keyword stays unreserved (a marker named `no`
 parses as a predicate): it is read as the operator only when an event follows (`no becomes ...`).
 
+Nesting is bounded: an expression may nest at most 64 levels deep (`tw_core::dsl::parser::
+MAX_NESTING`), counting each `(` or `{`, each `no` prefix, each temporal operator of an infix chain
+(`a precedes b precedes c` is as deep as it is long) and the leaf itself. Past that, the parser
+returns a parse error ("expression nested too deeply"). Rule text is untrusted input - hosts hand
+it over at runtime, and the WASM build runs on a small stack - and parsing, resolving, evaluating
+and dropping a rule all recurse along its tree, so bounding the tree once, at parse time, bounds
+every one of them. No hand-written pack comes near the limit.
+
 ## AST (Rust, in `tw-core::dsl::ast`)
 
 Domain-agnostic; markers and groups are names, resolved later against the domain registry. The
@@ -356,6 +364,14 @@ snapshot; `becomes` compares the previous tick to the current; `precedes` / `ove
 `occurs` / `during` / `absent` locate the relevant instants across the window and apply any
 `Bound` (`absent` fires while the state holds and its event fired at no tick of the run). It
 touches only the marker values already in each snapshot, never a raw domain event.
+
+Nested operators ask the same question many times: `precedes`, `occurs` and `no .. during` walk
+back over the window evaluating their sub-event at each past tick, and `{ .. and .. }` scans every
+prefix. One evaluation therefore memoises each sub-event's firing per tick (and each
+duration-filtered state's value per tick), so a node is computed once per tick rather than once per
+question. The cost stays polynomial in the window (at worst nodes x window^2) instead of growing as
+window^depth, and the result is identical, since a sub-expression's value as-of a tick depends only
+on the snapshots up to that tick.
 
 ## Effect composition (defined order, per tick)
 

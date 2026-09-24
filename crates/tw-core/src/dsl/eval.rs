@@ -18,6 +18,9 @@
 //! `Flag` does not touch the score; it appears in [`Outcome::flags`].
 
 use super::ast::*;
+use core::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, DefaultHasher};
 
 /// One tick's already-computed marker values, plus the bits the windowed/drift/quantile
 /// predicates need. Built by the domain from its indicator vector and history.
@@ -325,26 +328,13 @@ pub fn eval_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx) -> bool {
 }
 
 /// Evaluates a Maloya event expression against `ctx` (over the snapshot window). "Fires at the
-/// current tick" (the last snapshot) - the operators derive from Allen's interval algebra.
+/// current tick" (the last snapshot) - the operators derive from Allen's interval algebra. An empty
+/// window fires nothing.
 pub fn eval_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
-    match e {
-        EventExpr::Becomes(state) => eval_becomes(state, ctx),
-        EventExpr::Occurs { event, state } => eval_occurs(event, state, ctx),
-        EventExpr::OccursState {
-            first,
-            second,
-            bound,
-        } => eval_occurs_state(first, second, *bound, ctx),
-        EventExpr::During { event, state } => eval_during(event, state, ctx),
-        EventExpr::Absent { event, state } => eval_absent(event, state, ctx),
-        EventExpr::Precedes { first, then, bound } => eval_precedes(first, then, *bound, ctx),
-        EventExpr::Overlapping {
-            first,
-            second,
-            bound,
-        } => eval_overlapping(first, second, *bound, ctx),
-        EventExpr::Or(items) => items.iter().any(|e| eval_event(e, ctx)),
-        EventExpr::And(items) => eval_and(items, ctx),
+    let w = ctx.window();
+    match w.len().checked_sub(1) {
+        Some(now) => Timeline::new(w, ctx).fires(e, now),
+        None => false,
     }
 }
 
@@ -586,68 +576,143 @@ impl EvalCtx for PrefixCtx<'_> {
     }
 }
 
-/// Evaluates a STATE as-of tick `t` of window `w` (see [`PrefixCtx`]): its level condition holds
-/// AND (if a duration filter is set) its current run satisfies the filter (`for at least t` = run
-/// length >= t; `less than t` = run length < t). Run length is measured from snapshot `seconds`.
-fn eval_state_at(s: &StateExpr<Resolved>, w: &[Snapshot], t: usize, parent: &dyn EvalCtx) -> bool {
-    if !eval_condition(&s.cond, &PrefixCtx { w, t, parent }) {
-        return false;
-    }
-    match s.duration {
-        None => true,
-        Some(Duration::AtLeast(secs)) => cond_run_secs(&s.cond, w, t, parent) >= secs as i64,
-        Some(Duration::LessThan(secs)) => cond_run_secs(&s.cond, w, t, parent) < secs as i64,
-    }
+/// One event evaluation's view of the window, with a memo of the sub-results worth keeping.
+///
+/// A sub-expression's value as-of tick `t` depends only on the sub-expression and `w[..=t]` (the
+/// root context is consulted only for the population quantiles and the score, which do not change
+/// within one evaluation). The operators re-ask the same questions many times over - `precedes`,
+/// `occurs` and `no .. during` walk back over the window, `{ .. and .. }` scans every prefix - so
+/// without the memo each level of nesting multiplied the work by the window length. With it, each
+/// (sub-event, tick) pair is computed once per evaluation, and the result is bit-identical to
+/// computing it afresh because it is the same pure function of the same inputs.
+///
+/// What is memoised is what can be asked twice at a cost: sub-events (not the root, asked once),
+/// and duration-filtered states (whose run walk is linear in the window). A plain state costs no
+/// more than a lookup would, so it is evaluated directly: a pack of plain `becomes` rules never
+/// touches the memo and pays nothing for it. The worst case is then O(nodes x window^2) - a memoised
+/// node may walk the window once - where it was window^depth.
+///
+/// Nodes are keyed by address, stable for the evaluation since the tree is borrowed. Events and
+/// states live in separate maps, as an event may sit at the same address as the state it holds.
+struct Timeline<'a> {
+    w: &'a [Snapshot],
+    root: &'a dyn EvalCtx,
+    events: RefCell<Memo>,
+    states: RefCell<Memo>,
 }
 
-/// The start index of the contiguous run of `cond` (the raw level, ignoring any duration filter)
-/// ending at tick `t`. Assumes `cond` holds at `t`.
-fn cond_run_start(
-    cond: &Condition<Resolved>,
-    w: &[Snapshot],
-    t: usize,
-    parent: &dyn EvalCtx,
-) -> usize {
-    let mut start = t;
-    while start > 0
-        && eval_condition(
-            cond,
+/// (node address, tick) -> value. The fixed-key hasher skips seeding a random state per
+/// evaluation; the keys are addresses, not attacker-chosen strings.
+type Memo = HashMap<(usize, usize), bool, BuildHasherDefault<DefaultHasher>>;
+
+/// Looks `key` up in `memo`, computing and recording it on a miss. The borrow is released before
+/// `compute` runs, since computing a node consults the memo for its children.
+fn memoised(memo: &RefCell<Memo>, key: (usize, usize), compute: impl FnOnce() -> bool) -> bool {
+    if let Some(&v) = memo.borrow().get(&key) {
+        return v;
+    }
+    let v = compute();
+    memo.borrow_mut().insert(key, v);
+    v
+}
+
+impl<'a> Timeline<'a> {
+    fn new(w: &'a [Snapshot], root: &'a dyn EvalCtx) -> Self {
+        Timeline {
+            w,
+            root,
+            events: RefCell::default(),
+            states: RefCell::default(),
+        }
+    }
+
+    /// Does sub-event `e` fire as-of tick `t` (with `w[t]` as "now")? Memoised.
+    fn event_at(&self, e: &EventExpr<Resolved>, t: usize) -> bool {
+        memoised(&self.events, (e as *const _ as usize, t), || {
+            self.fires(e, t)
+        })
+    }
+
+    /// Does event `e` fire as-of tick `t`, computed here (its sub-events go through the memo).
+    fn fires(&self, e: &EventExpr<Resolved>, t: usize) -> bool {
+        match e {
+            EventExpr::Becomes(state) => eval_becomes(state, self, t),
+            EventExpr::Occurs { event, state } => eval_occurs(event, state, self, t),
+            EventExpr::OccursState {
+                first,
+                second,
+                bound,
+            } => eval_occurs_state(first, second, *bound, self, t),
+            EventExpr::During { event, state } => eval_during(event, state, self, t),
+            EventExpr::Absent { event, state } => eval_absent(event, state, self, t),
+            EventExpr::Precedes { first, then, bound } => {
+                eval_precedes(first, then, *bound, self, t)
+            }
+            EventExpr::Overlapping {
+                first,
+                second,
+                bound,
+            } => eval_overlapping(first, second, *bound, self, t),
+            EventExpr::Or(items) => items.iter().any(|e| self.event_at(e, t)),
+            EventExpr::And(items) => eval_and(items, self, t),
+        }
+    }
+
+    /// Does the level condition `c` hold as-of tick `t` (see [`PrefixCtx`])?
+    fn cond_at(&self, c: &Condition<Resolved>, t: usize) -> bool {
+        eval_condition(
+            c,
             &PrefixCtx {
-                w,
-                t: start - 1,
-                parent,
+                w: self.w,
+                t,
+                parent: self.root,
             },
         )
-    {
-        start -= 1;
     }
-    start
-}
 
-/// The length in seconds of the contiguous run of `cond` (the raw level, ignoring any duration
-/// filter) ending at tick `t`: `seconds[t] - seconds[run_start]`. Assumes `cond` holds at `t`.
-fn cond_run_secs(
-    cond: &Condition<Resolved>,
-    w: &[Snapshot],
-    t: usize,
-    parent: &dyn EvalCtx,
-) -> i64 {
-    w[t].seconds - w[cond_run_start(cond, w, t, parent)].seconds
-}
-
-/// The start index of the contiguous run of state `s` (with its filter) ending at `t`. Assumes `s`
-/// holds at `t`.
-fn state_run_start(
-    s: &StateExpr<Resolved>,
-    w: &[Snapshot],
-    t: usize,
-    parent: &dyn EvalCtx,
-) -> usize {
-    let mut start = t;
-    while start > 0 && eval_state_at(s, w, start - 1, parent) {
-        start -= 1;
+    /// Does STATE `s` hold as-of tick `t`: its level condition holds AND (if a duration filter is
+    /// set) its current run satisfies the filter (`for at least t` = run length >= t; `less than t`
+    /// = run length < t). Run length is measured from snapshot `seconds`.
+    fn state_at(&self, s: &StateExpr<Resolved>, t: usize) -> bool {
+        let Some(filter) = s.duration else {
+            return self.cond_at(&s.cond, t);
+        };
+        memoised(&self.states, (s as *const _ as usize, t), || {
+            if !self.cond_at(&s.cond, t) {
+                return false;
+            }
+            match filter {
+                Duration::AtLeast(secs) => self.cond_run_secs(&s.cond, t) >= secs as i64,
+                Duration::LessThan(secs) => self.cond_run_secs(&s.cond, t) < secs as i64,
+            }
+        })
     }
-    start
+
+    /// The start index of the contiguous run of `cond` (the raw level, ignoring any duration
+    /// filter) ending at tick `t`. Assumes `cond` holds at `t`.
+    fn cond_run_start(&self, cond: &Condition<Resolved>, t: usize) -> usize {
+        let mut start = t;
+        while start > 0 && self.cond_at(cond, start - 1) {
+            start -= 1;
+        }
+        start
+    }
+
+    /// The length in seconds of the contiguous run of `cond` (the raw level, ignoring any duration
+    /// filter) ending at tick `t`: `seconds[t] - seconds[run_start]`. Assumes `cond` holds at `t`.
+    fn cond_run_secs(&self, cond: &Condition<Resolved>, t: usize) -> i64 {
+        self.w[t].seconds - self.w[self.cond_run_start(cond, t)].seconds
+    }
+
+    /// The start index of the contiguous run of state `s` (with its filter) ending at `t`. Assumes
+    /// `s` holds at `t`.
+    fn state_run_start(&self, s: &StateExpr<Resolved>, t: usize) -> usize {
+        let mut start = t;
+        while start > 0 && self.state_at(s, start - 1) {
+            start -= 1;
+        }
+        start
+    }
 }
 
 /// Does `dur_secs` satisfy an optional bound? `Within(t)` = `<= t`; `AtLeast(t)` = `>= t`.
@@ -659,22 +724,13 @@ fn bound_ok(bound: Option<Bound>, dur_secs: i64) -> bool {
     }
 }
 
-/// Evaluates an EVENT as-of tick `t` of window `w`: does it fire at that tick?
-fn eval_event_at(e: &EventExpr<Resolved>, w: &[Snapshot], t: usize, parent: &dyn EvalCtx) -> bool {
-    eval_event(e, &PrefixCtx { w, t, parent })
-}
-
 /// `becomes state`: the rising edge. True iff `state` holds at the current tick (the last snapshot)
 /// and did NOT hold at the previous tick. With a single snapshot (no predecessor) a holding `state`
 /// counts as an edge (undefined -> true). Empty window -> false. The window is most-recent-last, as
 /// the domain builds it (the current tick is its last entry, matching `eval_windowed`).
-fn eval_becomes(state: &StateExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
-    let holds_now = eval_state_at(state, w, now, ctx);
-    let holds_prev = now > 0 && eval_state_at(state, w, now - 1, ctx);
+fn eval_becomes(state: &StateExpr<Resolved>, tl: &Timeline, now: usize) -> bool {
+    let holds_now = tl.state_at(state, now);
+    let holds_prev = now > 0 && tl.state_at(state, now - 1);
     holds_now && !holds_prev
 }
 
@@ -684,21 +740,18 @@ fn eval_becomes(state: &StateExpr<Resolved>, ctx: &dyn EvalCtx) -> bool {
 fn eval_occurs(
     event: &EventExpr<Resolved>,
     state: &StateExpr<Resolved>,
-    ctx: &dyn EvalCtx,
+    tl: &Timeline,
+    now: usize,
 ) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
-    if !eval_state_at(state, w, now, ctx) || !eval_event_at(event, w, now, ctx) {
+    if !tl.state_at(state, now) || !tl.event_at(event, now) {
         return false;
     }
     // Walk back over the maximal run of `state` ending at `now`; if `event` already fired earlier
     // in that run, `now` is not the first occurrence.
     let mut i = now;
-    while i > 0 && eval_state_at(state, w, i - 1, ctx) {
+    while i > 0 && tl.state_at(state, i - 1) {
         i -= 1;
-        if eval_event_at(event, w, i, ctx) {
+        if tl.event_at(event, i) {
             return false;
         }
     }
@@ -710,13 +763,10 @@ fn eval_occurs(
 fn eval_during(
     event: &EventExpr<Resolved>,
     state: &StateExpr<Resolved>,
-    ctx: &dyn EvalCtx,
+    tl: &Timeline,
+    now: usize,
 ) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
-    eval_state_at(state, w, now, ctx) && eval_event_at(event, w, now, ctx)
+    tl.state_at(state, now) && tl.event_at(event, now)
 }
 
 /// `no event during state` (absence, the DUAL of `During`): fires while `state` holds (with its
@@ -732,19 +782,16 @@ fn eval_during(
 fn eval_absent(
     event: &EventExpr<Resolved>,
     state: &StateExpr<Resolved>,
-    ctx: &dyn EvalCtx,
+    tl: &Timeline,
+    now: usize,
 ) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
     // The (possibly duration-filtered) state gates whether we may fire at all.
-    if !eval_state_at(state, w, now, ctx) {
+    if !tl.state_at(state, now) {
         return false;
     }
     // Inspect the event over the whole raw run of the state's level, from its onset to now.
-    let start = cond_run_start(&state.cond, w, now, ctx);
-    !(start..=now).any(|i| eval_event_at(event, w, i, ctx))
+    let start = tl.cond_run_start(&state.cond, now);
+    !(start..=now).any(|i| tl.event_at(event, i))
 }
 
 /// `first occurs while second` with two STATES (`Occurs(s1, s2)`): the FIRST tick of the current
@@ -754,13 +801,11 @@ fn eval_occurs_state(
     first: &StateExpr<Resolved>,
     second: &StateExpr<Resolved>,
     bound: Option<Bound>,
-    ctx: &dyn EvalCtx,
+    tl: &Timeline,
+    now: usize,
 ) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
-    let both = |i: usize| eval_state_at(first, w, i, ctx) && eval_state_at(second, w, i, ctx);
+    let w = tl.w;
+    let both = |i: usize| tl.state_at(first, i) && tl.state_at(second, i);
     if !both(now) {
         return false;
     }
@@ -780,22 +825,20 @@ fn eval_overlapping(
     first: &StateExpr<Resolved>,
     second: &StateExpr<Resolved>,
     bound: Option<Bound>,
-    ctx: &dyn EvalCtx,
+    tl: &Timeline,
+    now: usize,
 ) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
+    let w = tl.w;
     // `first` just ended (held at now-1, not at now) and `second` holds now.
     if now == 0
-        || eval_state_at(first, w, now, ctx)
-        || !eval_state_at(first, w, now - 1, ctx)
-        || !eval_state_at(second, w, now, ctx)
+        || tl.state_at(first, now)
+        || !tl.state_at(first, now - 1)
+        || !tl.state_at(second, now)
     {
         return false;
     }
-    let t1 = state_run_start(first, w, now - 1, ctx); // first ran [t1, now-1]
-    let t2 = state_run_start(second, w, now, ctx); // second runs [t2, now]
+    let t1 = tl.state_run_start(first, now - 1); // first ran [t1, now-1]
+    let t2 = tl.state_run_start(second, now); // second runs [t2, now]
     // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
     if t2 <= t1 {
         return false;
@@ -810,20 +853,18 @@ fn eval_precedes(
     first: &EventExpr<Resolved>,
     then: &EventExpr<Resolved>,
     bound: Option<Bound>,
-    ctx: &dyn EvalCtx,
+    tl: &Timeline,
+    now: usize,
 ) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
-    if !eval_event_at(then, w, now, ctx) {
+    let w = tl.w;
+    if !tl.event_at(then, now) {
         return false;
     }
     let mut i = now;
     while i > 0 {
         i -= 1;
-        let f1 = eval_event_at(first, w, i, ctx);
-        let f2 = eval_event_at(then, w, i, ctx);
+        let f1 = tl.event_at(first, i);
+        let f2 = tl.event_at(then, i);
         if f1 || f2 {
             // Most recent earlier firing: it must be `first` for immediate precedence.
             return f1 && bound_ok(bound, w[now].seconds - w[i].seconds);
@@ -834,16 +875,8 @@ fn eval_precedes(
 
 /// `{ e1 and ... and en }` (`And`): fires the first tick at which every sub-event has fired at
 /// least once within the retained window.
-fn eval_and(items: &[EventExpr<Resolved>], ctx: &dyn EvalCtx) -> bool {
-    let w = ctx.window();
-    let Some(now) = w.len().checked_sub(1) else {
-        return false;
-    };
-    let all_fired_by = |upto: usize| {
-        items
-            .iter()
-            .all(|e| (0..=upto).any(|k| eval_event_at(e, w, k, ctx)))
-    };
+fn eval_and(items: &[EventExpr<Resolved>], tl: &Timeline, now: usize) -> bool {
+    let all_fired_by = |upto: usize| items.iter().all(|e| (0..=upto).any(|k| tl.event_at(e, k)));
     all_fired_by(now) && (now == 0 || !all_fired_by(now - 1))
 }
 
@@ -1545,5 +1578,75 @@ mod tests {
             .bonus,
             3.0
         );
+    }
+
+    /// A context that counts how often the evaluator reaches the root for a population quantile:
+    /// every evaluation of an `above population quantile` leaf does, so the count is the number of
+    /// leaf evaluations one `evaluate` performed, independent of the machine it runs on.
+    struct Counting {
+        window: Vec<Snapshot>,
+        calls: core::cell::Cell<u64>,
+    }
+    impl EvalCtx for Counting {
+        fn marker(&self, idx: usize) -> f64 {
+            self.window.last().map_or(0.0, |s| s.markers[idx])
+        }
+        fn quantile(&self, _idx: usize, _q: f64) -> f64 {
+            self.calls.set(self.calls.get() + 1);
+            f64::INFINITY
+        }
+        fn window(&self) -> &[Snapshot] {
+            &self.window
+        }
+    }
+
+    fn leaf_evaluations(p: &CompiledPack, ticks: usize) -> u64 {
+        let ctx = Counting {
+            window: (0..ticks)
+                .map(|i| snap_s(i as i64, 0.9, 0.9, 0.0))
+                .collect(),
+            calls: core::cell::Cell::new(0),
+        };
+        p.evaluate(&ctx);
+        ctx.calls.get()
+    }
+
+    /// Nested temporal operators re-evaluated each sub-event at every past tick from scratch, so a
+    /// few levels of `{ .. and .. }` cost window^depth for ONE tick (1 s at 200 ticks, 10 min at 1000). With the
+    /// per-evaluation memo each (sub-expression, tick) pair is computed once: doubling the window
+    /// must no more than roughly double the work, and the absolute count stays small.
+    #[test]
+    fn nested_temporal_operators_evaluate_in_polynomial_time() {
+        let leaf = "becomes c above population quantile 0.5";
+        let mut e = leaf.to_string();
+        for _ in 0..4 {
+            e = format!("{{ {e} and {leaf} }}");
+        }
+        let p = pack(&format!(
+            "rule r:\n when {e}\n then add 1 points\n because \"x\"\n"
+        ));
+        let at_100 = leaf_evaluations(&p, 100);
+        let at_200 = leaf_evaluations(&p, 200);
+        assert!(at_200 <= 3 * at_100, "{at_100} -> {at_200}");
+        // 5 leaves, each read at most at every tick of the window.
+        assert!(at_200 <= 2 * 5 * 200, "{at_200}");
+    }
+
+    /// The same shape under `no .. during`, which walks back over the state run and evaluates its
+    /// event at every tick of it: without the memo each of those re-ran the whole `and` from scratch.
+    #[test]
+    fn absence_over_nested_events_does_not_compound() {
+        let leaf = "becomes c above population quantile 0.5";
+        let mut e = leaf.to_string();
+        for _ in 0..3 {
+            e = format!("{{ {e} and {leaf} }}");
+        }
+        let p = pack(&format!(
+            "rule r:\n when no {e} during b high\n then add 1 points\n because \"x\"\n"
+        ));
+        let at_100 = leaf_evaluations(&p, 100);
+        let at_200 = leaf_evaluations(&p, 200);
+        assert!(at_200 <= 3 * at_100, "{at_100} -> {at_200}");
+        assert!(at_200 <= 2 * 4 * 200, "{at_200}");
     }
 }

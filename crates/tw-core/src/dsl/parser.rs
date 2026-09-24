@@ -31,9 +31,17 @@ pub fn parse(src: &str) -> Result<Program<Parsed>, ParseError> {
         toks,
         pos: 0,
         timebase: Timebase::default(),
+        depth: 0,
     };
     p.program()
 }
+
+/// How deep an expression may nest: every bracket (`(` / `{`), every `no` prefix, every temporal
+/// infix of a chain and every leaf counts one level. Rule text is untrusted (hosts hand it over at
+/// runtime, WASM runs it on a ~1 MB stack), and parsing, resolving, evaluating and dropping the tree
+/// all recurse along it, so the bound is enforced here, once, for all of them. 64 is far beyond
+/// anything written by hand and keeps the worst recursion a few hundred frames deep.
+pub const MAX_NESTING: usize = 64;
 
 struct Parser {
     toks: Vec<Token>,
@@ -42,6 +50,9 @@ struct Parser {
     /// parser rather than read back from the program because the scaling happens at the two places
     /// a duration is read, and both are far from the top-level loop.
     timebase: Timebase,
+    /// The current nesting level (see [`MAX_NESTING`]), raised by [`Parser::nested`] and by each
+    /// operator of a temporal infix chain.
+    depth: usize,
 }
 
 /// A human time unit an author may write a duration in. Parser-only: it is lowered to axis units
@@ -184,6 +195,31 @@ impl Parser {
             Some(Tok::Str(s)) => Ok(s),
             _ => self.err("expected a quoted string"),
         }
+    }
+
+    /// Enters one nesting level, refusing past [`MAX_NESTING`].
+    fn enter(&mut self) -> Result<(), ParseError> {
+        if self.depth >= MAX_NESTING {
+            return self.err(format!(
+                "expression nested too deeply (more than {MAX_NESTING} levels)"
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Runs one recursive production one nesting level down, restoring the level whether `f`
+    /// succeeds or fails (a backtracking caller must not inherit a failed attempt's depth). Every
+    /// recursion cycle of the grammar passes through [`Parser::operand_primary`] or
+    /// [`Parser::atom`], which is where this wraps.
+    fn nested<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        self.enter()?;
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     // ---- top level ----------------------------------------------------------------------
@@ -479,8 +515,23 @@ impl Parser {
     /// The temporal infix loop (left-associative), seeded with an already-parsed left operand. The
     /// sorts constrain each operator: `precedes` (event, event), `during` (event, state),
     /// `overlapping` (state, state), `occurs while` (event-or-state, state).
-    fn operand_infix(&mut self, mut lhs: Operand) -> Result<Operand, ParseError> {
+    ///
+    /// The loop does not recurse, but each operator wraps `lhs` one level deeper in the tree, so it
+    /// counts as a nesting level until the chain ends: a long chain is as deep as a long bracket.
+    /// The level is restored on every exit, errors included, so a caller that backtracks over a
+    /// failed attempt resumes at the depth it started from.
+    fn operand_infix(&mut self, lhs: Operand) -> Result<Operand, ParseError> {
+        let outer = self.depth;
+        let r = self.operand_infix_chain(lhs);
+        self.depth = outer;
+        r
+    }
+
+    fn operand_infix_chain(&mut self, mut lhs: Operand) -> Result<Operand, ParseError> {
         loop {
+            if self.at_temporal_infix() {
+                self.enter()?;
+            }
             if self.eat_word("precedes") {
                 let bound = self.bound("by")?; // `within t` | `by t`
                 let first = self.as_event(lhs)?;
@@ -536,6 +587,10 @@ impl Parser {
     /// `{ or / and }` event group, a `becomes <state>` event, or a bare state (level condition +
     /// optional duration filter).
     fn operand_primary(&mut self) -> Result<Operand, ParseError> {
+        self.nested(Self::operand_primary_inner)
+    }
+
+    fn operand_primary_inner(&mut self) -> Result<Operand, ParseError> {
         if self.at_absence() {
             self.pos += 1; // `no`
             let inner = self.operand_primary()?;
@@ -775,6 +830,10 @@ impl Parser {
     }
 
     fn atom(&mut self) -> Result<Condition<Parsed>, ParseError> {
+        self.nested(Self::atom_inner)
+    }
+
+    fn atom_inner(&mut self) -> Result<Condition<Parsed>, ParseError> {
         if self.peek() == Some(&Tok::LParen) {
             self.pos += 1;
             let c = self.condition()?;
@@ -1374,5 +1433,100 @@ mod tests {
         assert!(e.msg.contains("comparator"), "{}", e.msg);
         // The missing comparator is detected at the next token (`then`, on line 3).
         assert_eq!(e.line, 3);
+    }
+
+    /// Rule text is untrusted (it reaches the core from hosts and from WASM), so nesting that would
+    /// recurse past the stack must come back as a ParseError, not abort the process. Each shape
+    /// below exercises a different recursive entry: `(` in a level condition, `(` around an event
+    /// operand, `{ .. }` groups, the `no` prefix, and a left-deep chain of temporal infixes.
+    #[test]
+    fn deep_nesting_is_a_parse_error_not_a_stack_overflow() {
+        let rule = |when: String| {
+            format!("rule r:\n  when {when}\n  then add 1 points\n  because \"x\"\n")
+        };
+        let n = 20_000;
+        let cases = [
+            format!("{}a high{}", "(".repeat(n), ")".repeat(n)),
+            format!("{}becomes a high{}", "(".repeat(n), ")".repeat(n)),
+            format!("{}becomes a high{}", "{ ".repeat(n), " }".repeat(n)),
+            format!(
+                "{}becomes a high{}",
+                "no (".repeat(n),
+                ") during b high".repeat(n)
+            ),
+            format!("becomes a high{}", " precedes becomes a high".repeat(n)),
+        ];
+        for when in cases {
+            let e = parse(&rule(when)).unwrap_err();
+            assert!(e.msg.contains("nested too deeply"), "{}", e.msg);
+        }
+    }
+
+    /// The limit is generous for anything a person writes: nesting right up to it still parses.
+    #[test]
+    fn nesting_up_to_the_limit_parses() {
+        let rule = |when: String| {
+            format!("rule r:\n  when {when}\n  then add 1 points\n  because \"x\"\n")
+        };
+        // A level condition: each `(` is one level, the predicate inside is the last.
+        let n = MAX_NESTING - 1;
+        parse(&rule(format!("{}a high{}", "(".repeat(n), ")".repeat(n)))).unwrap();
+        let n = MAX_NESTING;
+        let e = parse(&rule(format!("{}a high{}", "(".repeat(n), ")".repeat(n)))).unwrap_err();
+        assert!(e.msg.contains("nested too deeply"), "{}", e.msg);
+        // The event shapes, well inside the limit.
+        let n = MAX_NESTING / 2;
+        parse(&rule(format!(
+            "{}becomes a high{}",
+            "{ ".repeat(n),
+            " }".repeat(n)
+        )))
+        .unwrap();
+        parse(&rule(format!(
+            "becomes a high{}",
+            " precedes becomes a high".repeat(n)
+        )))
+        .unwrap();
+        let n = MAX_NESTING / 4; // `no (` is two levels
+        parse(&rule(format!(
+            "{}becomes a high{}",
+            "no (".repeat(n),
+            ") during b high".repeat(n)
+        )))
+        .unwrap();
+    }
+
+    /// A failed sub-parse leaves the nesting level where it found it, so a caller that rewinds and
+    /// tries another reading gets the full budget back rather than a leaked one.
+    #[test]
+    fn a_failed_sub_parse_restores_the_nesting_level() {
+        let parser = |src: &str| Parser {
+            toks: lex(src).unwrap(),
+            pos: 0,
+            timebase: Timebase::default(),
+            depth: 0,
+        };
+        // Fails deep inside brackets (missing comparator), and inside an infix chain (sort error).
+        for src in [
+            "((((a",
+            "{ { becomes a high precedes b high } }",
+            "becomes a high precedes b high",
+        ] {
+            let mut p = parser(src);
+            assert!(p.operand().is_err(), "{src}");
+            assert_eq!(p.depth, 0, "{src}");
+        }
+        // A failed attempt followed by more nesting: as an event operand the bracket is one level
+        // too deep, as a level condition it fits exactly. Rewinding after each failure must give
+        // the condition its whole budget back, however many attempts failed before it.
+        let n = MAX_NESTING - 1;
+        let mut p = parser(&format!("{}a high{}", "(".repeat(n), ")".repeat(n)));
+        for _ in 0..=MAX_NESTING {
+            p.pos = 0;
+            assert!(p.operand().is_err());
+            p.pos = 0;
+            p.condition().unwrap();
+        }
+        assert_eq!(p.depth, 0);
     }
 }
