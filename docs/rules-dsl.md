@@ -431,7 +431,16 @@ just `rule R fired`.
 
 - Every marker and group name resolves to an index against the domain's indicator registry.
   An unknown name is a COMPILE ERROR, not a silent miss.
-- A channel's weights must sum to 1.0 (validate, error otherwise).
+- A channel's weights must sum to 1.0 (validate, error otherwise), and a channel may weight a
+  given marker only once (`weights { a 0.5, a 0.5 }` is an error, not a sum of 1.0).
+- Rule ids are unique, and so are channel and group names: provenance names a rule by its id and
+  an alert names a channel by its id, so a duplicate would make either ambiguous.
+- `bonus cap`, `alert` and `timebase` may each be declared at most once (a parse error, pointing at
+  the second declaration), rather than the last one silently winning.
+- `score >= N` and `score above population quantile Q` are valid only in a channel's `actionable`
+  condition. In a rule they are a compile error: a rule has no score to read, and the `EvalCtx`
+  default of 0 would make `score >= 0` always fire.
+- An error raised inside a rule, channel or group names it: `in rule 'r': unknown marker 'zz'`.
 - `hours`/`minutes`/`seconds`/`milliseconds` lower to `Seconds` (timebase units); a value that is
   not a whole number of those units, or that overflows them, is an error.
 
@@ -533,6 +542,10 @@ proven-equivalent alongside it):
   NOT claimed equal to the runtime two-channel drift/exposure split: the exposure channel's
   absolute terms (avg stake vs a money reference) are not yet exposed as registry markers, so the
   `exposure` channel in `gambling.rules` is a forward-looking sketch over relative markers.
+  `compile` does not evaluate channels or the alert; rather than dropping them in silence it lists
+  them in `CompiledPack::warnings` (`CompileWarning::ChannelNotEvaluated(id)`,
+  `CompileWarning::AlertNotEvaluated`), so a host that authors a channel can see it has no effect
+  yet. A warning, not an error, because the reference packs carry these sketches.
 - Population-quantile evaluation reads `EvalCtx::quantile`, which defaults to no table; a real
   calibrated table is still offline/future work.
 
