@@ -13,6 +13,9 @@ use std::collections::VecDeque;
 use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
 use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
 
+/// Calendar days of per-day features kept. The history holds ONE entry per calendar day (days
+/// without any event are padded in as zero-activity days, see `Domain::ingest`), so every window
+/// the indicators read by position is a window of calendar days.
 const HISTORY_CAP: usize = 180;
 
 /// Recent per-day indicator snapshots kept for the DSL's windowed rules (`... sustained over N
@@ -143,7 +146,8 @@ pub struct GamblingState {
     /// First day EITHER channel reached actionable (the combined alert: drift OR exposure).
     pub first_alert_day: Option<i64>,
     /// Consecutive active days the exposure band has been at/above actionable (for the sustained
-    /// alert). Reset to 0 on any active day below the band.
+    /// alert). Reset to 0 on any day below the band and on any day without play (an explicit
+    /// zero day or a missing one alike: a gap breaks consecutiveness).
     exposure_run: u32,
     /// Recent per-day indicator snapshots, for the DSL's windowed rules. Only populated when the
     /// domain is DSL-driven; the hand-written path does not use it.
@@ -469,7 +473,7 @@ impl Gambling {
         // so a single crossing should not flag it (that would be noise, and would re-introduce
         // the false alarms on heavy controls). The band must hold for EXPOSURE_SUSTAIN consecutive
         // active days. The per-day `exposure_level` (for display / message) stays instantaneous.
-        if exposure_level >= 2 {
+        if exposure_level >= 2 && feat.stake > 0.0 {
             st.exposure_run += 1;
         } else {
             st.exposure_run = 0;
@@ -532,6 +536,18 @@ impl Domain for Gambling {
         match st.cur_day {
             Some(d) if day > d => {
                 out = Some(self.close_and_assess(st));
+                // Every window the indicators read (7/14/21/28-day, the baselines, the DSL's
+                // `over the last N days`) is taken by position over one entry per closed day, so
+                // the days this account had NO event are closed here as zero-activity days: the
+                // history, EMA, drift detector and DSL snapshots then advance exactly as if the
+                // feed had emitted an explicit empty day. Their assessments are not emitted (none
+                // was before). Bounded by HISTORY_CAP: an absence that long has already zeroed
+                // every window, so padding further would only burn time on untrusted timestamps.
+                let gap = (day - d - 1).min(HISTORY_CAP as i64);
+                for missing in d + 1..=d + gap {
+                    self.start_day(st, missing);
+                    self.close_and_assess(st);
+                }
                 self.start_day(st, day);
             }
             None => self.start_day(st, day),
@@ -687,5 +703,122 @@ mod tests {
             st.first_exposure_day.is_some(),
             "three consecutive actionable-exposure days must raise the sustained alert"
         );
+    }
+
+    fn day_activity(d: i64, stake: f64, loss: f64, bets: u32, deposits: u32) -> PlayerEvent {
+        use crate::money::Money;
+        PlayerEvent {
+            account: "u".into(),
+            ts: d * SECONDS_PER_DAY,
+            product: None,
+            kind: EventKind::DailyActivity {
+                stake: Money::from_units(stake),
+                loss: Money::from_units(loss),
+                bets,
+                deposits,
+                products: if stake > 0.0 { 2 } else { 0 },
+            },
+        }
+    }
+
+    /// Feeds `events` through a fresh state, returning every emitted assessment and the state.
+    fn run(dom: &Gambling, events: &[PlayerEvent]) -> (Vec<Assessment>, GamblingState) {
+        let mut st = GamblingState::default();
+        let mut out: Vec<Assessment> = events
+            .iter()
+            .filter_map(|e| dom.ingest(&mut st, e))
+            .collect();
+        out.extend(dom.flush(&mut st));
+        (out, st)
+    }
+
+    #[test]
+    fn sparse_weekly_player_is_not_a_frequent_player() {
+        // One bet day a week for 30 weeks, and nothing in between (a real feed carries no event
+        // on a day without play). Two active days in any two-week window: Frequency must read
+        // that, not "14 of the last 14 history entries were active".
+        let events: Vec<PlayerEvent> = (0..30)
+            .map(|w| day_activity(1 + 7 * w, 20.0, 10.0, 3, 0))
+            .collect();
+        let (out, _) = run(&Gambling::new(), &events);
+        let last = out.last().unwrap();
+        let freq = last
+            .contributions
+            .iter()
+            .find(|c| c.indicator == Indicator::Frequency)
+            .unwrap()
+            .value;
+        assert_eq!(
+            freq, 0.0,
+            "a once-a-week player is not frequent, got {freq}"
+        );
+    }
+
+    #[test]
+    fn sparse_feed_scores_like_its_densified_twin() {
+        // An escalating player with irregular gaps between play days. The sparse feed emits only
+        // the play days; its twin emits an explicit all-zero DailyActivity on every other day, as
+        // the synthetic generator does. The day-close pipeline must not tell them apart: every
+        // play day scores identically on both paths (hand-written and DSL-driven).
+        let mut sparse = Vec::new();
+        let mut dense = Vec::new();
+        let mut day = 1;
+        for i in 0..40_i64 {
+            let t = i as f64 / 39.0;
+            let (stake, loss) = (10.0 + 90.0 * t * t, (8.0 + 80.0 * t) * (1.0 + 0.3 * t));
+            let ev = day_activity(day, stake, loss, 2 + i as u32 / 4, (i % 3 == 0) as u32);
+            sparse.push(ev.clone());
+            dense.push(ev);
+            let gap = [1, 3, 2, 6, 1, 4][i as usize % 6];
+            for z in 1..gap {
+                dense.push(day_activity(day + z, 0.0, 0.0, 0, 0));
+            }
+            day += gap;
+        }
+        let dsl =
+            Gambling::from_dsl_str(GamblingConfig::default(), crate::rules::DSL_SOURCE).unwrap();
+        for dom in [Gambling::new(), dsl] {
+            let (a, sa) = run(&dom, &sparse);
+            let (b, sb) = run(&dom, &dense);
+            let b: Vec<&Assessment> = b
+                .iter()
+                .filter(|x| a.iter().any(|y| y.day == x.day))
+                .collect();
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b) {
+                assert_eq!(x.day, y.day);
+                assert_eq!(x.score, y.score, "score on day {}", x.day);
+                assert_eq!(x.exposure, y.exposure, "exposure on day {}", x.day);
+                assert_eq!(x.drift_day, y.drift_day, "drift on day {}", x.day);
+                let vx: Vec<f64> = x.contributions.iter().map(|c| c.value).collect();
+                let vy: Vec<f64> = y.contributions.iter().map(|c| c.value).collect();
+                assert_eq!(vx, vy, "indicator values on day {}", x.day);
+            }
+            assert!(
+                a.iter().any(|x| x.score > 20.0),
+                "the feed must exercise the scoring"
+            );
+            assert_eq!(sa.first_flag_day, sb.first_flag_day);
+            assert_eq!(sa.first_exposure_day, sb.first_exposure_day);
+            assert_eq!(sa.first_alert_day, sb.first_alert_day);
+        }
+    }
+
+    #[test]
+    fn exposure_run_breaks_on_a_missing_day() {
+        // The heavy player of `exposure_alert_is_sustained`, but with day 3 missing from the feed:
+        // days 1, 2, 4, 5 are four actionable days, never three in a row.
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        let heavy = |d| day_activity(d, 2000.0, 200.0, 40, 0);
+        for d in [1, 2, 4, 5, 6] {
+            dom.ingest(&mut st, &heavy(d));
+        }
+        assert_eq!(
+            st.first_exposure_day, None,
+            "a missing day breaks the consecutive run"
+        );
+        dom.ingest(&mut st, &heavy(7)); // closes day 6: days 4, 5, 6 in a row
+        assert_eq!(st.first_exposure_day, Some(6));
     }
 }
