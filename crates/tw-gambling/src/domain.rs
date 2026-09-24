@@ -138,7 +138,7 @@ pub struct GamblingState {
     /// lifted" event). Surfaced on every later [`Assessment`] (`self_excluded`), which also
     /// switches the player-facing message to the self-excluded one: scoring is unchanged.
     pub self_excluded: bool,
-    /// Ground-truth intervention day (for backtests), set by an `RgIntervention` event.
+    /// Ground-truth intervention day (for backtests): the earliest `RgIntervention` event.
     pub intervention_day: Option<i64>,
     /// First day the account reached an actionable DRIFT level (unchanged meaning: the drift
     /// channel only). The exposure channel and the combined alert are tracked separately below.
@@ -381,8 +381,11 @@ impl Gambling {
                     st.acc.moderator += 1;
                 }
             }
+            // The label is the FIRST intervention: a later one must not push it back and
+            // inflate the lead. `min` keeps it right even if events arrive out of order.
             EventKind::RgIntervention { .. } => {
-                st.intervention_day = Some(ev.gaming_day(self.day_offset_secs))
+                let d = ev.gaming_day(self.day_offset_secs);
+                st.intervention_day = Some(st.intervention_day.map_or(d, |x| x.min(d)));
             }
             EventKind::SessionStart | EventKind::SessionEnd => {}
         }

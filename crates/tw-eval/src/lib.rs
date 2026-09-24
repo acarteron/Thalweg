@@ -5,6 +5,14 @@
 //! and median lead at the domain's actionable level, plus a score-threshold sweep to an
 //! operating point under a false-positive budget.
 //!
+//! Pre-label cutoff: a positive subject is scored only on what was known strictly BEFORE its
+//! label (`time < label_time`). The label instant itself is excluded because the labelling
+//! event is folded into that same assessment (a gambling intervention lands with the
+//! self-exclusion that feeds the moderation indicator, on the same day), so keeping it would
+//! let the label leak into the score. A positive that only reaches the actionable level at or
+//! after its label is a miss (FN), reported separately by [`Report::late_detections`].
+//! Negatives have no label and keep their whole series.
+//!
 //! The two traits below are what the harness needs from ANY domain. They live here (a
 //! surface), not in the core: the core keeps `Assessment` and `State` opaque. Each domain
 //! implements them on its own `Assessment` / `State` (see `tw_gambling::eval`,
@@ -53,14 +61,29 @@ impl Subject {
     fn is_positive(&self) -> bool {
         self.label_time.is_some()
     }
-    fn peak_score(&self) -> f64 {
-        self.series.iter().map(|&(_, s)| s).fold(0.0, f64::max)
+    /// Whether something observed at `time` may be used to score this subject: always for a
+    /// negative, only strictly before the label for a positive (the pre-label cutoff).
+    fn before_label(&self, time: i64) -> bool {
+        self.label_time.is_none_or(|l| time < l)
     }
-    fn peak_exposure(&self) -> f64 {
-        self.exposure_series
+    /// Whether the subject reached the actionable level in time: a flag counts only if it
+    /// lands before the label (see [`Subject::before_label`]).
+    fn flagged_in_time(&self, flag: Option<i64>) -> bool {
+        flag.is_some_and(|f| self.before_label(f))
+    }
+    /// Peak of `series` over the points usable under the pre-label cutoff.
+    fn peak_of(&self, series: &[(i64, f64)]) -> f64 {
+        series
             .iter()
+            .filter(|&&(ts, _)| self.before_label(ts))
             .map(|&(_, s)| s)
             .fold(0.0, f64::max)
+    }
+    fn peak_score(&self) -> f64 {
+        self.peak_of(&self.series)
+    }
+    fn peak_exposure(&self) -> f64 {
+        self.peak_of(&self.exposure_series)
     }
     /// The combined-alert peak: the stronger channel's peak (drift vs exposure).
     fn peak_combined(&self) -> f64 {
@@ -68,12 +91,13 @@ impl Subject {
     }
     /// Flagged on the combined alert iff either channel reached its actionable level.
     fn combined_flagged(&self) -> bool {
-        self.first_flag_time.is_some() || self.exposure_flag_time.is_some()
+        self.flagged_in_time(self.first_flag_time) || self.flagged_in_time(self.exposure_flag_time)
     }
-    /// First time the score reaches `t` (the flag time at threshold `t`).
+    /// First time the score reaches `t` (the flag time at threshold `t`), before the label.
     fn first_cross(&self, t: f64) -> Option<i64> {
         self.series
             .iter()
+            .filter(|&&(ts, _)| self.before_label(ts))
             .find(|&&(_, s)| s >= t)
             .map(|&(ts, _)| ts)
     }
@@ -141,10 +165,22 @@ impl Report {
             .collect()
     }
 
+    /// Positives that reached the actionable level only at or after their label: too late to
+    /// act on, so counted as FN by [`Report::default_confusion`], but worth reporting apart
+    /// from the positives that never flagged at all.
+    pub fn late_detections(&self) -> usize {
+        self.subjects
+            .iter()
+            .filter(|s| s.is_positive() && s.first_flag_time.is_some())
+            .filter(|s| !s.flagged_in_time(s.first_flag_time))
+            .count()
+    }
+
     /// Threshold-free ROC AUC over subjects, ranking each by its peak score (positives vs
     /// negatives). This is the metric the gambling-detection literature reports (AUROC), so
     /// it makes this harness comparable to published models on the same data. Ties take the
     /// average rank (the Mann-Whitney U identity). `None` unless both classes are present.
+    /// A positive's peak only covers its pre-label points.
     pub fn roc_auc(&self) -> Option<f64> {
         let points: Vec<(f64, bool)> = self
             .subjects
@@ -155,11 +191,11 @@ impl Report {
     }
 
     /// Confusion at the domain's actionable level (a subject is "flagged" iff it reached
-    /// `first_flag_time`).
+    /// `first_flag_time`, and for a positive only if that was before its label).
     pub fn default_confusion(&self) -> Confusion {
         let mut c = Confusion::default();
         for s in &self.subjects {
-            match (s.is_positive(), s.first_flag_time.is_some()) {
+            match (s.is_positive(), s.flagged_in_time(s.first_flag_time)) {
                 (true, true) => c.tp += 1,
                 (false, true) => c.fp += 1,
                 (true, false) => c.fn_ += 1,
@@ -170,11 +206,12 @@ impl Report {
     }
 
     /// Confusion at the actionable level on the EXPOSURE channel alone (flagged iff the subject
-    /// reached `exposure_flag_time`). All-`None` for single-channel domains.
+    /// reached `exposure_flag_time`, before the label for a positive). All-`None` for
+    /// single-channel domains.
     pub fn exposure_confusion(&self) -> Confusion {
         let mut c = Confusion::default();
         for s in &self.subjects {
-            match (s.is_positive(), s.exposure_flag_time.is_some()) {
+            match (s.is_positive(), s.flagged_in_time(s.exposure_flag_time)) {
                 (true, true) => c.tp += 1,
                 (false, true) => c.fp += 1,
                 (true, false) => c.fn_ += 1,
@@ -220,13 +257,14 @@ impl Report {
         )
     }
 
-    /// Median lead (label time - first flag time) over subjects flagged before/at their
-    /// label, at the domain's actionable level. Negative leads (flagged after the incident)
-    /// are kept: they signal a late detection.
+    /// Median lead (label time - first flag time) over the positives flagged strictly before
+    /// their label (the TPs), at the domain's actionable level. Every lead is therefore
+    /// positive; late flags are counted by [`Report::late_detections`] instead.
     pub fn default_median_lead(&self) -> Option<f64> {
         let leads: Vec<i64> = self
             .subjects
             .iter()
+            .filter(|s| s.flagged_in_time(s.first_flag_time))
             .filter_map(|s| match (s.label_time, s.first_flag_time) {
                 (Some(l), Some(f)) => Some(l - f),
                 _ => None,
@@ -320,15 +358,16 @@ impl Report {
 /// Threshold-free ROC AUC over `(score, is_positive)` points (the Mann-Whitney U identity;
 /// ties take the average rank). `None` unless both classes are present. Used both by
 /// [`Report::roc_auc`] (one point per subject) and by the temporal holdout (one point per
-/// scored subject prefix).
+/// scored subject prefix). Non-finite scores (NaN, infinities) carry no usable rank and are
+/// ignored, so they can neither panic the sort nor split a tie group.
 pub fn auc_over(points: &[(f64, bool)]) -> Option<f64> {
-    let pos = points.iter().filter(|&&(_, p)| p).count();
-    let neg = points.len() - pos;
+    let mut scored: Vec<(f64, bool)> = points.iter().copied().filter(|p| p.0.is_finite()).collect();
+    let pos = scored.iter().filter(|&&(_, p)| p).count();
+    let neg = scored.len() - pos;
     if pos == 0 || neg == 0 {
         return None;
     }
-    let mut scored = points.to_vec();
-    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut rank_sum_pos = 0.0;
     let mut i = 0;
     while i < scored.len() {
@@ -501,6 +540,10 @@ pub fn print_metrics(title: &str, report: &Report, unit: &str, scale: f64) {
             );
         }
     }
+    let late = report.late_detections();
+    if late > 0 {
+        println!("  late detections (flagged at/after the label, counted as FN): {late}");
+    }
     if let Some(l) = report.default_median_lead() {
         println!("  median lead: {:.1} {}", l * scale, unit);
     }
@@ -522,7 +565,20 @@ pub fn print_metrics(title: &str, report: &Report, unit: &str, scale: f64) {
                 }
             );
         }
-        None => println!("operating-point sweep needs both positive and negative subjects."),
+        None => println!("{}", no_operating_point_reason(report, 0.05)),
+    }
+}
+
+/// Why [`Report::operating_point`] returned `None`: either a class is missing, or no
+/// threshold on the sweep keeps FPR within the budget.
+fn no_operating_point_reason(report: &Report, fpr_budget: f64) -> String {
+    if report.positives() == 0 || report.negatives() == 0 {
+        "operating-point sweep needs both positive and negative subjects.".to_string()
+    } else {
+        format!(
+            "no score threshold keeps FPR <= {:.0}%: no operating point.",
+            fpr_budget * 100.0
+        )
     }
 }
 
@@ -706,5 +762,79 @@ mod tests {
         // Combined: p1 (drift) + p2 (exposure) caught, p3 missed, control n1 a false alarm.
         let comb = r.combined_confusion();
         assert_eq!((comb.tp, comb.fp, comb.fn_), (2, 1, 1));
+    }
+
+    #[test]
+    fn a_flag_after_the_label_is_a_late_detection_not_a_tp() {
+        // p1 flags at 90, before its label at 100: a TP with lead 10. p_late only crosses after
+        // its label (at 110, peak 95); before the label it peaks at 10, below the control n1.
+        let r = Report {
+            subjects: vec![
+                subj("p1", Some(100), Some(90), &[(90, 80.0)]),
+                subj("p_late", Some(100), Some(110), &[(50, 10.0), (110, 95.0)]),
+                subj("n1", None, None, &[(0, 40.0)]),
+            ],
+        };
+        let c = r.default_confusion();
+        assert_eq!((c.tp, c.fp, c.fn_, c.tn), (1, 0, 1, 1));
+        assert_eq!(r.late_detections(), 1);
+        assert_eq!(r.default_median_lead(), Some(10.0));
+        // The post-label peak must not rank p_late above n1: one of two pairs is won.
+        assert_eq!(r.roc_auc(), Some(0.5));
+        // Nor may the threshold sweep flag it: at FPR 0 (t = 41) only p1 is caught.
+        let op = r.operating_point(0.0).expect("both classes present");
+        assert!((op.confusion.recall() - 0.5).abs() < 1e-9);
+        assert_eq!(op.median_lead, Some(10.0));
+    }
+
+    #[test]
+    fn the_label_instant_itself_is_excluded() {
+        // The labelling event is folded into the assessment at the label time (the gambling
+        // self-exclusion on the intervention day), so that point must not count.
+        let mut p = subj("p", Some(83), Some(83), &[(80, 20.0), (83, 90.0)]);
+        p.exposure_flag_time = Some(83);
+        p.exposure_series = vec![(80, 5.0), (83, 70.0)];
+        let r = Report {
+            subjects: vec![p, subj("n1", None, None, &[(0, 30.0)])],
+        };
+        assert_eq!(r.default_confusion().tp, 0);
+        assert_eq!(r.exposure_confusion().tp, 0);
+        assert_eq!(r.combined_confusion().tp, 0);
+        assert_eq!(r.late_detections(), 1);
+        assert_eq!(r.roc_auc(), Some(0.0));
+        assert_eq!(r.roc_auc_combined(), Some(0.0));
+    }
+
+    #[test]
+    fn auc_over_ignores_non_finite_scores() {
+        let pts = [
+            (f64::NAN, true),
+            (80.0, true),
+            (f64::NAN, false),
+            (20.0, false),
+            (f64::INFINITY, false),
+            (f64::NAN, true),
+        ];
+        assert_eq!(auc_over(&pts), Some(1.0));
+        // Only NaN left for one class -> undefined, not a panic.
+        assert_eq!(auc_over(&[(f64::NAN, true), (10.0, false)]), None);
+    }
+
+    #[test]
+    fn no_operating_point_reason_names_the_budget_when_both_classes_exist() {
+        // The control peaks at 100, so every threshold on the sweep flags it: FPR is 1.
+        let r = Report {
+            subjects: vec![
+                subj("p1", Some(10), Some(5), &[(5, 60.0)]),
+                subj("n1", None, None, &[(0, 100.0)]),
+            ],
+        };
+        assert!(r.operating_point(0.05).is_none());
+        let msg = no_operating_point_reason(&r, 0.05);
+        assert!(msg.contains("FPR <= 5%"), "{msg}");
+        let one_class = Report {
+            subjects: vec![subj("p1", Some(10), Some(5), &[(5, 60.0)])],
+        };
+        assert!(no_operating_point_reason(&one_class, 0.05).contains("both positive and negative"));
     }
 }
