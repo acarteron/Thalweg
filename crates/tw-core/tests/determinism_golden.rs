@@ -13,9 +13,7 @@
 
 #[path = "../benches/bench_gen.rs"]
 mod bench_gen;
-
-use std::fs;
-use std::path::PathBuf;
+mod golden;
 
 use bench_gen::{Dist, RuleKind, compile, digest_of, gen_stream, run_stream, stream_bits};
 
@@ -129,30 +127,17 @@ fn serialize(digests: &[(String, u64)]) -> String {
     s
 }
 
-fn reference_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/reference_digests.txt")
-}
-
 /// The opt == ref gate: every matrix config's full replay must reproduce a committed reference
 /// digest bit for bit (scores, flags, fired rules AND their provenance - see `Fingerprint`). This
-/// is what every optimisation (O1..O7) must pass. Bootstraps the file on first run. If a divergence
-/// is INTENTIONAL (behaviour legitimately changed), delete the file, re-run to regenerate, commit.
+/// is what every optimisation (O1..O7) must pass. A missing or divergent reference FAILS (the gate
+/// never bootstraps itself). If a divergence is INTENTIONAL (behaviour legitimately changed),
+/// re-run with `TW_BLESS=1` to rewrite the file, review the diff, commit it.
 #[test]
 fn evaluation_matches_reference_digest() {
     let cur = serialize(&current_digests());
-    let path = reference_path();
-    match fs::read_to_string(&path) {
-        Ok(reference) => assert_eq!(
-            cur.trim(),
-            reference.trim(),
-            "evaluation diverged from the reference digest ({}). If intentional, delete it and \
-             re-run to regenerate.",
-            path.display()
-        ),
-        Err(_) => {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, &cur).unwrap();
-            eprintln!("wrote initial reference digest to {}", path.display());
-        }
-    }
+    golden::check_or_bless(
+        &golden::testdata("reference_digests.txt"),
+        &cur,
+        "DSL evaluation digest",
+    );
 }
