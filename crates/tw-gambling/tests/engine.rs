@@ -197,3 +197,86 @@ fn advance_to_closes_the_last_day_of_an_account_that_went_quiet() {
     assert!(engine.flush("t").is_none(), "already closed");
     assert!(engine.advance_to("t", 9 * SECONDS_PER_DAY).is_none());
 }
+
+#[test]
+fn newcomer_day_one_loss_is_not_actionable() {
+    use tw_gambling::{GamblingConfig, Indicator};
+
+    // A brand-new account whose first day is a 10 EUR loss with three deposits and one declined
+    // reload. With no baseline, Losses has no norm to be "above": it must stay 0 and must not
+    // fire `acute_loss`, under either profile. (Before the gate it read 1.0 and flagged day 1.)
+    for cfg in [GamblingConfig::anj(), GamblingConfig::behavioural()] {
+        let mut engine = Engine::new(Gambling::from_config(cfg));
+        engine.ingest(daily(1, 10.0, 10.0, 3, 3, 1));
+        engine.ingest(PlayerEvent {
+            account: "t".to_string(),
+            ts: SECONDS_PER_DAY + 3600,
+            product: None,
+            kind: EventKind::DepositDeclined {
+                amount: Money::from_units(20.0),
+            },
+        });
+        let a = engine.flush("t").expect("day 1 assessed");
+        let losses = a
+            .contributions
+            .iter()
+            .find(|c| c.indicator == Indicator::Losses)
+            .map(|c| c.value)
+            .unwrap_or(0.0);
+        assert_eq!(losses, 0.0, "no baseline -> Losses stays 0");
+        assert!(
+            a.triggers.iter().all(|t| t.id != "acute_loss"),
+            "acute_loss must not fire on a newcomer"
+        );
+        assert!(
+            a.level < 2,
+            "day one must not be actionable, score {}",
+            a.score
+        );
+        assert!(
+            engine.state("t").and_then(|s| s.first_flag_day).is_none(),
+            "a newcomer must not be flagged on day one"
+        );
+    }
+}
+
+#[test]
+fn newcomer_loss_ramp_is_not_read_as_drift() {
+    use tw_gambling::Indicator;
+
+    // Three days of 0 -> 10 -> 20 EUR losses: two differences, not a trend. Drift must stay 0
+    // until a baseline has formed (it read a saturated 1.0 here before the gate).
+    let mut engine = Engine::new(Gambling::new());
+    engine.ingest(daily(1, 5.0, 0.0, 2, 0, 1));
+    engine.ingest(daily(2, 15.0, 10.0, 3, 0, 1));
+    engine.ingest(daily(3, 25.0, 20.0, 3, 0, 1));
+    let a = engine.flush("t").expect("day 3 assessed");
+    let drift = a
+        .contributions
+        .iter()
+        .find(|c| c.indicator == Indicator::Drift)
+        .map(|c| c.value)
+        .unwrap_or(0.0);
+    assert_eq!(drift, 0.0, "no baseline -> Drift stays 0");
+}
+
+#[test]
+fn established_player_loss_spike_still_fires_acute_loss() {
+    use tw_gambling::GamblingConfig;
+
+    // Three weeks of steady small losses form the baseline; then a sharp loss spike. The gate
+    // only waits for a norm to exist, so a spike above that norm must still fire.
+    for cfg in [GamblingConfig::anj(), GamblingConfig::behavioural()] {
+        let mut engine = Engine::new(Gambling::from_config(cfg));
+        for day in 1..=21 {
+            engine.ingest(daily(day, 10.0, 5.0, 3, 0, 1));
+        }
+        engine.ingest(daily(22, 60.0, 60.0, 3, 3, 1));
+        let a = engine.flush("t").expect("spike day assessed");
+        assert!(
+            a.triggers.iter().any(|t| t.id == "acute_loss"),
+            "a loss spike above an established norm must fire acute_loss, got {:?}",
+            a.triggers
+        );
+    }
+}

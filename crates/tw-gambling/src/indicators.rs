@@ -7,11 +7,15 @@ use crate::features::DailyFeatures;
 use std::collections::VecDeque;
 use tw_core::stats::{clamp01, last_k, mean, slope, std_dev};
 
-/// Calendar days of prior history an account needs before the baseline-relative indicators
-/// (Intensity, Variability) and the gated level indicators (Frequency, MultiProduct) are
-/// allowed to fire. Below this the per-player norm has not formed, so a heavy- or irregular-
-/// from-the-start player would otherwise trip them on day one (a level signal masquerading as
-/// a drift). Drift and Losses already require history. Deposits is NOT baseline-relative yet
+/// Calendar days of prior history an account needs before the history-relative indicators
+/// (Losses, Intensity, Variability, Drift) and the gated level indicators (Frequency,
+/// MultiProduct) are allowed to fire. Below this the per-player norm has not formed, so a
+/// heavy- or irregular-from-the-start player would otherwise trip them on day one (a level
+/// signal masquerading as a drift): with an empty baseline the Losses z-score reads any 6 EUR
+/// loss as a saturated spike, and the Drift regression reads two points as a trend. The
+/// absolute acute signals (Deposits, DeclinedDeposit, Moderator) stay ungated: a deposit
+/// chase, a declined reload or a self-exclusion means the same on day one as on day ninety,
+/// and absolute loss MAGNITUDE is the exposure channel's job. Deposits is NOT baseline-relative yet
 /// (a standalone count) and stays ungated: it is inert on the deposit-less bwin data, but on a
 /// real deposit-carrying source a chronic big depositor would saturate it as a false trajectory
 /// marker, so it needs the same baseline-relative treatment as Intensity/Variability before such
@@ -167,14 +171,18 @@ pub fn compute(h: &VecDeque<DailyFeatures>) -> IndicatorVector {
     let baseline: Vec<&DailyFeatures> = (start..n - 1).filter_map(|i| h.get(i)).collect();
     let established = baseline.len() >= MIN_BASELINE;
 
-    // Losses: today's net loss as a z-score against the account's own recent baseline.
-    let loss_base: Vec<f64> = baseline.iter().map(|d| d.loss).collect();
-    let m_loss = mean(&loss_base);
-    let s_loss = std_dev(&loss_base, m_loss).max(2.0);
-    v.set(
-        Indicator::Losses,
-        clamp01((cur.loss - m_loss) / (3.0 * s_loss)),
-    );
+    // Losses: today's net loss as a z-score against the account's own recent baseline. 0 before
+    // the baseline forms, like Intensity: against an empty baseline (mean 0, std floor 2) any
+    // first-day loss of 6 EUR or more would saturate it and fire `acute_loss` on a newcomer.
+    let losses = if established {
+        let loss_base: Vec<f64> = baseline.iter().map(|d| d.loss).collect();
+        let m_loss = mean(&loss_base);
+        let s_loss = std_dev(&loss_base, m_loss).max(2.0);
+        clamp01((cur.loss - m_loss) / (3.0 * s_loss))
+    } else {
+        0.0
+    };
+    v.set(Indicator::Losses, losses);
 
     let dep7: Vec<f64> = last_k(h, 7).iter().map(|d| d.deposits as f64).collect();
     v.set(
@@ -246,8 +254,16 @@ pub fn compute(h: &VecDeque<DailyFeatures>) -> IndicatorVector {
     };
     v.set(Indicator::Intensity, intensity);
 
-    let loss21: Vec<f64> = last_k(h, 21).iter().map(|d| d.loss).collect();
-    v.set(Indicator::Drift, clamp01(slope(&loss21) / 3.0));
+    // Drift: the loss trend over the last 21 days. Gated like Losses: on a handful of points the
+    // regression slope is the day-to-day difference, so a 0 -> 10 -> 20 EUR start reads as a
+    // saturated "slow drift" on day three.
+    let drift = if established {
+        let loss21: Vec<f64> = last_k(h, 21).iter().map(|d| d.loss).collect();
+        clamp01(slope(&loss21) / 3.0)
+    } else {
+        0.0
+    };
+    v.set(Indicator::Drift, drift);
 
     // Frequency and MultiProduct are level signals (a regular, broad player saturates them
     // regardless of any change), so they stay 0 until the baseline forms: they may not carry
