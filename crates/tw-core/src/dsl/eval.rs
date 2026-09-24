@@ -1649,4 +1649,48 @@ mod tests {
         assert!(at_200 <= 3 * at_100, "{at_100} -> {at_200}");
         assert!(at_200 <= 2 * 4 * 200, "{at_200}");
     }
+
+    /// A parenthesised event at the head of a trigger means the same as the bare event.
+    #[test]
+    fn a_leading_parenthesised_event_evaluates_like_the_bare_one() {
+        let p = pack(
+            "rule d:\n when (becomes a high) during b high\n then add 4 points\n because \"x\"\n",
+        );
+        // b holds, a edges now -> fires.
+        let ctx = win(vec![snap3(0.0, 0.9, 0.0), snap3(0.9, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 4.0);
+        // a edges but b does not hold -> no fire.
+        let ctx = win(vec![snap3(0.0, 0.0, 0.0), snap3(0.9, 0.0, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    /// Absences and parenthesised events are group members like any other, in any position.
+    #[test]
+    fn later_group_members_evaluate_as_events() {
+        let p = pack(
+            "rule g:\n when { becomes a high or no becomes b high during c high }\n then add 2 points\n because \"x\"\n",
+        );
+        // The first member: a edges now.
+        let ctx = win(vec![snap3(0.0, 0.9, 0.0), snap3(0.9, 0.0, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 2.0);
+        // The absence: c holds and b never edged in its run, a does not edge.
+        let ctx = win(vec![snap3(0.0, 0.0, 0.9), snap3(0.0, 0.0, 0.9)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 2.0);
+        // Neither: b edged inside the c-run and a does not edge.
+        let ctx = win(vec![
+            snap3(0.0, 0.0, 0.9),
+            snap3(0.0, 0.9, 0.9),
+            snap3(0.0, 0.0, 0.9),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+
+        let p = pack(
+            "rule g:\n when { becomes a high or (becomes b high) }\n then add 1 points\n because \"x\"\n",
+        );
+        // Only b edges: the parenthesised second member fires the group.
+        let ctx = win(vec![snap3(0.0, 0.0, 0.0), snap3(0.0, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 1.0);
+        let ctx = win(vec![snap3(0.0, 0.9, 0.0), snap3(0.0, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
 }
