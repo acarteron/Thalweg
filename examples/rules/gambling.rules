@@ -58,7 +58,7 @@ rule sustained_escalation:
   when intensity high sustained over 5 days
    and drift rising
   then add 8 points
-  because "Play intensity has stayed elevated for a week while losses trend up."
+  because "Play intensity has stayed elevated over five days while losses trend up."
 
 # Level-only corroboration gate (domain.rs LEVEL_ONLY_FACTOR). A day whose ONLY elevated
 # (>= 0.40) markers are static level markers, with NO trajectory marker elevated, is damped into

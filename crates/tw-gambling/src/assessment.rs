@@ -37,9 +37,19 @@ pub struct Assessment {
     /// path, which reports through `triggers` instead.
     pub dsl_fired: Vec<String>,
     pub drift_day: Option<i64>,
+    /// Whether the exposure band has held at/above actionable for the required run of consecutive
+    /// active days (the SUSTAINED exposure alert, the same condition behind `first_exposure_day`).
+    pub exposure_sustained: bool,
+    /// The account has self-excluded (on this day or earlier). Scores and levels are still
+    /// computed and reported; only the player-facing message changes (see `message`), so a host
+    /// can suppress prevention messaging while keeping the risk data.
+    pub self_excluded: bool,
+    /// The player-facing message: the drift level's message, or
+    /// [`crate::messages::SELF_EXCLUDED`] once the account has self-excluded.
     pub message: Message,
     /// The exposure channel's message, when the exposure level warrants one (None at level 0:
-    /// the drift channel's message already carries the never-an-all-clear baseline).
+    /// the drift channel's message already carries the never-an-all-clear baseline; None as
+    /// well once the account has self-excluded).
     pub exposure_message: Option<Message>,
 }
 
@@ -51,14 +61,23 @@ impl Assessment {
         c
     }
 
-    /// The combined ALERT score: the stronger of the two channels. The operational "did anything
-    /// fire" number, while `score` (drift) and `exposure` stay separately legible.
+    /// The stronger of the two channels' INSTANTANEOUS scores, for display. It does not apply the
+    /// exposure sustain requirement, so it is not the alert decision: use [`Self::alert_level`].
     pub fn alert_score(&self) -> f64 {
         self.score.max(self.exposure)
     }
 
-    /// The combined alert level: the higher band of the two channels.
+    /// The combined ALERT level, the operational "did anything fire" band. It is consistent with
+    /// `first_alert_day`: it reaches actionable (>= 2) exactly when the drift level does or the
+    /// exposure alert is SUSTAINED. A not-yet-sustained exposure band counts at most as "watch"
+    /// (1), since a single heavy day is not chronic exposure. `level` and `exposure_level` stay
+    /// the instantaneous per-channel bands.
     pub fn alert_level(&self) -> u8 {
-        self.level.max(self.exposure_level)
+        let exposure = if self.exposure_sustained {
+            self.exposure_level
+        } else {
+            self.exposure_level.min(1)
+        };
+        self.level.max(exposure)
     }
 }
