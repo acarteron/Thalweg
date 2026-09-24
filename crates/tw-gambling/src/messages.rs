@@ -20,7 +20,7 @@ const LEVELS: [Message; 4] = [
         help: None,
     },
     Message {
-        headline: "No worrying signal, a few variations to keep an eye on",
+        headline: "A few variations to keep an eye on at this stage",
         body: "The trajectory stays within the ordinary. This is a good time to check that your limits match what you intend to spend.",
         help: None,
     },
@@ -37,6 +37,14 @@ const LEVELS: [Message; 4] = [
         ),
     },
 ];
+
+/// The message shown once the account has self-excluded, in place of the level messages (which
+/// suggest limits and self-exclusion, moot at that point). Not an all-clear: it keeps the help line.
+pub const SELF_EXCLUDED: Message = Message {
+    headline: "Your self-exclusion is in place",
+    body: "Taking this step matters. If the urge to play comes back, support is available at any time.",
+    help: Some("You are not alone. Confidential, free help: Joueurs Info Service, 09 74 75 13 13."),
+};
 
 /// The message for a (drift) level (clamped to the available levels).
 pub fn message_for(level: u8) -> Message {
@@ -80,5 +88,23 @@ pub fn exposure_message_for(level: u8) -> Option<Message> {
         None
     } else {
         Some(EXPOSURE_LEVELS[(level as usize).min(3)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Never an all-clear: the low levels hedge ("at this stage") rather than deny any signal.
+    #[test]
+    fn low_level_headlines_are_hedged() {
+        for level in 0..=1 {
+            let h = message_for(level).headline;
+            assert!(h.ends_with("at this stage"), "level {level}: {h}");
+            assert!(
+                !h.starts_with("No "),
+                "level {level} reads as an all-clear: {h}"
+            );
+        }
     }
 }
