@@ -115,7 +115,7 @@ predicate  = marker comparator
            | "score above population quantile" number ;
 comparator = "high" | "strong" | "above" number ;
 effect     = "add" number "points" | "dampen by" number | "flag on" ident
-           | "set" ident "to" number ;               (* a named number for the host *)
+           | "set" ident "to" [ "-" ] number ;      (* a named number for the host *)
 
 (* ---- TEMPORAL layer (Maloya / Allen); operators are left-associative ---- *)
 state      = condition [ duration ] ;                 (* something that HOLDS over an interval *)
@@ -135,6 +135,24 @@ bound      = "within" span                            (* upper bound on the comp
            | "for" span ;                             (* overlapping / occurs: lower bound *)
 span       = number ( "seconds" | "minutes" | "hours" ) ;
 ```
+
+### Lexical rules
+
+- `number` is decimal digits with an optional fraction: `12`, `0.7`, `3.`. There is no exponent
+  (`1e5` is rejected with a message saying so) and no leading `.` (`.5` is not a number). A number
+  must end at a space or a symbol: `5points` and `0.7then` are errors, not a number followed by a
+  word. A literal too large to be finite (hundreds of digits) is rejected: `inf` would poison the
+  score (`dampen by inf` next to `dampen by 0` makes the dampen product NaN).
+- A number is non-negative everywhere except the value of `set .. to`, which takes an optional
+  leading `-` (`set wave_delay to -2`): a directive means whatever the host says, so an offset may
+  be negative. Points, dampen factors, counts, spans, thresholds and quantiles are magnitudes, and a
+  `-` there is a parse error rather than a silent sign flip.
+- `string` is `"` to the next `"` on the same line, taken verbatim: there are no escapes, so a
+  `because` text cannot contain a `"` or a line break.
+- `ident` is `[A-Za-z][A-Za-z0-9_-]*`. Keywords are not reserved.
+- `#` starts a comment to the end of the line. A line ends at `\n`, `\r\n` or a lone `\r`, so error
+  line numbers are right whatever editor wrote the pack. Non-ASCII text is fine in strings and
+  comments; anywhere else it is an error naming the actual character.
 
 `high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70. The two
 window forms parse to the same node; `sustained over N days` is gambling-friendly sugar for

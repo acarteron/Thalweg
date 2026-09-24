@@ -336,9 +336,17 @@ impl Parser {
         } else if self.eat_word("set") {
             let name = self.ident()?;
             self.expect_word("to")?;
+            // The one signed position: a directive's value means whatever the host says, so an
+            // offset or a delta may be negative. Every other number (points, dampen factor,
+            // counts, spans, thresholds) is a magnitude, and a `-` there stays a parse error.
+            let negative = self.peek() == Some(&Tok::Minus);
+            if negative {
+                self.pos += 1;
+            }
+            let value = self.number()?;
             Ok(Effect::Set {
                 name,
-                value: self.number()?,
+                value: if negative { -value } else { value },
             })
         } else {
             self.err(format!(
@@ -847,6 +855,50 @@ mod tests {
                 value: 12.0
             }
         );
+    }
+
+    /// A directive value may be negative; no other number may.
+    #[test]
+    fn set_accepts_a_negative_value_and_nothing_else_does() {
+        let prog = parse(
+            "rule pacing:\n  when convoy-intact strong\n  then set wave_delay to -2.5\n  because \"lull\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            prog.rules[0].then,
+            Effect::Set {
+                name: "wave_delay".to_string(),
+                value: -2.5
+            }
+        );
+        for bad in [
+            "rule r:\n when a above -0.5\n then add 1 points\n because \"x\"\n",
+            "rule r:\n when a high\n then add -5 points\n because \"x\"\n",
+            "rule r:\n when a high\n then dampen by -1\n because \"x\"\n",
+            "rule r:\n when a high over the last -3 events\n then add 1 points\n because \"x\"\n",
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.msg.contains("expected a number"), "{bad:?}: {err:?}");
+        }
+    }
+
+    /// Lexer rejections surface through `parse` with their line, whatever the line ending.
+    #[test]
+    fn lexer_errors_carry_the_line_for_crlf_and_cr_sources() {
+        for src in [
+            "rule r:\r\n when a above 0.7then add 1 points\r\n because \"x\"\r\n",
+            "rule r:\r when a above 0.7then add 1 points\r because \"x\"\r",
+        ] {
+            let err = parse(src).unwrap_err();
+            assert_eq!(err.line, 2, "{src:?}: {err:?}");
+            assert!(err.msg.contains("'0.7'"), "{err:?}");
+        }
+        let nines = "9".repeat(400);
+        let err = parse(&format!(
+            "rule r:\n when a high\n then dampen by {nines}\n because \"x\"\n"
+        ))
+        .unwrap_err();
+        assert!(err.msg.contains("out of range"), "{err:?}");
     }
 
     /// `at least once` flips the window's quantifier and nothing else.
