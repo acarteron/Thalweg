@@ -45,7 +45,7 @@ pub struct Program<N: Names> {
     pub timebase: Timebase,
     /// Marker NAMES by index, as the pack wrote them. Filled by the resolver (empty on a
     /// [`Parsed`] program, which still carries names inline). It exists so provenance can say
-    /// `rapid-losses >= 0.70` instead of `m3 >= 0.70`: resolution replaces names with indices, and
+    /// `rapid-losses >= 0.7` instead of `m3 >= 0.7`: resolution replaces names with indices, and
     /// without this table the explanation - the one output whose whole purpose is to be understood -
     /// would be the only place the reader has to decode indices by hand.
     ///
