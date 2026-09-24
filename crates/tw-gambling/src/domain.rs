@@ -134,6 +134,9 @@ pub struct GamblingState {
     pub history: VecDeque<DailyFeatures>,
     pub drift: PageHinkley,
     pub ema: Ema,
+    /// Set by a `SelfExclusion` event and never cleared (the canonical model has no "exclusion
+    /// lifted" event). Surfaced on every later [`Assessment`] (`self_excluded`), which also
+    /// switches the player-facing message to the self-excluded one: scoring is unchanged.
     pub self_excluded: bool,
     /// Ground-truth intervention day (for backtests), set by an `RgIntervention` event.
     pub intervention_day: Option<i64>,
@@ -184,6 +187,11 @@ pub struct GamblingConfig {
     /// `DailyActivity` that declares `withdrawals`, which is the safe reading for aggregates
     /// without a withdrawal column but stays blind to a never-withdrawn account.
     pub withdrawals_recorded: bool,
+    /// Seconds added to each event timestamp before it is bucketed into a gaming day (see
+    /// [`PlayerEvent::gaming_day`]): the operator's local UTC offset minus its gaming-day cutoff.
+    /// 0 (the default) buckets in plain UTC days, which splits a late-night European session at
+    /// UTC midnight and halves its per-day loss/deposit signal.
+    pub day_offset_secs: i64,
 }
 
 impl GamblingConfig {
@@ -215,6 +223,7 @@ impl GamblingConfig {
             weights: [0.15, 0.11, 0.10, 0.13, 0.09, 0.18, 0.05, 0.08, 0.06, 0.05],
             ema_alpha: 0.45,
             withdrawals_recorded: false,
+            day_offset_secs: 0,
         }
     }
 
@@ -236,6 +245,7 @@ impl GamblingConfig {
             weights: [0.30, 0.19, 0.06, 0.07, 0.06, 0.03, 0.03, 0.15, 0.06, 0.05],
             ema_alpha: 0.45,
             withdrawals_recorded: false,
+            day_offset_secs: 0,
         }
     }
 }
@@ -257,6 +267,7 @@ pub struct Gambling {
     weights: [f64; 10],
     ema_alpha: f64,
     withdrawals_recorded: bool,
+    day_offset_secs: i64,
 }
 
 impl Gambling {
@@ -271,6 +282,7 @@ impl Gambling {
             weights: cfg.weights,
             ema_alpha: cfg.ema_alpha,
             withdrawals_recorded: cfg.withdrawals_recorded,
+            day_offset_secs: cfg.day_offset_secs,
         }
     }
 
@@ -337,6 +349,11 @@ impl Gambling {
                 st.withdrawals_known = true;
             }
             EventKind::DepositDeclined { .. } => st.acc.declined_deposits += 1,
+            // A `DailyActivity` is a PARTIAL aggregate that adds to the day, like any other event:
+            // its counts and amounts sum with whatever was already folded (streamed events or
+            // another aggregate), and its product count is a lower bound (max). This makes the
+            // day independent of event order. A source must therefore not send both an aggregate
+            // and the individual events it summarises for the same day (that would double count).
             EventKind::DailyActivity {
                 stake,
                 loss,
@@ -345,15 +362,15 @@ impl Gambling {
                 withdrawals,
                 products,
             } => {
-                st.acc.stake = stake.as_units();
-                st.acc.loss = loss.as_units();
-                st.acc.bets = *bets;
-                st.acc.deposits = *deposits;
+                st.acc.stake += stake.as_units();
+                st.acc.loss += loss.as_units();
+                st.acc.bets += *bets;
+                st.acc.deposits += *deposits;
                 if let Some(w) = withdrawals {
-                    st.acc.withdrawals = *w;
+                    st.acc.withdrawals += *w;
                     st.withdrawals_known = true;
                 }
-                st.acc.products = *products;
+                st.acc.products = st.acc.products.max(*products);
             }
             EventKind::SelfExclusion => {
                 st.self_excluded = true;
@@ -364,7 +381,9 @@ impl Gambling {
                     st.acc.moderator += 1;
                 }
             }
-            EventKind::RgIntervention { .. } => st.intervention_day = Some(ev.day()),
+            EventKind::RgIntervention { .. } => {
+                st.intervention_day = Some(ev.gaming_day(self.day_offset_secs))
+            }
             EventKind::SessionStart | EventKind::SessionEnd => {}
         }
     }
@@ -537,8 +556,21 @@ impl Gambling {
             triggers,
             dsl_fired,
             drift_day,
-            message: messages::message_for(level),
-            exposure_message: messages::exposure_message_for(exposure_level),
+            exposure_sustained,
+            self_excluded: st.self_excluded,
+            // A self-excluded player gets the dedicated message instead of the level ones (which
+            // point to limits and self-exclusion, moot now) and no exposure nudge. Score, levels
+            // and contributions above are untouched: the risk read stays visible to the operator.
+            message: if st.self_excluded {
+                messages::SELF_EXCLUDED
+            } else {
+                messages::message_for(level)
+            },
+            exposure_message: if st.self_excluded {
+                None
+            } else {
+                messages::exposure_message_for(exposure_level)
+            },
         }
     }
 }
@@ -565,7 +597,7 @@ impl Domain for Gambling {
         if st.account.is_empty() {
             st.account = ev.account.clone();
         }
-        let day = ev.day();
+        let day = ev.gaming_day(self.day_offset_secs);
         let before_open = st.cur_day.is_some_and(|d| day < d);
         let already_closed = st.closed_through.is_some_and(|c| day <= c);
         if before_open || already_closed {
@@ -604,11 +636,13 @@ impl Domain for Gambling {
         }
     }
 
-    /// Closes the open day once the watermark `ts` falls on a later day. An account that stops
-    /// playing otherwise never has its last day assessed until end of stream.
+    /// Closes the open day once the watermark `ts` falls on a later gaming day (the same
+    /// `day_offset_secs` bucketing as [`Self::ingest`]). An account that stops playing otherwise
+    /// never has its last day assessed until end of stream.
     fn advance_to(&self, st: &mut GamblingState, ts: i64) -> Option<Assessment> {
+        let watermark_day = (ts + self.day_offset_secs).div_euclid(SECONDS_PER_DAY);
         match st.cur_day {
-            Some(d) if ts.div_euclid(SECONDS_PER_DAY) > d => Some(self.close_and_assess(st)),
+            Some(d) if watermark_day > d => Some(self.close_and_assess(st)),
             _ => None,
         }
     }
@@ -1151,5 +1185,240 @@ mod tests {
             ..GamblingConfig::default()
         };
         assert_eq!(imbalance_after(&evs), imbalance_with(cfg, &evs));
+    }
+
+    fn at(ts: i64, kind: EventKind) -> PlayerEvent {
+        PlayerEvent {
+            account: "u".into(),
+            ts,
+            product: None,
+            kind,
+        }
+    }
+
+    fn stake_bet(ts: i64, units: f64) -> PlayerEvent {
+        use crate::money::Money;
+        at(
+            ts,
+            EventKind::BetPlaced {
+                stake: Money::from_units(units),
+            },
+        )
+    }
+
+    #[test]
+    fn day_offset_keeps_a_late_night_session_on_one_gaming_day() {
+        use tw_core::Domain;
+
+        // 01:00-03:00 Paris summer time = 23:00-01:00 UTC, straddling UTC midnight of day 10.
+        let d = 10 * SECONDS_PER_DAY;
+        let session = [
+            stake_bet(d - 3600, 50.0),
+            stake_bet(d - 60, 50.0),
+            stake_bet(d + 3000, 50.0),
+        ];
+        let run = |offset: i64| {
+            let dom = Gambling::from_config(GamblingConfig {
+                day_offset_secs: offset,
+                ..GamblingConfig::default()
+            });
+            let mut st = GamblingState::default();
+            for ev in &session {
+                dom.ingest(&mut st, ev);
+            }
+            dom.flush(&mut st);
+            // Turnover, booked on placement (the loss waits for the settlement).
+            st.history.iter().map(|f| f.stake).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(0),
+            vec![100.0, 50.0],
+            "UTC bucketing splits the session"
+        );
+        assert_eq!(run(7200), vec![150.0], "a +2h offset keeps it on one day");
+
+        // The UTC helper is the zero-offset gaming day, and stays correct before the epoch.
+        assert_eq!(session[0].day(), 9);
+        assert_eq!(session[0].gaming_day(7200), 10);
+        assert_eq!(stake_bet(-1, 1.0).day(), -1);
+    }
+
+    #[test]
+    fn alert_level_matches_first_alert_day() {
+        use crate::money::Money;
+        use tw_core::Domain;
+
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        // Same heavy, broad player as `exposure_alert_is_sustained`: the INSTANTANEOUS exposure
+        // band is actionable from the first closed day, the sustained alert only on the third.
+        let mk = |d: i64| {
+            at(
+                d * SECONDS_PER_DAY,
+                EventKind::DailyActivity {
+                    stake: Money::from_units(2000.0),
+                    loss: Money::from_units(200.0),
+                    bets: 40,
+                    deposits: 0,
+                    withdrawals: None,
+                    products: 4,
+                },
+            )
+        };
+        dom.ingest(&mut st, &mk(1));
+        for d in 2..=5 {
+            let a = dom
+                .ingest(&mut st, &mk(d))
+                .expect("closes the previous day");
+            assert_eq!(
+                a.alert_level() >= 2,
+                st.first_alert_day.is_some(),
+                "alert_level and first_alert_day must agree on day {}",
+                a.day
+            );
+            if a.day == 1 {
+                assert!(a.exposure_level >= 2 && !a.exposure_sustained);
+                assert_eq!(
+                    a.alert_level(),
+                    1,
+                    "an unsustained exposure band is a watch"
+                );
+            }
+        }
+        assert_eq!(st.first_alert_day, Some(3));
+    }
+
+    #[test]
+    fn daily_activity_merge_is_order_independent() {
+        use crate::money::Money;
+        use tw_core::Domain;
+
+        let d = 4 * SECONDS_PER_DAY;
+        let agg = at(
+            d + 100,
+            EventKind::DailyActivity {
+                stake: Money::from_units(30.0),
+                loss: Money::from_units(12.0),
+                bets: 3,
+                deposits: 1,
+                withdrawals: None,
+                products: 2,
+            },
+        );
+        let streamed = [
+            stake_bet(d + 10, 20.0),
+            at(
+                d + 20,
+                EventKind::Deposit {
+                    amount: Money::from_units(50.0),
+                },
+            ),
+            at(
+                d + 30,
+                EventKind::Withdrawal {
+                    amount: Money::from_units(5.0),
+                },
+            ),
+        ];
+        let run = |agg_first: bool| {
+            let dom = Gambling::new();
+            let mut st = GamblingState::default();
+            let mut evs: Vec<&PlayerEvent> = streamed.iter().collect();
+            if agg_first {
+                evs.insert(0, &agg);
+            } else {
+                evs.push(&agg);
+            }
+            for ev in evs {
+                dom.ingest(&mut st, ev);
+            }
+            dom.flush(&mut st);
+            let f = st.history.back().unwrap().clone();
+            (
+                f.stake,
+                f.loss,
+                f.bets,
+                f.deposits,
+                f.withdrawals,
+                f.products,
+            )
+        };
+        assert_eq!(
+            run(true),
+            run(false),
+            "the day must not depend on event order"
+        );
+        // The streamed bet only adds turnover: its loss is realised at settlement, which this
+        // stream does not carry, so the day's loss is the aggregate's 12.
+        assert_eq!(run(false), (50.0, 12.0, 4, 2, 1, 2));
+    }
+
+    #[test]
+    fn self_exclusion_is_surfaced_and_switches_the_message() {
+        use tw_core::Domain;
+
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        dom.ingest(&mut st, &stake_bet(SECONDS_PER_DAY, 10.0));
+        let before = dom
+            .ingest(&mut st, &stake_bet(2 * SECONDS_PER_DAY, 10.0))
+            .unwrap();
+        assert!(!before.self_excluded);
+        assert_eq!(
+            before.message.headline,
+            messages::message_for(before.level).headline
+        );
+
+        dom.ingest(
+            &mut st,
+            &at(2 * SECONDS_PER_DAY + 60, EventKind::SelfExclusion),
+        );
+        let after = dom
+            .ingest(&mut st, &stake_bet(3 * SECONDS_PER_DAY, 10.0))
+            .unwrap();
+        assert!(after.self_excluded);
+        assert_eq!(after.message.headline, messages::SELF_EXCLUDED.headline);
+        assert!(after.exposure_message.is_none());
+        // The risk read is not hidden: the moderation signal still shows in the contributions.
+        let moderator = after
+            .contributions
+            .iter()
+            .find(|c| c.indicator == Indicator::Moderator)
+            .unwrap();
+        assert!(moderator.value > 0.0);
+        // Sticky: later days stay self-excluded.
+        assert!(dom.flush(&mut st).unwrap().self_excluded);
+    }
+
+    #[test]
+    fn the_watermark_uses_the_gaming_day_offset() {
+        // A +2h offset: 23:00 UTC is already 01:00 of the next gaming day, and 21:00 UTC is still
+        // the same one. The watermark must bucket like ingest does, or it would close a gaming
+        // day that is still in progress (or keep one open that has ended).
+        let dom = Gambling::from_config(GamblingConfig {
+            day_offset_secs: 2 * 3600,
+            ..GamblingConfig::default()
+        });
+        let mut st = dom.new_state();
+        let bet = PlayerEvent {
+            account: "u".into(),
+            ts: 10 * SECONDS_PER_DAY + 3600, // 01:00 UTC = 03:00 local, gaming day 10
+            product: None,
+            kind: EventKind::BetPlaced {
+                stake: crate::money::Money::from_units(5.0),
+            },
+        };
+        dom.ingest(&mut st, &bet);
+        assert!(
+            dom.advance_to(&mut st, 10 * SECONDS_PER_DAY + 21 * 3600)
+                .is_none(),
+            "21:00 UTC is still gaming day 10"
+        );
+        let closed = dom.advance_to(&mut st, 10 * SECONDS_PER_DAY + 23 * 3600);
+        assert_eq!(
+            closed.map(|a| a.day),
+            Some(10),
+            "23:00 UTC starts gaming day 11"
+        );
     }
 }

@@ -2,7 +2,8 @@
 //! sees it only through the [`tw_core::Event`] trait (`account` + `timestamp`).
 //!
 //! Events are timestamped to the second (`ts`). Bucketing into days is this domain's
-//! concern: `day()` derives the epoch-day from the timestamp.
+//! concern: `gaming_day()` derives the day index from the timestamp and the domain's configured
+//! day offset; `day()` is the plain UTC form (offset 0).
 
 use crate::money::Money;
 use tw_core::Event;
@@ -24,10 +25,18 @@ pub struct PlayerEvent {
 }
 
 impl PlayerEvent {
-    /// Day index (epoch-day), derived from the timestamp. A gambling-domain notion: the
-    /// core deals only in timestamps.
+    /// UTC day index (epoch-day), derived from the timestamp. A gambling-domain notion: the
+    /// core deals only in timestamps. Equivalent to `gaming_day(0)`.
     pub fn day(&self) -> i64 {
-        self.ts.div_euclid(SECONDS_PER_DAY)
+        self.gaming_day(0)
+    }
+
+    /// Gaming-day index: the timestamp shifted by `offset_secs` before being bucketed into days.
+    /// The offset is the operator's local UTC offset minus its gaming-day cutoff, so that a late
+    /// session is not split at UTC midnight (Paris summer, cutoff at local midnight: `+7200`; the
+    /// same with a 06:00 cutoff: `7200 - 21600`). `div_euclid` keeps pre-epoch days correct.
+    pub fn gaming_day(&self, offset_secs: i64) -> i64 {
+        (self.ts + offset_secs).div_euclid(SECONDS_PER_DAY)
     }
 }
 
