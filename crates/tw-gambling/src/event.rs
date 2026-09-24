@@ -42,16 +42,27 @@ impl Event for PlayerEvent {
 
 #[derive(Clone, Debug)]
 pub enum EventKind {
-    /// Bet placed: the stake is committed (rich real-time source).
+    /// Bet placed: the stake is committed (rich real-time source). Counts as turnover and
+    /// activity on the placement day; the bet's gain or loss is only realised at settlement.
     BetPlaced {
         stake: Money,
     },
-    /// Winning settlement of a bet: `payout` credited.
+    /// Winning settlement of a bet: `payout` credited against the settled `stake`. The net
+    /// result (`stake - payout`, negative for a winning bet) is booked on the settlement day.
     BetWon {
+        stake: Money,
         payout: Money,
     },
-    /// Losing settlement of a bet: the committed stake is lost, no payout.
-    BetLost,
+    /// Losing settlement of a bet: the settled `stake` is lost, no payout. Booked as a loss
+    /// on the settlement day.
+    BetLost {
+        stake: Money,
+    },
+    /// Void / cancelled bet: the `stake` is refunded, so it realises no loss. The stake stays
+    /// in the placement day's turnover (it was committed then).
+    BetVoid {
+        stake: Money,
+    },
     Deposit {
         amount: Money,
     },

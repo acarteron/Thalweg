@@ -319,16 +319,18 @@ impl Gambling {
         }
         match &ev.kind {
             EventKind::BetPlaced { stake } => {
+                // Turnover and activity belong to the placement day; no loss yet. Booking the
+                // stake as a loss here would split one bet's P&L across two days whenever it
+                // settles on a later day (and the placement day may already be closed by then).
                 st.acc.stake += stake.as_units();
-                // Committed stake counted as a loss; a winning settlement refunds it.
-                st.acc.loss += stake.as_units();
                 st.acc.bets += 1;
             }
-            EventKind::BetWon { payout } => {
-                // The payout reduces the day's net loss (can make it negative).
-                st.acc.loss -= payout.as_units();
+            EventKind::BetWon { stake, payout } => {
+                // Net result realised at settlement (negative for a winning bet).
+                st.acc.loss += stake.as_units() - payout.as_units();
             }
-            EventKind::BetLost => {} // the stake was already counted at placement
+            EventKind::BetLost { stake } => st.acc.loss += stake.as_units(),
+            EventKind::BetVoid { .. } => {} // stake refunded: no realised loss
             EventKind::Deposit { .. } => st.acc.deposits += 1,
             EventKind::Withdrawal { .. } => {
                 st.acc.withdrawals += 1;
@@ -615,6 +617,122 @@ impl Domain for Gambling {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bet(ts: i64, kind: EventKind) -> PlayerEvent {
+        PlayerEvent {
+            account: "u".into(),
+            ts,
+            product: None,
+            kind,
+        }
+    }
+
+    fn eur(v: f64) -> crate::money::Money {
+        crate::money::Money::from_units(v)
+    }
+
+    #[test]
+    fn bet_settled_next_day_realises_its_net_on_the_settlement_day() {
+        use tw_core::Domain;
+
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        // Two weeks of small same-day losing bets: a flat loss baseline of 10 a day.
+        for d in 1..=14 {
+            let t = d * SECONDS_PER_DAY + 12 * 3600;
+            dom.ingest(&mut st, &bet(t, EventKind::BetPlaced { stake: eur(10.0) }));
+            dom.ingest(
+                &mut st,
+                &bet(t + 60, EventKind::BetLost { stake: eur(10.0) }),
+            );
+        }
+        // Day 15, 23:00: an accumulator of 500 is placed; it wins 1500 on day 16 at 10:00.
+        let n = 15 * SECONDS_PER_DAY;
+        dom.ingest(
+            &mut st,
+            &bet(n + 23 * 3600, EventKind::BetPlaced { stake: eur(500.0) }),
+        );
+        let day_n = dom
+            .ingest(
+                &mut st,
+                &bet(
+                    n + SECONDS_PER_DAY + 10 * 3600,
+                    EventKind::BetWon {
+                        stake: eur(500.0),
+                        payout: eur(1500.0),
+                    },
+                ),
+            )
+            .expect("the day-16 event closes day 15");
+        dom.flush(&mut st);
+
+        let h = &st.history;
+        let (placed, settled) = (&h[h.len() - 2], &h[h.len() - 1]);
+        // Placement day: turnover and activity, but no loss.
+        assert_eq!(placed.stake, 500.0);
+        assert_eq!(placed.bets, 1);
+        assert_eq!(placed.loss, 0.0);
+        // Settlement day: exactly the bet's true net (500 staked, 1500 paid out).
+        assert_eq!(settled.loss, -1000.0);
+        // And no spurious acute-loss spike on the placement day.
+        let losses = day_n
+            .contributions
+            .iter()
+            .find(|c| c.indicator == Indicator::Losses)
+            .unwrap();
+        assert_eq!(losses.value, 0.0, "no loss spike on the placement day");
+    }
+
+    #[test]
+    fn voided_bet_realises_no_loss() {
+        use tw_core::Domain;
+
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        let t = SECONDS_PER_DAY;
+        dom.ingest(&mut st, &bet(t, EventKind::BetPlaced { stake: eur(50.0) }));
+        dom.ingest(
+            &mut st,
+            &bet(t + 60, EventKind::BetVoid { stake: eur(50.0) }),
+        );
+        dom.flush(&mut st);
+        assert_eq!(st.history[0].loss, 0.0);
+        assert_eq!(st.history[0].stake, 50.0);
+        assert_eq!(st.history[0].bets, 1);
+    }
+
+    #[test]
+    fn same_day_place_and_settle_nets_as_before() {
+        use tw_core::Domain;
+
+        let dom = Gambling::new();
+        let mut st = GamblingState::default();
+        let t = SECONDS_PER_DAY;
+        dom.ingest(&mut st, &bet(t, EventKind::BetPlaced { stake: eur(20.0) }));
+        dom.ingest(
+            &mut st,
+            &bet(t + 1, EventKind::BetPlaced { stake: eur(30.0) }),
+        );
+        dom.ingest(
+            &mut st,
+            &bet(
+                t + 2,
+                EventKind::BetWon {
+                    stake: eur(20.0),
+                    payout: eur(35.0),
+                },
+            ),
+        );
+        dom.ingest(
+            &mut st,
+            &bet(t + 3, EventKind::BetLost { stake: eur(30.0) }),
+        );
+        dom.flush(&mut st);
+        // stake - payout over the day: 50 - 35.
+        assert_eq!(st.history[0].stake, 50.0);
+        assert_eq!(st.history[0].loss, 15.0);
+        assert_eq!(st.history[0].bets, 2);
+    }
 
     #[test]
     fn corroboration_damps_level_only_but_spares_trajectory() {

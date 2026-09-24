@@ -133,7 +133,8 @@ packs are in [examples/rules/](examples/rules/); the grammar and design are in
 
 The gambling domain (`tw-gambling`) defines `PlayerEvent { account, ts, product, kind }`,
 where `ts` is an epoch timestamp to the second and `kind` covers `BetPlaced`, `BetWon`,
-`BetLost`, `Deposit`, `Withdrawal`, `DailyActivity` (aggregate sources), `SessionStart/End`,
+`BetLost`, `BetVoid` (settlements carry the stake, so a bet's net is realised on the
+settlement day), `Deposit`, `Withdrawal`, `DailyActivity` (aggregate sources), `SessionStart/End`,
 `SelfExclusion`, and `RgIntervention` (backtest ground truth). The core only sees it
 through the `Event` trait (`account()` + `timestamp()`), blind to its shape. Bucketing the
 stream into days, and degrading gracefully with the richness of the source, are the
