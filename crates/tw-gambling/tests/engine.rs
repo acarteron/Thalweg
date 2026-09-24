@@ -130,3 +130,70 @@ fn intervention_day_is_recorded_in_aux() {
     engine.flush("t");
     assert_eq!(engine.state("t").and_then(|s| s.intervention_day), Some(5));
 }
+
+fn bet(ts: i64, stake: f64) -> PlayerEvent {
+    PlayerEvent {
+        account: "t".to_string(),
+        ts,
+        product: None,
+        kind: EventKind::BetPlaced {
+            stake: Money::from_units(stake),
+        },
+    }
+}
+
+#[test]
+fn a_late_event_is_dropped_and_counted_not_folded_into_the_open_day() {
+    let mut engine = Engine::new(Gambling::new());
+    engine.ingest(bet(2 * SECONDS_PER_DAY, 60.0));
+    // Arrives after day 2 opened, but belongs to day 1.
+    engine.ingest(bet(SECONDS_PER_DAY + 3600, 40.0));
+    let a = engine.flush("t").expect("day 2 is pending");
+    assert_eq!(a.day, 2);
+    let st = engine.state("t").unwrap();
+    assert_eq!(st.late_events, 1);
+    assert_eq!(st.history.len(), 1);
+    assert_eq!(
+        st.history[0].stake, 60.0,
+        "day 1's bet must not land in day 2"
+    );
+}
+
+#[test]
+fn flush_is_idempotent_and_a_closed_day_is_not_reopened() {
+    let mut engine = Engine::new(Gambling::new());
+    engine.ingest(bet(SECONDS_PER_DAY, 10.0));
+    assert!(engine.flush("t").is_some());
+    assert!(
+        engine.flush("t").is_none(),
+        "a second flush re-emits nothing"
+    );
+
+    // Same day after the flush: late, not a second day-1 bucket.
+    assert!(engine.ingest(bet(SECONDS_PER_DAY + 60, 10.0)).is_none());
+    assert!(engine.flush("t").is_none());
+    let st = engine.state("t").unwrap();
+    assert_eq!(st.history.len(), 1, "day 1 must be assessed once");
+    assert_eq!(st.late_events, 1);
+
+    // A later day still opens normally.
+    engine.ingest(bet(3 * SECONDS_PER_DAY, 10.0));
+    assert_eq!(engine.flush("t").map(|a| a.day), Some(3));
+}
+
+#[test]
+fn advance_to_closes_the_last_day_of_an_account_that_went_quiet() {
+    let mut engine = Engine::new(Gambling::new());
+    engine.ingest(bet(4 * SECONDS_PER_DAY, 10.0));
+    engine.ingest(bet(4 * SECONDS_PER_DAY + 7200, 10.0));
+    assert!(
+        engine.advance_to("t", 5 * SECONDS_PER_DAY - 1).is_none(),
+        "day 4 is not over yet"
+    );
+    let a = engine
+        .advance_to("t", 5 * SECONDS_PER_DAY)
+        .expect("the watermark passed day 4");
+    assert_eq!(a.day, 4);
+    assert!(engine.flush("t").is_none(), "already closed");
+    assert!(engine.advance_to("t", 9 * SECONDS_PER_DAY).is_none());
+}
