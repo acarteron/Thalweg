@@ -53,6 +53,11 @@ impl PageHinkley {
     ///
     /// The detector RE-BASELINES on each signal (see the module docs). Use [`Self::with_restart`]
     /// to opt out.
+    ///
+    /// # Panics
+    ///
+    /// If `delta` is not finite and `>= 0`, or `lambda` not finite and `> 0`: a negative slack
+    /// counts a flat series as drift, and a zero threshold fires on any noise.
     pub fn with_params(delta: f64, lambda: f64) -> Self {
         Self::with_restart(delta, lambda, true)
     }
@@ -60,7 +65,19 @@ impl PageHinkley {
     /// As [`Self::with_params`], plus the post-signal policy. `restart_on_signal` re-bases the
     /// running mean on the value that fired, so a declared change point is not rediscovered
     /// against a reference the new regime has already left behind.
+    ///
+    /// # Panics
+    ///
+    /// On the same parameter ranges as [`Self::with_params`].
     pub fn with_restart(delta: f64, lambda: f64, restart_on_signal: bool) -> Self {
+        assert!(
+            delta.is_finite() && delta >= 0.0,
+            "PageHinkley delta must be finite and >= 0, got {delta}"
+        );
+        assert!(
+            lambda.is_finite() && lambda > 0.0,
+            "PageHinkley lambda must be finite and > 0, got {lambda}"
+        );
         PageHinkley {
             delta,
             lambda,
@@ -74,7 +91,14 @@ impl PageHinkley {
     }
 
     /// Returns `true` if a change point (upward drift) is detected on this day.
+    ///
+    /// A non-finite `x` (NaN or an infinity) is IGNORED and returns `false`: it is not counted
+    /// in the running mean, which it would otherwise turn into NaN for good (and a NaN sum never
+    /// crosses `lambda` again, so the detector would go silent forever).
     pub fn update(&mut self, x: f64, day: i64) -> bool {
+        if !x.is_finite() {
+            return false;
+        }
         self.n += 1;
         self.mean += (x - self.mean) / self.n as f64;
         self.cum += x - self.mean - self.delta;
