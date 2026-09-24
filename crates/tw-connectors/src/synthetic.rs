@@ -55,6 +55,7 @@ fn day_event(
             loss: Money::from_units(loss),
             bets,
             deposits,
+            withdrawals: None,
             products,
         },
     }
