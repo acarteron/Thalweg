@@ -133,9 +133,15 @@ impl Parser {
     }
 
     fn err<T>(&self, msg: impl Into<String>) -> Result<T, ParseError> {
+        Self::err_at(self.line(), msg)
+    }
+
+    /// An error reported at an explicit line: the line of a token already consumed, or of the
+    /// start of an operand whose sort is checked only once more of the input has been read.
+    fn err_at<T>(line: usize, msg: impl Into<String>) -> Result<T, ParseError> {
         Err(ParseError {
             msg: msg.into(),
-            line: self.line(),
+            line,
         })
     }
 
@@ -177,23 +183,32 @@ impl Parser {
 
     /// Consumes a bare identifier (a name: rule id, group/channel name, marker name).
     fn ident(&mut self) -> Result<String, ParseError> {
+        // The line is read BEFORE the bump: the offending token is the one consumed here, not
+        // whatever happens to follow it.
+        let line = self.line();
         match self.bump() {
             Some(Tok::Word(w)) => Ok(w),
-            _ => self.err("expected an identifier"),
+            _ => Self::err_at(line, "expected an identifier"),
         }
     }
 
     fn number(&mut self) -> Result<f64, ParseError> {
+        // The line is read BEFORE the bump: the offending token is the one consumed here, not
+        // whatever happens to follow it.
+        let line = self.line();
         match self.bump() {
             Some(Tok::Num(n)) => Ok(n),
-            _ => self.err("expected a number"),
+            _ => Self::err_at(line, "expected a number"),
         }
     }
 
     fn string(&mut self) -> Result<String, ParseError> {
+        // The line is read BEFORE the bump: the offending token is the one consumed here, not
+        // whatever happens to follow it.
+        let line = self.line();
         match self.bump() {
             Some(Tok::Str(s)) => Ok(s),
-            _ => self.err("expected a quoted string"),
+            _ => Self::err_at(line, "expected a quoted string"),
         }
     }
 
@@ -282,15 +297,17 @@ impl Parser {
 
     /// The unit of the `timebase` directive: what the HOST stamps its events in.
     fn timebase_unit(&mut self) -> Result<Timebase, ParseError> {
+        let line = self.line();
         match self.bump() {
             Some(Tok::Word(w)) => match w.as_str() {
                 "second" | "seconds" => Ok(Timebase::Seconds),
                 "millisecond" | "milliseconds" => Ok(Timebase::Milliseconds),
-                other => self.err(format!(
-                    "unknown timebase unit '{other}' (expected seconds / milliseconds)"
-                )),
+                other => Self::err_at(
+                    line,
+                    format!("unknown timebase unit '{other}' (expected seconds / milliseconds)"),
+                ),
             },
-            _ => self.err("expected a timebase unit (seconds / milliseconds)"),
+            _ => Self::err_at(line, "expected a timebase unit (seconds / milliseconds)"),
         }
     }
 
@@ -464,19 +481,47 @@ impl Parser {
     /// (the classic trigger, fires while it holds). We parse LEVEL-FIRST so classic packs (which
     /// combine parenthesised conditions with `and`/`or`) are unaffected: only an event keyword at
     /// the start (`becomes` / `{`) or a temporal infix after the condition selects the event layer.
+    ///
+    /// A leading `(` is the one ambiguous start: it opens a parenthesised level condition as often
+    /// as a parenthesised event (`(becomes a high) during b high`). It is read as an operand first
+    /// and kept only if that yields an EVENT; otherwise the input is re-read as a level condition,
+    /// so every classic pack parses exactly as before. This backtracks once, at the top of a
+    /// trigger, so the cost stays linear.
     fn trigger(&mut self) -> Result<Trigger<Parsed>, ParseError> {
+        let start = self.line();
         // Event-led: `becomes ...`, `no ... during ...`, `{ ... }`.
         if self.at_word("becomes") || self.at_absence() || self.peek() == Some(&Tok::LBrace) {
             let op = self.operand()?;
-            return Ok(Trigger::Event(self.as_event(op)?));
+            return Ok(Trigger::Event(Self::as_event(op, start)?));
         }
-        // Otherwise a level condition, which may be the STATE left operand of a temporal operator.
+        if self.peek() == Some(&Tok::LParen) {
+            let from = self.pos;
+            let as_operand = self.operand();
+            let reached = self.pos;
+            match as_operand {
+                Ok(Operand::Ev(event)) => return Ok(Trigger::Event(event)),
+                Ok(Operand::St(_)) => self.pos = from,
+                Err(e) => {
+                    self.pos = from;
+                    // Both readings failed: report the one that got further into the input, which
+                    // is the one the author was writing.
+                    return self
+                        .level_trigger(start)
+                        .map_err(|level| if reached > self.pos { e } else { level });
+                }
+            }
+        }
+        self.level_trigger(start)
+    }
+
+    /// A level condition, which may be the STATE left operand of a temporal operator.
+    fn level_trigger(&mut self, start: usize) -> Result<Trigger<Parsed>, ParseError> {
         let cond = self.condition()?;
         let duration = self.duration_filter()?;
         if self.at_temporal_infix() {
             let seed = Operand::St(StateExpr { cond, duration });
-            let op = self.operand_infix(seed)?;
-            return Ok(Trigger::Event(self.as_event(op)?));
+            let op = self.operand_infix(seed, start)?;
+            return Ok(Trigger::Event(Self::as_event(op, start)?));
         }
         if duration.is_some() {
             return self.err(
@@ -498,63 +543,75 @@ impl Parser {
     /// `no ( ... )`)? The lookahead keeps `no` unreserved: a marker literally named `no` still
     /// parses as an ordinary level predicate (`no high`), since that is not followed by an event.
     fn at_absence(&self) -> bool {
-        self.at_word("no")
-            && (self.word_at(1) == Some("becomes")
-                || matches!(
-                    self.toks.get(self.pos + 1).map(|t| &t.tok),
-                    Some(Tok::LBrace | Tok::LParen)
-                ))
+        self.absence_at(self.pos)
+    }
+
+    /// [`Self::at_absence`] at an arbitrary token index.
+    fn absence_at(&self, i: usize) -> bool {
+        let tok = |i: usize| self.toks.get(i).map(|t| &t.tok);
+        matches!(tok(i), Some(Tok::Word(w)) if w == "no")
+            && (matches!(tok(i + 1), Some(Tok::Word(w)) if w == "becomes")
+                || matches!(tok(i + 1), Some(Tok::LBrace | Tok::LParen)))
     }
 
     /// An OPERAND (event or state) followed by any temporal infix operators.
     fn operand(&mut self) -> Result<Operand, ParseError> {
+        let start = self.line();
         let primary = self.operand_primary()?;
-        self.operand_infix(primary)
+        self.operand_infix(primary, start)
     }
 
     /// The temporal infix loop (left-associative), seeded with an already-parsed left operand. The
     /// sorts constrain each operator: `precedes` (event, event), `during` (event, state),
-    /// `overlapping` (state, state), `occurs while` (event-or-state, state).
+    /// `overlapping` (state, state), `occurs while` (event-or-state, state). `start` is the line the
+    /// left operand began on, where a sort error in it is reported.
     ///
     /// The loop does not recurse, but each operator wraps `lhs` one level deeper in the tree, so it
     /// counts as a nesting level until the chain ends: a long chain is as deep as a long bracket.
     /// The level is restored on every exit, errors included, so a caller that backtracks over a
     /// failed attempt resumes at the depth it started from.
-    fn operand_infix(&mut self, lhs: Operand) -> Result<Operand, ParseError> {
+    fn operand_infix(&mut self, lhs: Operand, start: usize) -> Result<Operand, ParseError> {
         let outer = self.depth;
-        let r = self.operand_infix_chain(lhs);
+        let r = self.operand_infix_chain(lhs, start);
         self.depth = outer;
         r
     }
 
-    fn operand_infix_chain(&mut self, mut lhs: Operand) -> Result<Operand, ParseError> {
+    fn operand_infix_chain(
+        &mut self,
+        mut lhs: Operand,
+        start: usize,
+    ) -> Result<Operand, ParseError> {
         loop {
             if self.at_temporal_infix() {
                 self.enter()?;
             }
             if self.eat_word("precedes") {
                 let bound = self.bound("by")?; // `within t` | `by t`
-                let first = self.as_event(lhs)?;
+                let first = Self::as_event(lhs, start)?;
+                let at = self.line();
                 let rhs = self.operand_primary()?;
-                let then = self.as_event(rhs)?;
+                let then = Self::as_event(rhs, at)?;
                 lhs = Operand::Ev(EventExpr::Precedes {
                     first: Box::new(first),
                     then: Box::new(then),
                     bound,
                 });
             } else if self.eat_word("during") {
-                let event = self.as_event(lhs)?;
+                let event = Self::as_event(lhs, start)?;
+                let at = self.line();
                 let rhs = self.operand_primary()?;
-                let state = self.as_state(rhs)?;
+                let state = Self::as_state(rhs, at)?;
                 lhs = Operand::Ev(EventExpr::During {
                     event: Box::new(event),
                     state,
                 });
             } else if self.eat_word("overlapping") {
                 let bound = self.bound("for")?; // `within t` | `for t`
-                let first = self.as_state(lhs)?;
+                let first = Self::as_state(lhs, start)?;
+                let at = self.line();
                 let rhs = self.operand_primary()?;
-                let second = self.as_state(rhs)?;
+                let second = Self::as_state(rhs, at)?;
                 lhs = Operand::Ev(EventExpr::Overlapping {
                     first,
                     second,
@@ -563,8 +620,9 @@ impl Parser {
             } else if self.eat_word("occurs") {
                 let bound = self.bound("for")?; // `within t` | `for t`, before `while`
                 self.expect_word("while")?;
+                let at = self.line();
                 let rhs = self.operand_primary()?;
-                let state = self.as_state(rhs)?;
+                let state = Self::as_state(rhs, at)?;
                 lhs = match lhs {
                     Operand::Ev(event) => Operand::Ev(EventExpr::Occurs {
                         event: Box::new(event),
@@ -593,11 +651,13 @@ impl Parser {
     fn operand_primary_inner(&mut self) -> Result<Operand, ParseError> {
         if self.at_absence() {
             self.pos += 1; // `no`
+            let at = self.line();
             let inner = self.operand_primary()?;
-            let event = self.as_event(inner)?;
+            let event = Self::as_event(inner, at)?;
             self.expect_word("during")?;
+            let at = self.line();
             let rhs = self.operand_primary()?;
-            let state = self.as_state(rhs)?;
+            let state = Self::as_state(rhs, at)?;
             return Ok(Operand::Ev(EventExpr::Absent {
                 event: Box::new(event),
                 state,
@@ -621,8 +681,9 @@ impl Parser {
     /// `{ <event> ( or <event> )* }` or `{ <event> ( and <event> )* }`.
     fn event_group(&mut self) -> Result<EventExpr<Parsed>, ParseError> {
         self.expect_tok(Tok::LBrace, "{")?;
+        let at = self.line();
         let first = self.operand()?;
-        let mut items = vec![self.as_event(first)?];
+        let mut items = vec![Self::as_event(first, at)?];
         let and = if self.at_word("or") {
             false
         } else if self.at_word("and") {
@@ -634,8 +695,9 @@ impl Parser {
         };
         let sep = if and { "and" } else { "or" };
         while self.eat_word(sep) {
+            let at = self.line();
             let item = self.operand()?;
-            items.push(self.as_event(item)?);
+            items.push(Self::as_event(item, at)?);
         }
         self.expect_tok(Tok::RBrace, "}")?;
         Ok(if and {
@@ -645,23 +707,27 @@ impl Parser {
         })
     }
 
-    /// Requires an operand to be an EVENT (sort check).
-    fn as_event(&self, op: Operand) -> Result<EventExpr<Parsed>, ParseError> {
+    /// Requires an operand to be an EVENT (sort check). The check runs only once the operand (and
+    /// often the operator after it) has been read, so the error is reported at `line`, where the
+    /// operand started, rather than at the parser's current position.
+    fn as_event(op: Operand, line: usize) -> Result<EventExpr<Parsed>, ParseError> {
         match op {
             Operand::Ev(e) => Ok(e),
-            Operand::St(_) => {
-                self.err("expected an event here (e.g. 'becomes <state>'), found a state")
-            }
+            Operand::St(_) => Self::err_at(
+                line,
+                "expected an event here (e.g. 'becomes <state>'), found a state",
+            ),
         }
     }
 
-    /// Requires an operand to be a STATE (sort check).
-    fn as_state(&self, op: Operand) -> Result<StateExpr<Parsed>, ParseError> {
+    /// Requires an operand to be a STATE (sort check), reported at `line` like [`Self::as_event`].
+    fn as_state(op: Operand, line: usize) -> Result<StateExpr<Parsed>, ParseError> {
         match op {
             Operand::St(s) => Ok(s),
-            Operand::Ev(_) => {
-                self.err("expected a state here (e.g. '<marker> high'), found an event")
-            }
+            Operand::Ev(_) => Self::err_at(
+                line,
+                "expected a state here (e.g. '<marker> high'), found an event",
+            ),
         }
     }
 
@@ -716,12 +782,21 @@ impl Parser {
     }
 
     /// A level `or`/`and` connector is only consumed if what follows is another LEVEL operand, not
-    /// the start of an EVENT (`becomes` / `{`). This lets an event group `{ becomes a or becomes b }`
-    /// keep its separators instead of the inner state's condition swallowing them. A level operand
-    /// never starts with a temporal keyword, so classic packs are unaffected.
+    /// the start of an EVENT (`becomes` / `{` / an absence `no <event>`, each possibly behind
+    /// opening parentheses). This lets an event group `{ becomes a or no becomes b during c }` keep
+    /// its separators instead of the inner state's condition swallowing them. A level operand
+    /// never starts with a temporal keyword, so classic packs are unaffected: `or (a high)` is
+    /// still a level disjunct, since nothing behind its parenthesis leads an event.
     fn next_starts_event(&self) -> bool {
-        self.word_at(1) == Some("becomes")
-            || self.toks.get(self.pos + 1).map(|t| &t.tok) == Some(&Tok::LBrace)
+        let mut i = self.pos + 1;
+        while self.toks.get(i).map(|t| &t.tok) == Some(&Tok::LParen) {
+            i += 1;
+        }
+        match self.toks.get(i).map(|t| &t.tok) {
+            Some(Tok::Word(w)) if w == "becomes" => true,
+            Some(Tok::LBrace) => true,
+            _ => self.absence_at(i),
+        }
     }
 
     fn disjunction(&mut self) -> Result<Condition<Parsed>, ParseError> {
@@ -1528,5 +1603,135 @@ mod tests {
             p.condition().unwrap();
         }
         assert_eq!(p.depth, 0);
+    }
+
+    fn when(trigger: &str) -> Result<Trigger<Parsed>, ParseError> {
+        parse(&format!(
+            "rule r:\n  when {trigger}\n  then add 1 points\n  because \"x\"\n"
+        ))
+        .map(|mut p| p.rules.remove(0).when)
+    }
+
+    /// `event = "(" event ")"` holds at the head of a trigger too: a leading parenthesis may open
+    /// an event, not only a level condition.
+    #[test]
+    fn a_trigger_may_lead_with_a_parenthesised_event() {
+        match when("(becomes a high) during b high").unwrap() {
+            Trigger::Event(EventExpr::During { event, .. }) => {
+                assert!(matches!(*event, EventExpr::Becomes(_)), "{event:?}")
+            }
+            other => panic!("expected a during: {other:?}"),
+        }
+        assert!(matches!(
+            when("((becomes a high)) precedes becomes b high").unwrap(),
+            Trigger::Event(EventExpr::Precedes { .. })
+        ));
+        assert!(matches!(
+            when("(a high overlapping b high) precedes becomes c high").unwrap(),
+            Trigger::Event(EventExpr::Precedes { .. })
+        ));
+        assert!(matches!(
+            when("(becomes a high)").unwrap(),
+            Trigger::Event(EventExpr::Becomes(_))
+        ));
+    }
+
+    /// The operand reading of a leading parenthesis must not change what a classic level pack
+    /// means, including shapes the operand reading itself cannot parse (`((a) or b)`).
+    #[test]
+    fn a_leading_parenthesised_condition_stays_a_level() {
+        for src in [
+            "(a high or b high) and c high",
+            "((a high) or b high) and c high",
+            "(a high) over the last 5 events",
+            "(not a high)",
+        ] {
+            assert!(
+                matches!(when(src).unwrap(), Trigger::Level(_)),
+                "{src} should stay a level condition"
+            );
+        }
+        // `(a high) overlapping b high` was already an event (state-led) and still is.
+        assert!(matches!(
+            when("(a high) overlapping b high").unwrap(),
+            Trigger::Event(EventExpr::Overlapping { .. })
+        ));
+    }
+
+    /// When both readings of a leading parenthesis fail, the error is the one from the reading
+    /// that got further, not a complaint about a marker called `becomes`.
+    #[test]
+    fn a_broken_parenthesised_event_reports_the_event_error() {
+        let e = when("(becomes a high during b high").unwrap_err();
+        assert!(e.msg.contains("')'"), "{}", e.msg);
+        assert!(!e.msg.contains("marker 'becomes'"), "{}", e.msg);
+    }
+
+    /// Any member of an event group, not just the first, may be an absence or a parenthesised
+    /// event: the level `or` / `and` of the member before must not swallow it.
+    #[test]
+    fn later_group_members_may_be_absences_or_parenthesised() {
+        match when("{ becomes a high or no becomes b high during c high }").unwrap() {
+            Trigger::Event(EventExpr::Or(items)) => {
+                assert!(matches!(items[0], EventExpr::Becomes(_)), "{items:?}");
+                assert!(matches!(items[1], EventExpr::Absent { .. }), "{items:?}");
+            }
+            other => panic!("expected an or: {other:?}"),
+        }
+        match when("{ becomes a high and (becomes b high) }").unwrap() {
+            Trigger::Event(EventExpr::And(items)) => {
+                assert_eq!(items.len(), 2);
+                assert!(items.iter().all(|e| matches!(e, EventExpr::Becomes(_))));
+            }
+            other => panic!("expected an and: {other:?}"),
+        }
+        assert!(matches!(
+            when("{ becomes a high or (becomes b high) }").unwrap(),
+            Trigger::Event(EventExpr::Or(_))
+        ));
+        // A parenthesis that leads no event is still a level disjunct of the state before it.
+        match when("{ becomes a high or (b high) }").unwrap() {
+            Trigger::Event(EventExpr::Becomes(state)) => {
+                assert!(matches!(state.cond, Condition::Any(_)), "{state:?}")
+            }
+            other => panic!("expected a single becomes: {other:?}"),
+        }
+    }
+
+    /// A token-reading error is reported on the line of the token that was read, not the next one.
+    #[test]
+    fn token_errors_point_at_the_offending_token() {
+        let e = parse("group g = [a,\n 5\n\n\n b]").unwrap_err();
+        assert_eq!((e.line, e.msg.as_str()), (2, "expected an identifier"));
+        let e =
+            parse("bonus cap x\n\n\nrule r:\n when a high\n then add 1 points\n because \"x\"\n")
+                .unwrap_err();
+        assert_eq!((e.line, e.msg.as_str()), (1, "expected a number"));
+        let e = parse("rule r:\n when a high\n then add 1 points\n because 5\n\n\nrule s:\n")
+            .unwrap_err();
+        assert_eq!((e.line, e.msg.as_str()), (4, "expected a quoted string"));
+        let e = parse("timebase fortnights\n\nrule r:\n when a high\n then add 1 points\n")
+            .unwrap_err();
+        assert_eq!(e.line, 1, "{}", e.msg);
+    }
+
+    /// A sort error is reported where the ill-sorted operand starts, although it is only detected
+    /// once the operator (or the operand itself) has been read.
+    #[test]
+    fn sort_errors_point_at_the_operand() {
+        // Left operand: a state fed to `precedes`, detected after `precedes` is read.
+        let e = parse(
+            "rule r:\n  when a high\n\n\n  precedes becomes b high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap_err();
+        assert!(e.msg.contains("expected an event"), "{}", e.msg);
+        assert_eq!(e.line, 2);
+        // Right operand: an event fed to `during`, detected once the whole operand is read.
+        let e = parse(
+            "rule r:\n  when becomes a high during\n  becomes b high\n\n\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap_err();
+        assert!(e.msg.contains("expected a state"), "{}", e.msg);
+        assert_eq!(e.line, 3);
     }
 }
