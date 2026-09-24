@@ -74,6 +74,11 @@ pub enum EventKind {
         loss: Money,
         bets: u32,
         deposits: u32,
+        /// Withdrawals that day, or `None` when the source does not record withdrawals at all
+        /// (e.g. the bwin betting table). `Some(0)` declares a withdrawal-carrying source on
+        /// which the player did not withdraw; `None` keeps the deposit/withdrawal imbalance
+        /// signal inert rather than reading every deposit as money that never came back out.
+        withdrawals: Option<u32>,
         products: u8,
     },
     SessionStart,
