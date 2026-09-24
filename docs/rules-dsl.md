@@ -155,7 +155,9 @@ timeunit   = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]" ;   (* one
   line numbers are right whatever editor wrote the pack. Non-ASCII text is fine in strings and
   comments; anywhere else it is an error naming the actual character.
 
-`high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70. The two
+`high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70. A NaN marker is
+never high (every comparison against it is false), and `none of g is high` is defined as the
+negation of `any of g is high`, so a NaN member makes neither of them lie. The two
 window forms parse to the same node; `sustained over N days` is gambling-friendly sugar for
 `over the last N days`.
 
@@ -177,6 +179,17 @@ false rather than vacuously true:
 |---|---|---|
 | Zero-length span | true (nothing contradicts it) | **false** (nothing can occur in it) |
 | Window shorter than the span | false (refuses to answer) | **evaluated over the ticks that exist** |
+
+For a span in time units (`minutes`, `hours`), "shorter than the span" means the oldest retained
+tick is younger than the cutoff (`now - span`): `x high over the last 10 minutes` with a single
+tick in the window is false, as `x high over the last 10 events` would be. This holds whether the
+history is short because the session is young or because the host's window cap trimmed it, so the
+cap must be wide enough to reach back over the longest time span a pack asks for. The tick that
+reaches the cutoff only proves coverage; only the ticks inside the span are judged.
+
+A window may be nested in another's condition: `(x high over the last 2 events) over the last 3
+events`. The inner window is evaluated as of each tick the outer one visits, over the history up
+to that tick, so it needs its own span of history behind the oldest visited tick.
 
 The partial-window rule keeps the existential predicate monotone as a session fills up: a rule that
 fired at tick 3 does not un-fire at tick 4. Neither reading introduces a timer - both are pure
