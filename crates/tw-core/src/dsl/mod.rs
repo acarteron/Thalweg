@@ -28,14 +28,16 @@ pub use ast::{
     Timebase, Trigger, WindowQuantifier,
 };
 pub use eval::{
-    CompiledPack, CompiledRule, EvalCtx, Explanation, Fired, Outcome, RuleRef, SimpleRule,
-    Snapshot, Witness, compile,
+    CompileWarning, CompiledPack, CompiledRule, EvalCtx, Explanation, Fired, Outcome, RuleRef,
+    SimpleRule, Snapshot, Witness, compile,
 };
 pub use parser::{ParseError, parse};
 pub use resolve::{CompileError, IndicatorRegistry, resolve};
 
 /// Parse + resolve + compile in one step against a registry. The common entry point for a domain
-/// turning DSL text into an evaluable pack.
+/// turning DSL text into an evaluable pack. Success does not mean every statement takes effect:
+/// channels and the alert are validated but not evaluated, and are listed in
+/// [`CompiledPack::warnings`].
 pub fn compile_str(
     src: &str,
     reg: &dyn IndicatorRegistry,

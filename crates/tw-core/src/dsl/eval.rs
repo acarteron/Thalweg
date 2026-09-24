@@ -101,6 +101,35 @@ pub struct CompiledPack {
     /// Marker names by index (see [`crate::dsl::ast::Program::marker_names`]), used only to render
     /// provenance. Carried from the resolver so [`CompiledPack::explain`] can name what matched.
     pub marker_names: Vec<String>,
+    /// What the pack declares that [`compile`] validated but [`CompiledPack::evaluate`] does not
+    /// act on (see [`CompileWarning`]). Empty for a pack whose every statement takes effect.
+    pub warnings: Vec<CompileWarning>,
+}
+
+/// A statement that compiled clean but has no runtime effect in this build.
+///
+/// Channels and the alert are parsed and resolved (weights, ids, conditions are all checked) but
+/// the evaluator does not run them: the live channel split still lives in the domain code (see the
+/// implementation status in `docs/rules-dsl.md`). Not an error, because the reference packs carry
+/// channels as forward-looking sketches; surfaced so a host that authors a channel can see that it
+/// does nothing yet instead of finding out in production.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CompileWarning {
+    /// Channel `id` is validated but not evaluated.
+    ChannelNotEvaluated(String),
+    /// The `alert` directive is validated but not evaluated.
+    AlertNotEvaluated,
+}
+
+impl core::fmt::Display for CompileWarning {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CompileWarning::ChannelNotEvaluated(c) => {
+                write!(f, "channel '{c}' is validated but not evaluated")
+            }
+            CompileWarning::AlertNotEvaluated => write!(f, "alert is validated but not evaluated"),
+        }
+    }
 }
 
 /// What the provenance renderers need to turn a compiled rule back into words: the pack's own
@@ -215,12 +244,21 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
             }),
         }
     }
+    let mut warnings: Vec<CompileWarning> = prog
+        .channels
+        .iter()
+        .map(|c| CompileWarning::ChannelNotEvaluated(c.id.clone()))
+        .collect();
+    if prog.alert.is_some() {
+        warnings.push(CompileWarning::AlertNotEvaluated);
+    }
     CompiledPack {
         simple,
         compiled,
         bonus_cap: prog.bonus_cap,
         timebase: prog.timebase,
         marker_names: prog.marker_names.clone(),
+        warnings,
     }
 }
 
@@ -1039,6 +1077,32 @@ mod tests {
         assert!(p.compiled.is_empty());
         assert_eq!(p.simple[0].threshold, 0.7);
         assert_eq!(p.simple[0].bonus, 9.0);
+        assert!(
+            p.warnings.is_empty(),
+            "a rules-only pack has nothing to warn about"
+        );
+    }
+
+    /// Channels and the alert compile but do not run: the pack says so instead of dropping them.
+    #[test]
+    fn channels_and_alert_are_reported_as_not_evaluated() {
+        let p = pack(
+            "channel c:\n weights { a 0.5, b 0.5 }\n actionable when score >= 45\n\
+             channel d:\n weights { c 1.0 }\n actionable when score >= 45\n\
+             alert = c or d\n",
+        );
+        assert_eq!(
+            p.warnings,
+            vec![
+                CompileWarning::ChannelNotEvaluated("c".into()),
+                CompileWarning::ChannelNotEvaluated("d".into()),
+                CompileWarning::AlertNotEvaluated,
+            ]
+        );
+        assert_eq!(
+            p.warnings[0].to_string(),
+            "channel 'c' is validated but not evaluated"
+        );
     }
 
     #[test]
