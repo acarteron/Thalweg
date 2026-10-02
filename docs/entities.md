@@ -88,6 +88,14 @@ rule all_fleeing:
 - **Categorical tests:** `<marker> is <value>` and `becomes <marker> is <value>`. The existing
   numeric comparators (`high`, `above N`) stay for numeric markers.
 - **A kind with one marker** can omit its name: `drone(any) is engaged`.
+- **Selectors in groups:** `group fleet = drone(any) hull` names a slot set once for reuse across
+  rules. A group cannot mix numeric and categorical markers, since `is high` and `is engaged` cannot
+  apply to the same set.
+- **Kind names come from the domain.** Thalweg knows no kind: `drone` is the template's
+  placeholder, and a host declares its own (`kind hellblade:` in a game, `kind card:` in fraud,
+  `kind presence:` in a home). A kind name follows the identifier rule (`[A-Za-z][A-Za-z0-9_-]*`,
+  lowercase with hyphens recommended, like `kill-rate`) and must not collide with a marker, a group
+  or a keyword of the language (`any`, `all`, `none`); a collision is a compile error.
 
 ## How it compiles
 
@@ -99,8 +107,31 @@ Everything resolves at compile time; the evaluator and the engine are unchanged.
 | `becomes ... is engaged` | the existing rising-edge machinery over that equality |
 | `drone(any) state is engaged` (a state) | an existential group over the matching slots |
 | `drone(all)` / `drone(none)` (a state) | the universal / negated group, as `all of` / `none of` today |
-| `becomes drone(any) state is destroyed` (an event) | `{ e1 or ... or en }`, one edge per entity, as Maloya compiled `Any` |
+| `becomes drone(any) state is destroyed` (an event) | `{ e1 or ... or en }`, one edge per entity, as Maloya compiled `Any`: fires each time any one becomes destroyed |
+| `becomes drone(all) state is engaged` (an event) | the rising edge of the state "all are engaged": fires when the whole set is engaged together |
+| `becomes drone(none) state is destroyed` (an event) | the rising edge of the state "none is destroyed" |
 | `drone(role command)` | the slots of the entities whose attribute matches |
+| `group fleet = drone(any) hull` | a group whose members are the matching slots |
+
+**Quantifiers on events.** `any` quantifies the event; `all` and `none` quantify the state, and
+`becomes` takes its edge. With three drones whose states run:
+
+```
+tick:        1    2    3    4    5    6
+d1 state:    eng  eng  pat  pat  eng  eng
+d2 state:    pat  eng  eng  eng  eng  eng
+d3 state:    pat  pat  pat  eng  eng  eng
+```
+
+`becomes drone(all) state is engaged` fires at tick 5, the first tick all three hold together.
+Firing at tick 4, when each has merely become engaged once, is deliberately not the reading: it is
+rarely what an author means. `becomes drone(any) state is engaged` fires at ticks 1, 2, 4 and 5
+(tick 1 because, with no earlier tick, a state that holds counts as an edge; two edges on the same
+tick fire once, and the explanation names both entities).
+
+The other readings stay expressible: `becomes (drone(any) state is destroyed)` is the edge of the
+quantified state, so it fires on the first loss only. A cumulative "each has become engaged at some
+point" would need a new keyword (`each`), left out until a host needs it.
 
 - **Codes:** a categorical value is stored as its index in the value set. `Snapshot.markers` stays
   a `Vec<f64>`, so the layout does not change.
@@ -147,9 +178,8 @@ Everything resolves at compile time; the evaluator and the engine are unchanged.
 5. The template (`examples/domains/template.domain` plus the native Rust template) and a worked
    example converting one existing host domain.
 
-## Open questions
+## Decisions taken on 2026-10-02
 
-- Should a selector be allowed inside a group declaration (`group drones = drone(any)`), or only in
-  rules?
-- `drone(all)` over an event: fire once every entity has had the edge (as `{ and }`), or only when
-  they have it on the same tick?
+- Selectors are allowed in group declarations (see "The rules surface").
+- On events, `any` is the `or` of per-entity edges; `all` and `none` take the edge of the quantified
+  state (see "How it compiles").
