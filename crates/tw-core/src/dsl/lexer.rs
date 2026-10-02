@@ -2,13 +2,17 @@
 //! "over the last" or "above population quantile"): keywords are not reserved, so a marker
 //! may be named after one, and the parser matches phrases against the word stream. The lexer
 //! only distinguishes words, numbers, double-quoted strings and a handful of symbols, and
-//! tracks line numbers for error messages. Comments run from `#` to end of line. A line ends at
-//! `\n`, `\r\n` or a lone `\r`.
+//! tracks line numbers for error messages, and the column of each token so the `.domain` parser
+//! can tell an indented `marker` line from a top-level one. Comments run from `#` to end of line. A
+//! line ends at `\n`, `\r\n` or a lone `\r`. The same lexer reads `.rules` packs and `.domain`
+//! declarations ([`super::domain_spec`]).
 
 /// A lexical token (without its source position).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
-    /// An identifier or keyword: `[A-Za-z][A-Za-z0-9_-]*` (kebab markers, snake ids, words).
+    /// An identifier or keyword: `[A-Za-z][A-Za-z0-9_-]*`, optionally followed by `.`-separated
+    /// segments of the same shape (`d1.state`, the slot of an entity's marker). A `.` continues a
+    /// word only when a letter follows it, so `0.3` stays a number and `a.` is an error.
     Word(String),
     Num(f64),
     Str(String),
@@ -26,11 +30,15 @@ pub enum Tok {
     Minus,
 }
 
-/// A token with the 1-based source line it started on.
+/// A token with the 1-based source line and column (in characters) it started on.
 #[derive(Clone, Debug)]
 pub struct Token {
     pub tok: Tok,
     pub line: usize,
+    /// 1-based column of the token's first character. A tab counts as one column, like any
+    /// character: only the `.domain` parser reads it, to compare a line's indentation with the
+    /// `kind` above it.
+    pub col: usize,
 }
 
 /// A lexing failure (an unterminated string or an unexpected character).
@@ -53,6 +61,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let n = bytes.len();
+    // The column is counted incrementally from the last position it was computed at on the current
+    // line, so a long line costs linear time, not quadratic.
+    let mut col_mark = (0usize, 1usize);
 
     while i < n {
         // Decode the real character: `i` only ever stops on a char boundary, and a byte cast would
@@ -61,10 +72,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
             .chars()
             .next()
             .expect("i < n is on a char boundary");
+        col_mark.1 += src[col_mark.0..i].chars().count();
+        col_mark.0 = i;
+        let col = col_mark.1;
         match c {
             '\n' => {
                 line += 1;
                 i += 1;
+                col_mark = (i, 1);
             }
             '\r' => {
                 // CRLF counts once; a lone CR (classic Mac) ends a line too.
@@ -73,6 +88,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 if i < n && bytes[i] == b'\n' {
                     i += 1;
                 }
+                col_mark = (i, 1);
             }
             c if c.is_whitespace() => i += c.len_utf8(),
             '#' => {
@@ -104,20 +120,30 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::Str(s),
                     line,
+                    col,
                 });
             }
             '=' => {
-                out.push(Token { tok: Tok::Eq, line });
+                out.push(Token {
+                    tok: Tok::Eq,
+                    line,
+                    col,
+                });
                 i += 1;
             }
             '>' if i + 1 < n && bytes[i + 1] == b'=' => {
-                out.push(Token { tok: Tok::Ge, line });
+                out.push(Token {
+                    tok: Tok::Ge,
+                    line,
+                    col,
+                });
                 i += 2;
             }
             '[' => {
                 out.push(Token {
                     tok: Tok::LBracket,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -125,6 +151,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::RBracket,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -132,6 +159,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::LBrace,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -139,6 +167,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::RBrace,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -146,6 +175,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::LParen,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -153,6 +183,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::RParen,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -160,6 +191,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::Comma,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -167,6 +199,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::Colon,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -174,6 +207,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::Minus,
                     line,
+                    col,
                 });
                 i += 1;
             }
@@ -229,6 +263,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::Num(num),
                     line,
+                    col,
                 });
             }
             c if c.is_ascii_alphabetic() => {
@@ -237,6 +272,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     let d = bytes[i] as char;
                     if d.is_ascii_alphanumeric() || d == '-' || d == '_' {
                         i += 1;
+                    } else if d == '.' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic())
+                    {
+                        // A dotted name (`d1.state`): the dot joins two segments.
+                        i += 1;
                     } else {
                         break;
                     }
@@ -244,6 +283,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 out.push(Token {
                     tok: Tok::Word(src[start..i].to_string()),
                     line,
+                    col,
                 });
             }
             other => {
@@ -356,6 +396,50 @@ mod tests {
         // A string may not span a line, whatever the line ending.
         let err = lex("x\r\"ab\rc\"").unwrap_err();
         assert_eq!((err.msg.as_str(), err.line), ("unterminated string", 2));
+    }
+
+    #[test]
+    fn a_dot_joins_name_segments_and_leaves_numbers_alone() {
+        let kinds =
+            |src: &str| -> Vec<Tok> { lex(src).unwrap().into_iter().map(|t| t.tok).collect() };
+        assert_eq!(
+            kinds("d1.state is engaged"),
+            vec![
+                Tok::Word("d1.state".into()),
+                Tok::Word("is".into()),
+                Tok::Word("engaged".into()),
+            ]
+        );
+        assert_eq!(
+            kinds("leader.kill-rate above 0.3"),
+            vec![
+                Tok::Word("leader.kill-rate".into()),
+                Tok::Word("above".into()),
+                Tok::Num(0.3),
+            ]
+        );
+        assert_eq!(kinds("a.b.c"), vec![Tok::Word("a.b.c".into())]);
+        // A dot not followed by a letter is not part of a name, and is still an error.
+        for bad in ["a.", "a.1", "a..b", "a. b", ".a", "a._b"] {
+            let err = lex(bad).unwrap_err();
+            assert_eq!(err.msg, "unexpected character '.'", "{bad}");
+        }
+        assert_eq!(kinds("3."), vec![Tok::Num(3.0)]);
+    }
+
+    #[test]
+    fn records_the_column_of_each_token() {
+        let cols = |src: &str| -> Vec<(usize, usize)> {
+            lex(src).unwrap().iter().map(|t| (t.line, t.col)).collect()
+        };
+        assert_eq!(
+            cols("kind a:\n  marker b"),
+            vec![(1, 1), (1, 6), (1, 7), (2, 3), (2, 10)]
+        );
+        // CRLF and lone CR reset the column; a tab is one column; multi-byte text counts as one.
+        assert_eq!(cols("a\r\n\tb\rc"), vec![(1, 1), (2, 2), (3, 1)]);
+        assert_eq!(cols("\"é\" x"), vec![(1, 1), (1, 5)]);
+        assert_eq!(cols("# é\n x"), vec![(2, 2)]);
     }
 
     #[test]

@@ -18,6 +18,7 @@
 //! become an authoring surface, not hand-maintained Rust).
 
 pub mod ast;
+pub mod domain_spec;
 pub mod eval;
 pub mod lexer;
 pub mod parser;
@@ -26,6 +27,10 @@ pub mod resolve;
 pub use ast::{
     Bound, Comparator, Condition, Duration, Effect, EventExpr, Predicate, Program, Span, StateExpr,
     Timebase, Trigger, WindowQuantifier,
+};
+pub use domain_spec::{
+    DomainError, DomainSpec, Drift, EntityDecl, KindDecl, MarkerDecl, MarkerType, Numeric, Slot,
+    parse_domain,
 };
 pub use eval::{
     CompileWarning, CompiledPack, CompiledRule, EvalCtx, Explanation, Fired, Outcome, RuleRef,
@@ -47,11 +52,25 @@ pub fn compile_str(
     Ok(compile(&resolved))
 }
 
-/// Either stage of [`compile_str`] can fail.
+/// Parse a `.domain` declaration, then compile a `.rules` pack against it: the pack's marker names
+/// are the domain's slot names (`d1.state`, `kill-rate`). Returns the spec with the pack, since the
+/// host needs its slot table ([`DomainSpec::slots`]) to know what to push, in which order.
+pub fn compile_with_domain(
+    rules_src: &str,
+    domain_src: &str,
+) -> Result<(DomainSpec, CompiledPack), CompileDslError> {
+    let spec = parse_domain(domain_src).map_err(CompileDslError::Domain)?;
+    let pack = compile_str(rules_src, &spec)?;
+    Ok((spec, pack))
+}
+
+/// Any stage of [`compile_str`] or [`compile_with_domain`] can fail.
 #[derive(Clone, Debug)]
 pub enum CompileDslError {
     Parse(ParseError),
     Resolve(CompileError),
+    /// The `.domain` text of [`compile_with_domain`] did not parse or validate.
+    Domain(DomainError),
 }
 
 impl core::fmt::Display for CompileDslError {
@@ -59,6 +78,7 @@ impl core::fmt::Display for CompileDslError {
         match self {
             CompileDslError::Parse(e) => write!(f, "{e}"),
             CompileDslError::Resolve(e) => write!(f, "{e}"),
+            CompileDslError::Domain(e) => write!(f, "{e}"),
         }
     }
 }
