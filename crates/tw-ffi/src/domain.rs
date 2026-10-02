@@ -125,8 +125,11 @@ impl Config {
     /// marker with `smoothed by` is smoothed with that alpha, raw otherwise, and carries its
     /// `weight` (0 by default); a categorical marker is raw with weight 0, since its value is a
     /// code, not a magnitude. The slot declaring `drift` (the parser allows at most one) feeds the
-    /// drift detector, with the core's default policy (restart on signal). Window and score
-    /// smoothing keep their defaults: the domain declares what exists, not how long to remember it.
+    /// drift detector, with the core's default policy (restart on signal). The domain-level
+    /// settings `window <ticks>` and `score smoothed by <alpha>` set [`Config::window_cap`] and
+    /// [`Config::score_alpha`]; a text that does not declare them keeps the defaults (64 ticks,
+    /// 0.25). The parser has already checked them, with the bounds the C setters apply, and the
+    /// setters still override them.
     pub fn from_domain(spec: DomainSpec) -> Self {
         let mut markers = Vec::with_capacity(spec.slots().len());
         let mut drift = None;
@@ -155,11 +158,13 @@ impl Config {
                 }
             });
         }
+        let defaults = Config::default();
         Config {
             markers,
             drift,
+            window_cap: spec.window.unwrap_or(defaults.window_cap),
+            score_alpha: spec.score_alpha.unwrap_or(defaults.score_alpha),
             domain: Some(spec),
-            ..Config::default()
         }
     }
 
@@ -768,6 +773,20 @@ rule spree:
         assert_eq!(fired(16), 20.0, "la fenetre couvre les 2 minutes");
         // A cap of 4 keeps ts=120..180 only: the span is not covered.
         assert_eq!(fired(4), 0.0, "fenetre tronquee par le plafond");
+    }
+
+    /// The domain-level settings reach the config; without them the defaults stay.
+    #[test]
+    fn a_domain_config_takes_its_window_and_score_smoothing() {
+        let plain = "kind drone:\n  marker state is one of [idle, busy]\nentity d1 is drone\n";
+        let spec = tw_core::dsl::parse_domain(plain).expect("le domaine doit se lire");
+        let cfg = Config::from_domain(spec);
+        assert_eq!((cfg.window_cap, cfg.score_alpha), (64, 0.25));
+        let spec =
+            tw_core::dsl::parse_domain(&format!("{plain}window 12\nscore smoothed by 0.6\n"))
+                .expect("le domaine doit se lire");
+        let cfg = Config::from_domain(spec);
+        assert_eq!((cfg.window_cap, cfg.score_alpha), (12, 0.6));
     }
 
     /// A config built from a `.domain` whose markers were edited in Rust so they no longer mirror

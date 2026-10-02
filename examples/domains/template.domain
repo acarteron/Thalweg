@@ -1,0 +1,73 @@
+# Thalweg domain template.
+#
+# A .domain file declares WHAT exists in one subject (here: one squad). It holds no threshold and
+# no decision: "how damaged is too damaged" and "what to do when the leader falls" live in the
+# .rules pack compiled against it (template.rules, next to this file). Copy both files, rename,
+# and edit. The grammar is in docs/entities.md ("Grammar of `.domain`").
+#
+# Every name below is YOURS. Thalweg knows no kind: `drone` is a placeholder. Rename it to what
+# your subject holds (`kind vessel:` in a naval game, `kind card:` in payment fraud, `kind sensor:`
+# in a home), and the rules follow: `drone(any) state` becomes `vessel(any) state`.
+#
+# Names follow the identifier rule ([A-Za-z][A-Za-z0-9_-]*, lowercase with hyphens recommended),
+# cannot contain a dot (the dot joins an entity and its marker) and cannot be `any`, `all` or
+# `none` (the selector keywords of the rules).
+
+# --- a kind: the template its entities instantiate ---------------------------------------------
+#
+# `kind <name>:` then its markers, indented deeper than `kind`. Each entity of the kind gets one
+# value per marker, every tick.
+kind drone:
+  # A CATEGORICAL marker: one value of a declared, ordered set. Rules test it by name
+  # (`d1.state is engaged`); the host pushes a CODE, the value's position in the set (searching 0,
+  # engaged 1, fleeing 2, destroyed 3), resolved once at load (DomainSpec::value_code, or
+  # tw_config_value_code from C). A slot left unpushed reads 0, the FIRST value: list the resting
+  # state first. Categorical markers take no smoothing, weight or drift (a code is not a magnitude).
+  marker state is one of [searching, engaged, fleeing, destroyed]
+  # A NUMERIC marker, smoothed by the core: the host pushes the raw damage taken (0 intact, 1
+  # wrecked) and the rules see an exponential moving average with alpha 0.3. Without `smoothed by`
+  # a marker is raw (used as pushed). Without `weight` it only feeds the rules (weight 0).
+  marker damage smoothed by 0.3
+
+# --- entities: the static table --------------------------------------------------------------
+#
+# `entity <name> is <kind> [with <attribute> <value>, ...]`. Entities are fixed when the pack
+# compiles: a host with a varying count declares its known maximum. Attributes are labels that
+# rules select by (`drone(role scout)`), never values that change.
+entity leader is drone with role command
+entity d1 is drone with role scout
+entity d2 is drone with role scout
+entity d3 is drone
+
+# --- subject markers: one value per subject, not per entity ------------------------------------
+#
+# `weight` is the marker's share of the base score (the weights here sum to 1, so a subject with
+# both markers at 1 has a base of 100). `drift <delta> <lambda>` points the Page-Hinkley detector
+# at this marker (at most one slot per domain): rules read it as `drift rising`. Commas between
+# clauses are optional.
+marker kill-rate smoothed by 0.25 weight 0.6, drift 0.02 0.3
+marker under-fire smoothed by 0.4 weight 0.4
+
+# --- domain-level settings (optional, each at most once) ---------------------------------------
+#
+# `window <ticks>`: how many ticks of history the windowed and temporal rules can see. It must
+# cover the widest window of the pack (`over the last 3 seconds` at one tick per second needs 3).
+# Default 64.
+window 32
+# `score smoothed by <alpha>`: how fast the fused score may move, in (0, 1]. Default 0.25.
+score smoothed by 0.5
+
+# --- the slot table: the contract with the host ------------------------------------------------
+#
+# Every marker of every entity, and every subject marker, is one SLOT, named `<entity>.<marker>`
+# or `<marker>`. The slot order is the declaration order (entities and subject markers in file
+# order, an entity's slots in its kind's marker order), and it is the INGESTION ORDER: the value
+# array a host pushes each tick follows it. This file gives:
+#
+#   0 leader.state   1 leader.damage   2 d1.state   3 d1.damage   4 d2.state   5 d2.damage
+#   6 d3.state       7 d3.damage       8 kill-rate  9 under-fire
+#
+# Hosts push EVERY slot, EVERY tick, in that order: the current state of each entity and the
+# current value of each marker, even when nothing changed. Resolve slot indices and value codes by
+# name once at load (DomainSpec::slot_index / value_code, or tw_config_slot_index /
+# tw_config_value_code), never hard-code them: adding an entity shifts the slots after it.

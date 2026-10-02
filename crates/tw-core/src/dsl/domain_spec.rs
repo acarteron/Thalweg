@@ -5,7 +5,9 @@
 //!
 //! [`parse_domain`] turns the text into a [`DomainSpec`]: the declarations as written, plus a
 //! flattened SLOT table, one slot per subject marker and per (entity, kind marker), in declaration
-//! order. That order is the order a host pushes values in. The spec implements
+//! order. That order is the order a host pushes values in. Two optional domain-level settings,
+//! `window <ticks>` and `score smoothed by <alpha>`, say how much history the engine keeps and how
+//! fast the verdict moves. The spec implements
 //! [`IndicatorRegistry`], so a pack compiles against it directly ([`super::compile_with_domain`]).
 //!
 //! See `docs/entities.md` for the grammar (EBNF), the slot order and the checks.
@@ -145,6 +147,14 @@ pub struct DomainSpec {
     pub entities: Vec<EntityDecl>,
     /// Subject-level markers (bare top-level `marker` lines), in file order.
     pub markers: Vec<MarkerDecl>,
+    /// `window <ticks>`: how many ticks of history the windowed and temporal operators can see,
+    /// an integer in `1 ..= u32::MAX`. `None` when the text does not say, and the engine keeps its
+    /// default.
+    pub window: Option<usize>,
+    /// `score smoothed by <alpha>`: the smoothing of the fused score itself (how fast the verdict
+    /// may move), in `(0, 1]`. `None` when the text does not say, and the engine keeps its
+    /// default.
+    pub score_alpha: Option<f64>,
     slots: Vec<Slot>,
     by_name: HashMap<String, usize>,
 }
@@ -225,9 +235,20 @@ pub fn parse_domain(src: &str) -> Result<DomainSpec, DomainError> {
         msg: e.msg,
         line: e.line,
     })?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        settings: Settings::default(),
+    };
     let decls = p.declarations()?;
-    build(decls)
+    build(decls, p.settings)
+}
+
+/// The domain-level settings, each declared at most once, with the line that declared it.
+#[derive(Default)]
+struct Settings {
+    window: Option<(usize, usize)>,
+    score_alpha: Option<(f64, usize)>,
 }
 
 /// A top-level declaration, kept in file order for the slot table.
@@ -245,6 +266,7 @@ enum Decl {
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    settings: Settings,
 }
 
 impl Parser {
@@ -377,15 +399,70 @@ impl Parser {
                 Some("kind") => out.push(Decl::Kind(self.kind()?)),
                 Some("entity") => out.push(self.entity()?),
                 Some("marker") => out.push(Decl::Marker(self.marker()?)),
+                Some("window") => self.window()?,
+                Some("score") => self.score()?,
                 _ => {
                     return self.err(format!(
-                        "expected a declaration (kind / entity / marker), found {}",
+                        "expected a declaration (kind / entity / marker / window / score), \
+                         found {}",
                         self.describe()
                     ));
                 }
             }
         }
         Ok(out)
+    }
+
+    /// `window <ticks>`: an integer of ticks, at least 1, at most `u32::MAX` (what the C setter
+    /// `tw_config_set_window` takes). Declared at most once.
+    fn window(&mut self) -> Result<(), DomainError> {
+        let line = self.line();
+        self.expect_word("window")?;
+        if let Some((_, at)) = self.settings.window {
+            return err_at(
+                line,
+                format!("'window' is declared twice (first at line {at})"),
+            );
+        }
+        let n = self.number("a window length in ticks")?;
+        if n.fract() != 0.0 || n < 1.0 || n > f64::from(u32::MAX) {
+            return err_at(
+                line,
+                format!(
+                    "window {n} is not a whole number of ticks between 1 and {}",
+                    u32::MAX
+                ),
+            );
+        }
+        self.settings.window = Some((n as usize, line));
+        Ok(())
+    }
+
+    /// `score smoothed by <alpha>`: the smoothing of the fused score, in `(0, 1]` (what the C
+    /// setter `tw_config_set_score_alpha` accepts). Declared at most once.
+    fn score(&mut self) -> Result<(), DomainError> {
+        let line = self.line();
+        self.expect_word("score")?;
+        self.expect_word("smoothed")?;
+        self.expect_word("by")?;
+        if let Some((_, at)) = self.settings.score_alpha {
+            return err_at(
+                line,
+                format!("'score smoothed by' is declared twice (first at line {at})"),
+            );
+        }
+        let a = self.number("a smoothing factor")?;
+        if !(a > 0.0 && a <= 1.0) {
+            return err_at(
+                line,
+                format!(
+                    "score smoothing factor {a} is outside (0, 1] (0 freezes the score, above 1 \
+                     it overshoots)"
+                ),
+            );
+        }
+        self.settings.score_alpha = Some((a, line));
+        Ok(())
     }
 
     /// `kind <name>:` then its markers: the `marker` keywords indented deeper than `kind`.
@@ -588,7 +665,7 @@ fn err_at<T>(line: usize, msg: impl Into<String>) -> Result<T, DomainError> {
 }
 
 /// Validates the declarations across each other and builds the slot table.
-fn build(decls: Vec<Decl>) -> Result<DomainSpec, DomainError> {
+fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError> {
     // Kinds, entities and subject markers share one namespace: a selector names a kind, an entity
     // inside it, and a rule names a subject marker, so one name meaning two of them is refused.
     let mut names: HashMap<String, (&'static str, usize)> = HashMap::new();
@@ -721,6 +798,8 @@ fn build(decls: Vec<Decl>) -> Result<DomainSpec, DomainError> {
         kinds,
         entities,
         markers,
+        window: settings.window.map(|(n, _)| n),
+        score_alpha: settings.score_alpha.map(|(a, _)| a),
         slots,
         by_name,
     })
@@ -1096,6 +1175,61 @@ marker under-fire smoothed by 0.4 weight 0.4
             4,
             "'f.m' would be a second, after 'e.m' (line 3)",
         );
+    }
+
+    #[test]
+    fn window_and_score_smoothing_are_optional_settings() {
+        // Absent: the engine keeps its defaults.
+        let d = squad();
+        assert_eq!((d.window, d.score_alpha), (None, None));
+        // Anywhere at top level, in either order; they add no slot.
+        let d = parse_domain(&format!("score smoothed by 0.5\n{SQUAD}window 96\n")).unwrap();
+        assert_eq!((d.window, d.score_alpha), (Some(96), Some(0.5)));
+        assert_eq!(slot_names(&d), slot_names(&squad()));
+        // Right after a kind's markers, at the kind's column, a setting is not swallowed by it.
+        let d = parse_domain("kind k:\n  marker m\nwindow 1\nentity e is k\n").unwrap();
+        assert_eq!((d.window, slot_names(&d)), (Some(1), vec!["e.m"]));
+        let d = parse_domain("score smoothed by 1\n").unwrap();
+        assert_eq!(d.score_alpha, Some(1.0));
+        let max = u32::MAX;
+        assert_eq!(
+            parse_domain(&format!("window {max}\n")).unwrap().window,
+            Some(max as usize)
+        );
+    }
+
+    #[test]
+    fn settings_are_checked_like_the_c_setters() {
+        for bad in ["0", "0.5", "12.5", "4294967296"] {
+            assert_fails(
+                &format!("marker a\nwindow {bad}\n"),
+                2,
+                "is not a whole number of ticks between 1 and 4294967295",
+            );
+        }
+        assert_fails("window -3\n", 1, "expected a window length in ticks");
+        assert_fails("window\n", 1, "expected a window length in ticks");
+        for bad in ["0", "1.5"] {
+            assert_fails(
+                &format!("\nscore smoothed by {bad}\n"),
+                2,
+                "score smoothing factor",
+            );
+        }
+        assert_fails("score by 0.5\n", 1, "expected 'smoothed'");
+        assert_fails(
+            "window 8\nmarker a\n\nwindow 16\n",
+            4,
+            "'window' is declared twice (first at line 1)",
+        );
+        assert_fails(
+            "score smoothed by 0.5\nscore smoothed by 0.5\n",
+            2,
+            "'score smoothed by' is declared twice (first at line 1)",
+        );
+        // A marker may still be called `window` or `score`: the keyword only opens a declaration.
+        let d = parse_domain("marker window\nmarker score weight 1\n").unwrap();
+        assert_eq!(slot_names(&d), ["window", "score"]);
     }
 
     #[test]

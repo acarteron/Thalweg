@@ -1,0 +1,64 @@
+# Worked example: the "watch" patrol domain of tw-scaphe, converted to a .domain.
+#
+# The subject is ONE PATROL of enemy vessels (one account per patrol: patrol-0, patrol-1, ...).
+# The source (tw-scaphe, src/director/domain.rs) is a hand-written Rust Domain: a registry that
+# maps six marker names to indices with a `match`, constants for the smoothing factors, the
+# weights, the window and the score smoothing, and an ingest that smooths, windows and fuses by
+# hand. Its pack is rules/watch.rules. This file plus watch.rules replace all of that.
+#
+# What the conversion gains over the hand-written registry:
+# - No Rust for the domain. The registry, the Ema fields, the window VecDeque, the weights and the
+#   fusion are gone: the generic marker domain (tw-ffi's MarkerDomain, or tw_config_from_domain
+#   from C) maintains what this text declares. The constants become the clauses below, editable
+#   without recompiling, and the pack is type-checked against them at load.
+# - The vessels exist. The source only knew the patrol as a whole, so the vessels' combat state
+#   (tw-scaphe's CombatState: patrolling, searching, hunting) stayed in the game, invisible to the
+#   rules. Here each vessel is an entity with a categorical state, and rules can say
+#   `vessel(any) state is hunting` or `becomes vessel(role lead) state is lost`.
+# - One impulse fewer. The source pushed a `loss` impulse on the tick a vessel died; here the host
+#   reports the vessel as `lost` and the rules take the edge (`becomes vessel(any) state is lost`),
+#   with an explanation naming the vessel.
+#
+# What stays with the host, by design: `sweep`, the count of pings heard in the last twenty
+# seconds. Counts and joins over raw events stay out of the rules language (a `precedes` cannot
+# pair a ping with the next ping, they are the same event), so the host counts and pushes the
+# result, exactly as the source did.
+
+# A vessel of the patrol. Its state mirrors the game's combat state, plus `lost` once destroyed and
+# `absent` for a slot the patrol does not fill (a patrol of two pushes its third vessel as
+# `absent` on every tick). `patrolling` is first: an unpushed slot reads as patrolling.
+kind vessel:
+  marker state is one of [patrolling, searching, hunting, lost, absent]
+
+# Entities are static: a patrol declares its largest size. The patrol leader carries an
+# attribute, so rules can single it out without naming it.
+entity lead is vessel with role lead
+entity wing-1 is vessel with role wing
+entity wing-2 is vessel with role wing
+
+# Subject markers, one per patrol. Pushed values are the source's: 1.0 on the tick something
+# happened, 0.0 otherwise, except `sweep` (a count).
+#
+# ping: IMPULSE, a vessel of the patrol heard a ping from the player on this tick.
+marker ping
+# exposure: the same ping impulse, smoothed by the core (the source's EXPOSURE_ALPHA, 0.25): rises
+# with each ping, decays every second without one. 60 % of the base vigilance (EXPOSURE_WEIGHT).
+marker exposure smoothed by 0.25 weight 0.6
+# strain: 1.0 on the tick a vessel is lost, smoothed (STRAIN_ALPHA, 0.3). 40 % of the base
+# (STRAIN_WEIGHT).
+marker strain smoothed by 0.3 weight 0.4
+# hit: IMPULSE, a shot of the patrol hit the player on this tick.
+marker hit
+# sweep: pings heard in the last 20 seconds, counted by the host.
+marker sweep
+
+# The source's WINDOW_CAP (96 ticks at one tick per second) and VIGILANCE_ALPHA (0.5).
+window 96
+score smoothed by 0.5
+
+# Slot order, the order the host pushes values in, every tick:
+#   0 lead.state  1 wing-1.state  2 wing-2.state  3 ping  4 exposure  5 strain  6 hit  7 sweep
+#
+# One behavioural difference with the source: there, a tick carrying only a hit left exposure and
+# strain untouched; here every smoothed marker is updated on every tick, so a host that wants that
+# pushes one sample per second (the beat) with the impulses of that second folded in.
