@@ -217,11 +217,28 @@ compete.
 | Scale-out | No (one process; partitioning left to the host) | Single node (HA in commercial editions) | **Yes**, keyed parallelism | Partial | No | **Yes**, Kafka partitions |
 | Fault tolerance | No (in-memory state, no snapshot) | Commercial editions | **Yes**: checkpoints, exactly-once | Partial | Session persistence | **Yes**: changelog topics, exactly-once |
 | Event time, late data | Per-subject order required; late events dropped and counted | Configurable | **Yes**: watermarks, allowed lateness | Partial | Pseudo clock or real time | Yes: grace periods |
-| Cross-subject patterns | No (aggregate accounts as a workaround) | Yes | Within a key; joins elsewhere in Flink | Yes | Yes | Yes (joins) |
+| Cross-subject patterns | No, by design: rules see one subject; the host re-keys or feeds aggregate subjects (below) | Yes (joins, named windows) | Yes: key by any attribute, or unkeyed at parallelism 1; joins across streams | Yes (joins, multi-stream patterns) | Yes (rules join any facts) | Joins and re-keyed aggregations, no patterns |
 | Determinism | **Guaranteed**, bit-exact, golden-tested | Possible with an external clock | Yes under event time and fixed input | Possible | Yes with the pseudo clock | Mostly, with event time |
 | Footprint, latency | Tiny; tens of ns per evaluation | Small; very fast on one node | Cluster overhead; latency typically in ms | Small | Moderate (JVM, rule network) | Depends on Kafka round trips |
 | Connectors | None in this repo (real ones in the studies repo) | Adapters | **Many** (Kafka, files, databases) | Many | Few | Kafka |
 | Licence | GPL-3.0 | GPL v2 plus commercial | Apache 2.0 | Apache 2.0 | Apache 2.0 | Apache 2.0 (ksqlDB: Confluent Community License) |
+
+**Cross-subject patterns.** The gap is narrower than "No" suggests, but it is real. A rule only ever
+sees one subject's markers ([rules-dsl.md](rules-dsl.md), CEP boundary), and the entity design keeps
+that line ([entities.md](entities.md), non-goals). What a host can do today:
+
+- **Choose the subject key.** The key is the host's, so a pattern across accounts on one match
+  becomes a per-subject pattern keyed by `matchid` ([domains.md](domains.md)), as Flink re-keys a
+  stream.
+- **Push an aggregate subject.** bp-integration feeds a sector subject next to its squads, with
+  values the host computes from them.
+- **Group inside a subject:** static entities ([entities.md](entities.md)) let one subject hold a squad's drones, so
+  `drone(any) state is engaged` needs no second subject.
+
+What stays out of reach: correlating two keys in one rule (an account and a device, a card and a
+merchant), so fraud rings, multi-accounting and collusion need a join upstream (Flink, Kafka
+Streams) whose output reaches Thalweg as markers. Each workaround also moves logic into host code,
+where it has no provenance in the explanation.
 
 **Pros and cons against Thalweg**
 
