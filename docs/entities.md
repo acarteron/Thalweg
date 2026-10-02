@@ -1,9 +1,11 @@
 # Entities and categorical values: design note
 
-Status: proposed, 2026-10-02. Status: steps 1 and 2 implemented: categorical markers (`<marker>
-is <value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)) and the `.domain`
-parser with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below). Steps 3
-to 5 are not.
+Status: proposed, 2026-10-02. Status: steps 1 to 3 implemented: categorical markers (`<marker>
+is <value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)), the `.domain` parser
+with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below), and kinds,
+entities and selectors in rules (step 3 implemented: see "The rules surface" and
+[rules-dsl.md](rules-dsl.md#entity-selectors-kindpick-marker-test) for the grammar). Steps 4 and
+5 are not.
 
 A rule can name several **entities inside one subject** (the drones of a squad, the sensors of a
 home, the cards of a customer) and test **categorical values** (`is engaged`, `becomes destroyed`).
@@ -135,15 +137,16 @@ value: a host pushes every slot, every tick.
 slot name (`d1.state is engaged`, `kill-rate high`), and a categorical slot reports its value set.
 `tw_core::dsl::compile_with_domain(rules, domain)` parses both and returns the spec with the
 compiled pack; `DomainSpec::slot_index` and `DomainSpec::value_code` let a host resolve names and
-codes once at load. A kind's marker alone (`state`) is not a slot until selectors exist (step 3).
+codes once at load. A kind's marker alone (`state`) is not a slot: it is reached through its
+entity (`d1.state`) or a selector (`drone(any) state`).
 
 ## The rules surface
 
 ```
 rule squad_engaged:
-  when drone(any) state is engaged for at least 3 seconds
+  when drone(any) state is engaged over the last 3 seconds
   then add 10 points
-  because "A drone has been engaged for three seconds."
+  because "A drone has been engaged on every tick of the last three seconds."
 
 rule leader_down:
   when becomes drone(role command) state is destroyed
@@ -156,19 +159,36 @@ rule all_fleeing:
   because "Every drone is fleeing."
 ```
 
+(As first sketched, `squad_engaged` read `for at least 3 seconds`; a duration filter only feeds a
+temporal operator, so a level rule says it with a window. The window quantifies each tick: some
+drone was engaged on every one, not necessarily the same drone. The pack above is compiled by the
+`the_documented_rules_surface_compiles` test.)
+
 - **Selectors:** `kind(<entity name>)`, `kind(any)`, `kind(all)`, `kind(none)`, and
   `kind(<attribute> <value>)` (Maloya's `Presence(Kitchen)` becomes `presence(location kitchen)`).
+  An attribute selector matching ONE entity is that entity's slot; matching SEVERAL, it reads as
+  `any` (on a state: some of them; under `becomes`: one edge each). This is Maloya's reading of
+  `Presence(Kitchen)`, and it degrades gracefully: a second kitchen sensor widens the rule instead
+  of breaking the build. The alternative, an error, would make a domain edit break packs that
+  compiled; a pack that means "every scout" writes it once `all` combines with an attribute (not
+  in this step).
 - **Categorical tests:** `<marker> is <value>` and `becomes <marker> is <value>`. The existing
   numeric comparators (`high`, `above N`) stay for numeric markers.
 - **A kind with one marker** can omit its name: `drone(any) is engaged`.
 - **Selectors in groups:** `group fleet = drone(any) hull` names a slot set once for reuse across
-  rules. A group cannot mix numeric and categorical markers, since `is high` and `is engaged` cannot
-  apply to the same set.
+  rules (`any` and `all` both name every matching slot; `none` is refused). A group cannot mix
+  numeric and categorical markers, since `is high` and `is engaged` cannot apply to the same set,
+  nor categorical markers of different value sets. A categorical group is tested with `any of g is
+  engaged`, `all of g are engaged`, `none of g is engaged`.
+- **Only against a domain.** A selector compiles with `compile_with_domain` (or against a
+  `DomainSpec`); against a registry written in code it is an error saying a domain is required.
 - **Kind names come from the domain.** Thalweg knows no kind: `drone` is the template's
   placeholder, and a host declares its own (`kind hellblade:` in a game, `kind card:` in fraud,
   `kind presence:` in a home). A kind name follows the identifier rule (`[A-Za-z][A-Za-z0-9_-]*`,
   lowercase with hyphens recommended, like `kill-rate`) and must not collide with a marker, a group
-  or a keyword of the language (`any`, `all`, `none`); a collision is a compile error.
+  or a keyword of the language (`any`, `all`, `none`); a collision is a compile error. (The
+  `.domain` parser refuses the first and the last; the `.rules` resolver refuses a group named
+  like a kind, an entity or a slot.)
 
 ## How it compiles
 
@@ -203,7 +223,10 @@ rarely what an author means. `becomes drone(any) state is engaged` fires at tick
 tick fire once, and the explanation names both entities).
 
 The other readings stay expressible: `becomes (drone(any) state is destroyed)` is the edge of the
-quantified state, so it fires on the first loss only. A cumulative "each has become engaged at some
+quantified state, so it fires on the first loss only. (As built, the per-entity reading applies
+when the selector is the whole state of the `becomes`; a parenthesis or a compound state, such as
+`becomes drone(any) state is destroyed and kill-rate high`, takes the edge of the state as
+written. The timeline above is the `the_three_drone_timeline` test.) A cumulative "each has become engaged at some
 point" would need a new keyword (`each`), left out until a host needs it.
 
 - **Codes:** a categorical value is stored as its index in the value set. `Snapshot.markers` stays
@@ -215,7 +238,10 @@ point" would need a new keyword (`each`), left out until a host needs it.
 - **Refused on categorical markers:** smoothing, drift tracking and score weights. A categorical
   marker feeds rules, not the fused base.
 - **Provenance:** the expansion keeps the slot names, so the explanation names the entity that
-  matched ("d3.state became destroyed"), not only the rule.
+  matched, not only the rule. As built: `or#2(becomes d3.state is destroyed)` for one edge,
+  `or#0,1(becomes d1.state is destroyed; becomes d2.state is destroyed)` for two on one tick (the
+  rule fires once), `becomes all[d1.state, d2.state, d3.state] is engaged` for a quantified state,
+  and `any[d1.state, d2.state, d3.state] is engaged (matched d2.state)` for a level `any`.
 - **Determinism:** the slot order is the declaration order; quantifiers iterate it in that order.
 
 ## The C ABI
@@ -256,3 +282,5 @@ point" would need a new keyword (`each`), left out until a host needs it.
 - Selectors are allowed in group declarations (see "The rules surface").
 - On events, `any` is the `or` of per-entity edges; `all` and `none` take the edge of the quantified
   state (see "How it compiles").
+- (Step 3) An attribute selector matching several entities reads as `any` (see "The rules
+  surface").

@@ -25,8 +25,8 @@ pub mod parser;
 pub mod resolve;
 
 pub use ast::{
-    Bound, Comparator, Condition, Duration, Effect, EventExpr, Predicate, Program, Span, StateExpr,
-    Timebase, Trigger, WindowQuantifier,
+    Bound, Comparator, Condition, Duration, Effect, EventExpr, Pick, Predicate, Program,
+    Quantifier, Selector, Span, StateExpr, Test, Timebase, Trigger, WindowQuantifier,
 };
 pub use domain_spec::{
     DomainError, DomainSpec, Drift, EntityDecl, KindDecl, MarkerDecl, MarkerType, Numeric, Slot,
