@@ -1,0 +1,70 @@
+# Worked example: tw-scaphe's "watch" pack (rules/watch.rules), compiled against watch.domain.
+#
+# What the director decides: the patrol's VIGILANCE (0..100, which the game turns into a wider
+# field of view and longer alerts) and DECISIONS (flags): `converge` (leave the territory and
+# search the last point heard), `reinforce` (call reinforcements), and, new with entities,
+# `regroup`. Perception, ranges and steering stay in the game. Time axis: game seconds, one tick
+# per second.
+#
+# The first five rules are the source's, with `loss` replaced by the edge of a vessel's state. The
+# last ones need entities, which the source could not express.
+
+bonus cap 45
+
+# A ping heard: the patrol knows someone is looking for it.
+rule ping_heard:
+  when ping above 0.5
+  then add 25 points
+  because "A ping heard: the patrol knows someone is searching for it."
+
+# Pings in a row: someone is sweeping the sector with sonar. Vigilance stays raised while at least
+# two pings fit in the window (the host counts them in `sweep`).
+rule sonar_sweep:
+  when sweep above 1.5
+  then add 20 points
+  because "Pings in a row: someone is sweeping the sector with sonar."
+
+# The second ping within twenty seconds: the patrol leaves its territory and searches the last
+# point heard. A lone ping is not enough (it may come from far away, in passing); two close pings
+# are a hunt.
+rule converge_on_sweep:
+  when becomes sweep above 1.5
+  then flag on converge
+  because "Two pings within 20 s: the patrol converges on the last point heard."
+
+# A vessel lost: the patrol knows it is under attack. The source tested a `loss` impulse; the edge
+# of the state is the same tick, and the explanation names the vessel.
+rule loss_alarm:
+  when becomes vessel(any) state is lost
+  then add 20 points
+  because "A vessel lost: the patrol knows it is under attack."
+
+rule call_reinforcements:
+  when becomes vessel(any) state is lost
+  then flag on reinforce
+  because "A vessel lost: the patrol calls reinforcements."
+
+# Nothing heard, nothing lost for a while, and no vessel in pursuit: vigilance falls back. Not
+# while a ping still fits in the sweep window (the smoothed exposure decays faster than the
+# window, and calm was declared in the middle of a hunt).
+rule calm_waters:
+  when (not exposure above 0.08)
+   and (not strain above 0.08)
+   and (not sweep above 0.5)
+   and vessel(none) state is hunting
+  then dampen by 0.85
+  because "Nothing heard for a while: vigilance falls back."
+
+# --- new with entities ----------------------------------------------------------------------
+
+# A vessel is hunting the player: the patrol as a whole stays alert, whatever the pings say.
+rule in_pursuit:
+  when vessel(any) state is hunting
+  then add 10 points
+  because "A vessel of the patrol is hunting the player."
+
+# The patrol lost its leader: the wings regroup (a decision the game may map to a retreat).
+rule lead_lost:
+  when becomes vessel(role lead) state is lost
+  then flag on regroup
+  because "The patrol lost its lead vessel."

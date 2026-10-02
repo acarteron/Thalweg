@@ -152,8 +152,10 @@ TwConfig *tw_config_new(void);
  * is raw; `weight W` is its share of the base score (0 when absent: it feeds rules only); `drift D L`
  * points the drift detector at that slot, restarting on signal. A categorical marker (`is one of`)
  * is raw with weight 0: you push its value's CODE (tw_config_value_code) as a double. The window
- * and the score smoothing keep their defaults (64 ticks, 0.25): use tw_config_set_window and
- * tw_config_set_score_alpha.
+ * and the score smoothing come from the text's `window N` (whole ticks, >= 1) and `score smoothed
+ * by A` (A in (0, 1]) when it declares them, and keep their defaults (64 ticks, 0.25) otherwise:
+ * no setter call is needed. tw_config_set_window and tw_config_set_score_alpha still override
+ * them.
  *
  * The config keeps the declaration, and tw_engine_create compiles the pack against it, so entity
  * selectors (`hellblade(any)`, `hellblade(all)`, `hellblade(bravo)`, `hellblade(role command)`) and
@@ -235,14 +237,16 @@ bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double la
 
 /*
  * How many ticks of history the windowed and temporal operators can see. MUST cover the widest
- * window any rule asks for, or those rules can never match. Default 64.
+ * window any rule asks for, or those rules can never match. Default 64, or the `window` of the
+ * .domain text (this call overrides it).
  */
 void tw_config_set_window(TwConfig *cfg, uint32_t ticks);
 
 /*
- * Smoothing of the fused score itself: how fast the verdict may move. Default 0.25. Returns false,
- * and keeps the previous value, if `alpha` is outside (0, 1]. (It used to return void; a host built
- * against that older declaration keeps working and simply ignores the result.)
+ * Smoothing of the fused score itself: how fast the verdict may move. Default 0.25, or the `score
+ * smoothed by` of the .domain text (this call overrides it). Returns false, and keeps the previous
+ * value, if `alpha` is outside (0, 1]. (It used to return void; a host built against that older
+ * declaration keeps working and simply ignores the result.)
  */
 bool tw_config_set_score_alpha(TwConfig *cfg, double alpha);
 

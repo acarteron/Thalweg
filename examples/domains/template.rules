@@ -1,0 +1,81 @@
+# Thalweg rules template, compiled against template.domain.
+#
+# Every selector form of the rules surface, one rule each. A selector names a kind of the domain
+# and picks entities in it: `drone(any)`, `drone(all)`, `drone(none)`, by entity name
+# (`drone(d3)`), by attribute (`drone(role scout)`). It expands at compile time into the matching
+# slots, in slot order; the explanation of a fired rule names the entity that matched. See
+# docs/rules-dsl.md ("Entity selectors") and docs/entities.md.
+#
+# The thresholds below are illustrative, not calibrated.
+
+bonus cap 40
+
+# A GROUP from a selector: names a slot set once, for reuse. `any` and `all` both name every
+# matching slot here (the quantifier comes with the test: `any of`, `all of`, `none of`).
+group squad-damage = drone(any) damage
+# A categorical group: the states of the entities with attribute `role scout` (d1, d2).
+group scouts = drone(role scout) state
+
+# any (level): some drone is engaged on every tick of the last three seconds (not necessarily the
+# same drone on each tick).
+rule squad_engaged:
+  when drone(any) state is engaged over the last 3 seconds
+  then add 10 points
+  because "A drone has been engaged for three seconds."
+
+# Categorical test on a group: a scout is engaged.
+rule scout_contact:
+  when any of scouts is engaged
+  then flag on scout-contact
+  because "A scout is in contact."
+
+# By attribute, under `becomes`: the rising edge of the leader's state (one entity has
+# `role command`, so this is its slot).
+rule leader_down:
+  when becomes drone(role command) state is destroyed
+  then flag on regroup
+  because "The squad lost its leader."
+
+# By name: one entity's slot, the same as `d3.state is fleeing`.
+rule rear_breaks:
+  when drone(d3) state is fleeing
+  then add 5 points
+  because "The rear drone is fleeing."
+
+# `becomes` on any: one edge PER DRONE, so it fires on each loss (once per tick, naming every
+# drone lost on that tick).
+rule drone_lost:
+  when becomes drone(any) state is destroyed
+  then flag on drone-lost
+  because "A drone was destroyed."
+
+# Parenthesised `becomes (... any ...)`: the edge of the quantified STATE "some drone is
+# destroyed", so it fires once, on the first loss.
+rule first_loss:
+  when becomes (drone(any) state is destroyed)
+  then flag on first-loss
+  because "The squad lost its first drone."
+
+# `becomes` on all: the edge of "every drone is destroyed".
+rule squad_wiped:
+  when becomes drone(all) state is destroyed
+  then flag on wiped
+  because "Every drone is destroyed."
+
+# all (level), with a dampening effect.
+rule all_fleeing:
+  when drone(all) state is fleeing
+  then dampen by 0.5
+  because "Every drone is fleeing."
+
+# none, combined with a subject marker.
+rule holding_under_fire:
+  when drone(none) state is fleeing and under-fire high
+  then add 5 points
+  because "Under fire, and no drone breaks."
+
+# A numeric group, quantified in the test.
+rule battered:
+  when all of squad-damage are high
+  then add 8 points
+  because "Every drone is damaged."

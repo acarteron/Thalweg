@@ -1,11 +1,12 @@
 # Entities and categorical values: design note
 
-Status: proposed, 2026-10-02. Status: steps 1 to 4 implemented: categorical markers (`<marker>
+Status: implemented (steps 1 to 5), 2026-10-02: categorical markers (`<marker>
 is <value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)), the `.domain` parser
 with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below), kinds,
 entities and selectors in rules (step 3 implemented: see "The rules surface" and
 [rules-dsl.md](rules-dsl.md#entity-selectors-kindpick-marker-test) for the grammar), and the C ABI
-(step 4 implemented, tw-ffi 0.4.0: see "The C ABI"). Step 5 is not.
+(step 4, tw-ffi 0.4.0: see "The C ABI"), and the template with a worked conversion (step 5: see
+"The template and the worked example").
 
 A rule can name several **entities inside one subject** (the drones of a squad, the sensors of a
 home, the cards of a customer) and test **categorical values** (`is engaged`, `becomes destroyed`).
@@ -42,7 +43,9 @@ port had flattened it into an anonymous vector of markers.
 
 ## The domain declaration (`.domain`)
 
-The template, as Thalweg would ship it in `examples/domains/template.domain`:
+The template as first sketched (the shipped, annotated version is
+[examples/domains/template.domain](../examples/domains/template.domain); see "The template and the
+worked example"):
 
 ```
 # A domain declares WHAT exists in one subject. It holds no threshold and no decision:
@@ -76,7 +79,7 @@ The text is read by the `.rules` lexer (same comments, numbers, identifiers and 
 `DomainSpec`.
 
 ```ebnf
-domain      = { kind | entity | marker } ;
+domain      = { kind | entity | marker | setting } ;
 kind        = "kind" name ":" marker { marker } ;      (* markers indented deeper than "kind" *)
 entity      = "entity" name "is" name [ "with" attribute { "," attribute } ] ;
 attribute   = name name ;                              (* attribute name, then its value *)
@@ -85,8 +88,18 @@ clause      = "is" "one" "of" "[" name { "," name } "]"   (* categorical *)
             | "smoothed" "by" number                      (* alpha in (0, 1] *)
             | "weight" number                             (* share of the base score *)
             | "drift" number number ;                     (* Page-Hinkley delta >= 0, lambda > 0 *)
+setting     = "window" number                         (* whole ticks, 1 .. 2^32-1 *)
+            | "score" "smoothed" "by" number ;           (* alpha in (0, 1] *)
 name        = ident without "." ;
 ```
+
+- **Domain-level settings** (step 5). `window <ticks>` is how many ticks of history the windowed
+  and temporal operators see; `score smoothed by <alpha>` is the smoothing of the fused score.
+  Each is optional and declared at most once, anywhere at top level, and adds no slot. They are
+  checked like the C setters (`window` a whole number from 1 to `u32::MAX`, alpha in `(0, 1]`) and
+  stored as `DomainSpec::window` and `DomainSpec::score_alpha`; absent, the engine keeps its
+  defaults (64 ticks, 0.25). `window` and `score` only open a declaration: a marker may still be
+  called `window` (`marker window`).
 
 - **Where a kind ends.** The lexer is not indentation-sensitive, but it records each token's column,
   and the parser uses it at one place only: a `marker` belongs to the `kind` above it when the
@@ -267,7 +280,10 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
 - **Maintenance from the text.** Numeric: `smoothed by` gives a smoothed marker with that alpha,
   otherwise raw; `weight` (default 0); `drift` points the detector at that slot with the core's
   default policy (restart on signal). Categorical: raw, weight 0, no drift. Window and score
-  smoothing keep their defaults (64 ticks, 0.25) and are set with the existing setters.
+  smoothing come from the text's `window` and `score smoothed by` (step 5, tw-ffi 0.4.1), and keep their defaults
+  (64 ticks, 0.25) when it does not declare them; `tw_config_set_window` and
+  `tw_config_set_score_alpha` still override them, so a host built from a `.domain` needs no setter
+  call.
 - **The config keeps the `DomainSpec`**, and `tw_engine_create` compiles the pack against it, so
   selectors and `is <value>` work through the ABI and the provenance names entities and values
   (`contact[any[alpha.state, bravo.state, charlie.state] is engaged (matched bravo.state) @ 1s]`).
@@ -293,8 +309,37 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
 |---|---|
 | The `.domain` grammar, its parser and its compile-time checks | Their domain: kinds, entities, markers |
 | `examples/domains/template.domain`, annotated | The `.rules` pack compiled against it |
-| A native Rust template: a `Domain` whose registry comes from a `.domain` text | How the game or service turns observations into values |
+| A native Rust template: `crates/tw-ffi/examples/domain_template.rs` | How the game or service turns observations into values |
 | `tw_config_from_domain` for C and C++ hosts | Their facts and derivations (bp-integration's five verbs stay host side) |
+
+## The template and the worked example
+
+As built (step 5):
+
+- [examples/domains/template.domain](../examples/domains/template.domain) and
+  [template.rules](../examples/domains/template.rules): a generic squad (kind `drone`, four entities
+  with a `role` attribute, a categorical `state`, a smoothed numeric `damage`, two weighted subject
+  markers, one with drift, `window` and `score smoothed by`), every construct explained in
+  comments, and a pack using every selector form (any, all, none, by name, by attribute, `becomes`
+  on any and all, `becomes (... any ...)`, groups from selectors, categorical `is`), one commented
+  rule each.
+- The native Rust template, [crates/tw-ffi/examples/domain_template.rs](../crates/tw-ffi/examples/domain_template.rs)
+  (`cargo run -p tw-ffi --example domain_template`): it embeds the pair with `include_str!`,
+  builds `Config::from_domain` and `MarkerDomain`, resolves slot and value names once, pushes a
+  ten-tick scenario and prints each verdict with its explanation. It lives in `tw-ffi` because the
+  generic marker-driven domain is there (the crate is also an `rlib`): a Rust host needs no
+  `Domain` impl of its own, and runs the same engine a C host reaches through
+  `tw_config_from_domain`. A second, minimal `Domain` in `tw-core/examples` would have duplicated
+  the smoothing, windowing and fusion, and could drift from the ABI.
+- [examples/domains/watch.domain](../examples/domains/watch.domain) and
+  [watch.rules](../examples/domains/watch.rules): tw-scaphe's patrol domain (a hand-written
+  registry and `Domain` in Rust) converted. The vessels become entities of a kind `vessel` with a
+  categorical state (the game's combat states, plus `lost` and `absent`), the `loss` impulse
+  becomes the edge `becomes vessel(any) state is lost`, the constants become clauses, and `sweep`
+  (a count of pings over twenty seconds) stays a subject marker the host computes and pushes,
+  since counts stay out of rules.
+- `crates/tw-ffi/tests/domain_examples.rs` compiles both pairs and replays the template scenario
+  and a patrol scenario with asserted flags, so neither can rot.
 
 ## Non-goals
 

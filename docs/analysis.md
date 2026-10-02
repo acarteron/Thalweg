@@ -320,7 +320,7 @@ Gate A: licence decided, bwin baseline and challenger recorded, libraries vendor
   check mode). Done when a changed parameter list fails CI.
 - [ ] Threshold reachability report on recorded sessions, reusing the scenario format. Done when an
   unreachable threshold shows up before play-testing.
-- [ ] Static entities and categorical values, declared in a `.domain` file the Thalweg user writes,
+- [x] Static entities and categorical values, declared in a `.domain` file the Thalweg user writes,
   from a template Thalweg ships ([entities.md](entities.md)). Done when a host's pack can say
   `drone(any) state is engaged` and the explanation names the entity that matched.
 
