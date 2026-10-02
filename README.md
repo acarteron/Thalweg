@@ -44,7 +44,7 @@ engine in replay mode, so demo, quantified proof and production run the same log
 | [docs/glossary.md](docs/glossary.md) | Acronyms used across the docs (ANJ, RG, AUC, FPR, ROC, ...). |
 | [docs/improvements.md](docs/improvements.md) | Improvement backlog: defects found by *using* the core from a host, each with evidence, cause and the cost of fixing it. |
 | [docs/analysis.md](docs/analysis.md) | Analysis and positioning: principles, current and possible uses, advantages and limits, comparison with gambling, fraud, game AI and CEP tools, and the phased plan. |
-| [docs/entities.md](docs/entities.md) | Design note (proposed; steps 1 and 2 built): static entities and categorical values in a subject, the `.domain` declaration and its grammar, and the template Thalweg ships. |
+| [docs/entities.md](docs/entities.md) | Design note (implemented): static entities and categorical values in a subject, the `.domain` declaration and its grammar, and the template Thalweg ships. |
 
 The as-built indicator/rule reference, the real-data validation findings and the calibrated
 packs live in the private studies repo, not here (this repo ships mechanism, not numbers).
@@ -86,6 +86,7 @@ thalweg/
       domain.rs      the marker-driven domain: a host DECLARES markers/smoothing/drift, no Rust
       lib.rs         the C ABI (marshalling only), include/tw_thalweg.h is the contract
   examples/rules/    default (uncalibrated) DSL packs: gambling.rules, fraud.rules
+  examples/domains/  .domain + .rules pairs: the annotated template, and the watch conversion
   web/               dashboard stub (build/run notes + example validation JSON, no live scope yet)
 ```
 
@@ -153,6 +154,17 @@ reusable primitives (`PageHinkley` drift, `Ema` smoothing, `RulePack` thresholdi
 `level_of` banding, `stats`) are there to compose. `tw-gambling` is the worked example;
 `Engine::new(MyDomain::new())` is all the wiring, and `engine.state(account)` reads back
 any domain-defined fields.
+
+A domain that is only markers, entities and rules needs no Rust at all: declare it in a
+`.domain` file (kinds, entities with attributes, categorical and numeric markers, smoothing,
+weights, drift, window) and write its `.rules` pack against it. Start from
+[examples/domains/template.domain](examples/domains/template.domain) and its
+[template.rules](examples/domains/template.rules); `cargo run -p tw-ffi --example domain_template`
+runs the pair from Rust ([domain_template.rs](crates/tw-ffi/examples/domain_template.rs)), and C
+or C++ hosts load the same text with `tw_config_from_domain` (see
+[tw_thalweg.h](crates/tw-ffi/include/tw_thalweg.h)). [watch.domain](examples/domains/watch.domain)
+converts an existing hand-written game domain; [docs/entities.md](docs/entities.md) has the
+grammar.
 
 ## Plugging in real data
 

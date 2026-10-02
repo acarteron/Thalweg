@@ -154,7 +154,9 @@ pub extern "C" fn tw_config_new() -> *mut TwConfig {
 /// with that alpha, otherwise it is raw; `weight` is its share of the base score (0 by default);
 /// `drift` points the drift detector at that slot, restarting on signal (the core's default). A
 /// categorical marker (`is one of [...]`) is raw with weight 0, and carries a code. The window and
-/// the score smoothing keep their defaults; set them with the usual setters.
+/// the score smoothing come from `window <ticks>` and `score smoothed by <alpha>` when the text
+/// declares them, and keep their defaults (64 ticks, 0.25) otherwise; [`tw_config_set_window`] and
+/// [`tw_config_set_score_alpha`] still override them.
 ///
 /// The config keeps the declaration, so [`tw_engine_create`] compiles the pack against it: entity
 /// selectors and categorical tests resolve. A config built this way refuses
@@ -1670,6 +1672,44 @@ rule wing_lost:
                     .to_str()
                     .unwrap()
                     .contains("UTF-8")
+            );
+        }
+    }
+
+    /// `window` and `score smoothed by` in the text configure the engine with no setter call; the
+    /// setters still override them, and a bad setting is a domain error with its line.
+    #[test]
+    fn a_domain_sets_its_window_and_score_smoothing() {
+        unsafe {
+            let mut err = [0 as c_char; 256];
+            let cfg = tw_config_from_domain(
+                c"marker load weight 1\nwindow 12\nscore smoothed by 0.6\n".as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(!cfg.is_null());
+            assert_eq!(
+                ((*cfg).inner.window_cap, (*cfg).inner.score_alpha),
+                (12, 0.6)
+            );
+            tw_config_set_window(cfg, 40);
+            assert!(tw_config_set_score_alpha(cfg, 0.3));
+            assert_eq!(
+                ((*cfg).inner.window_cap, (*cfg).inner.score_alpha),
+                (40, 0.3)
+            );
+            tw_config_free(cfg);
+
+            let cfg = tw_config_from_domain(
+                c"marker load\n\nwindow 0\n".as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(cfg.is_null());
+            let message = CStr::from_ptr(err.as_ptr()).to_str().unwrap();
+            assert!(
+                message.contains("window") && message.contains("line 3"),
+                "{message}"
             );
         }
     }
