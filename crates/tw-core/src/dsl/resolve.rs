@@ -1,7 +1,9 @@
 //! Name resolution: binds the parser's textual names to indices against a domain's indicator
-//! registry, inlines groups to their member indices, and validates channel weights. An unknown
-//! marker or group name is a COMPILE ERROR, not a silent miss. Output is a [`Program<Resolved>`]
-//! the evaluator can walk without further lookups.
+//! registry, inlines groups to their member indices, turns categorical values into their codes,
+//! and validates channel weights. An unknown marker, group or value is a COMPILE ERROR, not a
+//! silent miss, and so is a test that does not fit the marker's type (`is <value>` on a numeric
+//! marker, `high` on a categorical one). Output is a [`Program<Resolved>`] the evaluator can walk
+//! without further lookups.
 
 use super::ast::*;
 use std::collections::HashMap;
@@ -14,6 +16,19 @@ pub trait IndicatorRegistry {
     fn marker_index(&self, name: &str) -> Option<usize>;
     /// The number of markers (the width of an indicator vector / a snapshot).
     fn marker_count(&self) -> usize;
+    /// The declared, ordered value set of marker `idx` if it is CATEGORICAL, `None` if it is
+    /// numeric (the default, so a domain with numeric markers only implements nothing).
+    ///
+    /// A categorical marker carries a CODE in the snapshot: the index of its current value in this
+    /// set, stored as an `f64` (`0.0` for the first value, `1.0` for the second, ...), so
+    /// [`super::Snapshot::markers`] keeps its layout. `<marker> is <value>` compiles to an exact
+    /// equality against that code; a NaN or non-integral value in the slot matches no value.
+    ///
+    /// Borrowed strings, so a registry can answer from `'static` tables or from names it owns.
+    /// Asked only at compile time.
+    fn marker_values(&self, _idx: usize) -> Option<Vec<&str>> {
+        None
+    }
 }
 
 /// A resolution failure, with a message suitable for showing the rule author.
@@ -48,6 +63,34 @@ pub enum CompileError {
     /// banded score; a rule has none to read (the context default of 0 would make `score >= 0`
     /// always true and `score >= 1` never).
     ScoreOutsideChannel,
+    /// `<marker> is <value>` on a NUMERIC marker: only a categorical marker has values.
+    NotCategorical {
+        marker: String,
+        value: String,
+    },
+    /// `<marker> is <value>` with a value outside the marker's declared set. `expected` is the
+    /// set, in declaration order, so the message can list it.
+    UnknownValue {
+        marker: String,
+        value: String,
+        expected: Vec<String>,
+    },
+    /// A magnitude test (`high`, `strong`, `above N`, `above population quantile Q`) on a
+    /// CATEGORICAL marker, whose value is a code, not a magnitude. `test` is the test as written.
+    NotNumeric {
+        marker: String,
+        test: String,
+    },
+    /// A group holding a categorical marker, used with `is high` / `are high`.
+    CategoricalInGroup {
+        group: String,
+        marker: String,
+    },
+    /// A channel weighting a categorical marker: a code is not a magnitude to fuse into a score.
+    CategoricalWeight {
+        channel: String,
+        marker: String,
+    },
     /// `error` happened while resolving rule `rule`.
     InRule {
         rule: String,
@@ -98,6 +141,34 @@ impl core::fmt::Display for CompileError {
                 f,
                 "a score predicate is only valid in a channel's actionable condition"
             ),
+            CompileError::NotCategorical { marker, value } => write!(
+                f,
+                "marker '{marker}' is numeric: '{marker} is {value}' needs a categorical marker \
+                 (test a numeric one with high / strong / above N)"
+            ),
+            CompileError::UnknownValue {
+                marker,
+                value,
+                expected,
+            } => write!(
+                f,
+                "unknown value '{value}' for marker '{marker}': expected one of {}",
+                expected.join(", ")
+            ),
+            CompileError::NotNumeric { marker, test } => write!(
+                f,
+                "marker '{marker}' is categorical: '{test}' compares a magnitude \
+                 (test a value with '{marker} is <value>')"
+            ),
+            CompileError::CategoricalInGroup { group, marker } => write!(
+                f,
+                "group '{group}' holds categorical marker '{marker}': 'is high' compares magnitudes"
+            ),
+            CompileError::CategoricalWeight { channel, marker } => write!(
+                f,
+                "channel '{channel}' weights categorical marker '{marker}': only a numeric marker \
+                 feeds a score"
+            ),
             CompileError::InRule { rule, error } => write!(f, "in rule '{rule}': {error}"),
             CompileError::InChannel { channel, error } => {
                 write!(f, "in channel '{channel}': {error}")
@@ -134,7 +205,21 @@ impl IndicatorRegistry for Recording<'_> {
     fn marker_count(&self) -> usize {
         self.inner.marker_count()
     }
+    fn marker_values(&self, idx: usize) -> Option<Vec<&str>> {
+        self.inner.marker_values(idx)
+    }
 }
+
+/// A group as the resolver keeps it: its member indices, plus the NAME of its first categorical
+/// member if it has one. The group itself is legal (a later selector may well name a set of
+/// categorical slots); it is its use with `is high` that is refused, and the message names the
+/// member that makes it so.
+struct GroupInfo {
+    members: Vec<usize>,
+    categorical: Option<String>,
+}
+
+type Groups = HashMap<String, GroupInfo>;
 
 /// Resolves a parsed program against `reg`. Returns the resolved program or the first error.
 pub fn resolve(
@@ -150,7 +235,7 @@ pub fn resolve(
     let reg: &dyn IndicatorRegistry = &recording;
     // Build the group table (name -> member indices), erroring on a duplicate name or an
     // unknown member marker.
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut groups: Groups = HashMap::new();
     for g in &prog.groups {
         if groups.contains_key(&g.name) {
             return Err(CompileError::DuplicateGroup(g.name.clone()));
@@ -164,7 +249,19 @@ pub fn resolve(
                 group: g.name.clone(),
                 error: Box::new(error),
             })?;
-        groups.insert(g.name.clone(), members);
+        let categorical = g
+            .members
+            .iter()
+            .zip(&members)
+            .find(|(_, idx)| reg.marker_values(**idx).is_some())
+            .map(|(name, _)| name.clone());
+        groups.insert(
+            g.name.clone(),
+            GroupInfo {
+                members,
+                categorical,
+            },
+        );
     }
 
     let mut rules: Vec<Rule<Resolved>> = Vec::with_capacity(prog.rules.len());
@@ -200,6 +297,12 @@ pub fn resolve(
         let mut sum = 0.0;
         for (name, w) in &c.weights {
             let idx = marker(reg, name).map_err(in_channel)?;
+            if reg.marker_values(idx).is_some() {
+                return Err(CompileError::CategoricalWeight {
+                    channel: c.id.clone(),
+                    marker: name.clone(),
+                });
+            }
             // By index, not by name, so two names the registry binds to one marker are caught too.
             if weights.iter().any(|(seen, _)| *seen == idx) {
                 return Err(CompileError::DuplicateWeight {
@@ -231,6 +334,14 @@ pub fn resolve(
         }
     }
 
+    // The value sets, so provenance names a value instead of its code. Empty for a numeric marker.
+    let marker_values = (0..reg.marker_count())
+        .map(|idx| {
+            reg.marker_values(idx)
+                .map(|vs| vs.into_iter().map(str::to_string).collect())
+                .unwrap_or_default()
+        })
+        .collect();
     // Collapse the recorded pairs into a table indexed like a snapshot. A marker the pack never
     // mentioned keeps an empty entry, and provenance falls back to `m{idx}` for it.
     let mut marker_names = vec![String::new(); recording.marker_count()];
@@ -248,6 +359,7 @@ pub fn resolve(
         bonus_cap: prog.bonus_cap,
         timebase: prog.timebase,
         marker_names,
+        marker_values,
     })
 }
 
@@ -256,11 +368,67 @@ fn marker(reg: &dyn IndicatorRegistry, name: &str) -> Result<usize, CompileError
         .ok_or_else(|| CompileError::UnknownMarker(name.to_string()))
 }
 
-fn group(groups: &HashMap<String, Vec<usize>>, name: &str) -> Result<Vec<usize>, CompileError> {
-    groups
+/// A marker under a MAGNITUDE test (`test`, as written): refused if the marker is categorical.
+fn numeric_marker(
+    reg: &dyn IndicatorRegistry,
+    name: &str,
+    test: impl FnOnce() -> String,
+) -> Result<usize, CompileError> {
+    let idx = marker(reg, name)?;
+    if reg.marker_values(idx).is_some() {
+        return Err(CompileError::NotNumeric {
+            marker: name.to_string(),
+            test: test(),
+        });
+    }
+    Ok(idx)
+}
+
+/// `<marker> is <value>`: the marker's index and the value's code (its position in the set).
+fn categorical_value(
+    reg: &dyn IndicatorRegistry,
+    name: &str,
+    value: &str,
+) -> Result<(usize, usize), CompileError> {
+    let idx = marker(reg, name)?;
+    let Some(values) = reg.marker_values(idx) else {
+        return Err(CompileError::NotCategorical {
+            marker: name.to_string(),
+            value: value.to_string(),
+        });
+    };
+    match values.iter().position(|v| *v == value) {
+        Some(code) => Ok((idx, code)),
+        None => Err(CompileError::UnknownValue {
+            marker: name.to_string(),
+            value: value.to_string(),
+            expected: values.into_iter().map(str::to_string).collect(),
+        }),
+    }
+}
+
+/// A group under `is high` / `are high`, the only way a predicate uses one: its members, refused
+/// if one of them is categorical.
+fn group(groups: &Groups, name: &str) -> Result<Vec<usize>, CompileError> {
+    let g = groups
         .get(name)
-        .cloned()
-        .ok_or_else(|| CompileError::UnknownGroup(name.to_string()))
+        .ok_or_else(|| CompileError::UnknownGroup(name.to_string()))?;
+    if let Some(marker) = &g.categorical {
+        return Err(CompileError::CategoricalInGroup {
+            group: name.to_string(),
+            marker: marker.clone(),
+        });
+    }
+    Ok(g.members.clone())
+}
+
+/// A comparator as the author wrote it, for an error message.
+fn comparator_text(cmp: Comparator) -> String {
+    match cmp {
+        Comparator::High => "high".to_string(),
+        Comparator::Strong => "strong".to_string(),
+        Comparator::Above(t) => format!("above {t}"),
+    }
 }
 
 /// `score_ok` is whether `score` predicates are allowed here: true only under a channel's
@@ -268,7 +436,7 @@ fn group(groups: &HashMap<String, Vec<usize>>, name: &str) -> Result<Vec<usize>,
 fn resolve_condition(
     c: &Condition<Parsed>,
     reg: &dyn IndicatorRegistry,
-    groups: &HashMap<String, Vec<usize>>,
+    groups: &Groups,
     score_ok: bool,
 ) -> Result<Condition<Resolved>, CompileError> {
     Ok(match c {
@@ -302,7 +470,7 @@ fn resolve_condition(
 fn resolve_trigger(
     t: &Trigger<Parsed>,
     reg: &dyn IndicatorRegistry,
-    groups: &HashMap<String, Vec<usize>>,
+    groups: &Groups,
     score_ok: bool,
 ) -> Result<Trigger<Resolved>, CompileError> {
     Ok(match t {
@@ -314,7 +482,7 @@ fn resolve_trigger(
 fn resolve_event(
     e: &EventExpr<Parsed>,
     reg: &dyn IndicatorRegistry,
-    groups: &HashMap<String, Vec<usize>>,
+    groups: &Groups,
     score_ok: bool,
 ) -> Result<EventExpr<Resolved>, CompileError> {
     let ev = |e: &EventExpr<Parsed>| resolve_event(e, reg, groups, score_ok);
@@ -364,7 +532,7 @@ fn resolve_event(
 fn resolve_state(
     s: &StateExpr<Parsed>,
     reg: &dyn IndicatorRegistry,
-    groups: &HashMap<String, Vec<usize>>,
+    groups: &Groups,
     score_ok: bool,
 ) -> Result<StateExpr<Resolved>, CompileError> {
     Ok(StateExpr {
@@ -376,20 +544,24 @@ fn resolve_state(
 fn resolve_predicate(
     p: &Predicate<Parsed>,
     reg: &dyn IndicatorRegistry,
-    groups: &HashMap<String, Vec<usize>>,
+    groups: &Groups,
     score_ok: bool,
 ) -> Result<Predicate<Resolved>, CompileError> {
     Ok(match p {
         Predicate::Marker { marker: m, cmp } => Predicate::Marker {
-            marker: marker(reg, m)?,
+            marker: numeric_marker(reg, m, || comparator_text(*cmp))?,
             cmp: *cmp,
         },
+        Predicate::Is { marker: m, value } => {
+            let (marker, value) = categorical_value(reg, m, value)?;
+            Predicate::Is { marker, value }
+        }
         Predicate::AnyHigh(g) => Predicate::AnyHigh(group(groups, g)?),
         Predicate::AllHigh(g) => Predicate::AllHigh(group(groups, g)?),
         Predicate::NoneHigh(g) => Predicate::NoneHigh(group(groups, g)?),
         Predicate::DriftRising => Predicate::DriftRising,
         Predicate::AbovePopQuantile { marker: m, q } => Predicate::AbovePopQuantile {
-            marker: marker(reg, m)?,
+            marker: numeric_marker(reg, m, || format!("above population quantile {q}"))?,
             q: *q,
         },
         Predicate::ScoreAtLeast(_) | Predicate::ScoreAbovePopQuantile(_) if !score_ok => {
@@ -522,6 +694,188 @@ mod tests {
         let prog = parse("channel c:\n  weights { a 0.5, b 0.5 }\n  actionable when score >= 45\n")
             .unwrap();
         assert!(resolve(&prog, &Toy).is_ok());
+    }
+
+    /// `a` numeric (0), `state` categorical (1), `hull` numeric (2).
+    struct Squad;
+    impl IndicatorRegistry for Squad {
+        fn marker_index(&self, name: &str) -> Option<usize> {
+            ["a", "state", "hull"].iter().position(|m| *m == name)
+        }
+        fn marker_count(&self) -> usize {
+            3
+        }
+        fn marker_values(&self, idx: usize) -> Option<Vec<&str>> {
+            (idx == 1).then(|| vec!["searching", "engaged", "fleeing", "destroyed"])
+        }
+    }
+
+    fn resolve_when(when: &str) -> Result<Program<Resolved>, CompileError> {
+        let src = format!("rule r:\n  when {when}\n  then add 1 points\n  because \"x\"\n");
+        resolve(&parse(&src).unwrap(), &Squad)
+    }
+
+    #[test]
+    fn a_categorical_value_resolves_to_its_code() {
+        let p = resolve_when("state is fleeing").unwrap();
+        assert!(matches!(
+            p.rules[0].when,
+            Trigger::Level(Condition::Pred(Predicate::Is {
+                marker: 1,
+                value: 2
+            }))
+        ));
+        // The value set travels with the program, for provenance; a numeric marker has none.
+        assert_eq!(
+            p.marker_values[1],
+            vec!["searching", "engaged", "fleeing", "destroyed"]
+        );
+        assert!(p.marker_values[0].is_empty() && p.marker_values[2].is_empty());
+        // Inside the temporal layer too.
+        let p = resolve_when("becomes state is destroyed").unwrap();
+        assert!(matches!(
+            &p.rules[0].when,
+            Trigger::Event(EventExpr::Becomes(s))
+                if matches!(s.cond, Condition::Pred(Predicate::Is { marker: 1, value: 3 }))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_value_lists_the_valid_ones() {
+        let err = resolve_when("state is engagd").unwrap_err();
+        assert_eq!(
+            err.cause(),
+            &CompileError::UnknownValue {
+                marker: "state".into(),
+                value: "engagd".into(),
+                expected: vec![
+                    "searching".into(),
+                    "engaged".into(),
+                    "fleeing".into(),
+                    "destroyed".into()
+                ],
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "in rule 'r': unknown value 'engagd' for marker 'state': \
+             expected one of searching, engaged, fleeing, destroyed"
+        );
+        // Wherever it hides.
+        let err = resolve_when("becomes a high during not state is engagd").unwrap_err();
+        assert!(
+            matches!(err.cause(), CompileError::UnknownValue { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn is_on_a_numeric_marker_is_a_compile_error() {
+        let err = resolve_when("hull is engaged").unwrap_err();
+        assert_eq!(
+            err.cause(),
+            &CompileError::NotCategorical {
+                marker: "hull".into(),
+                value: "engaged".into()
+            }
+        );
+        assert!(
+            err.to_string()
+                .starts_with("in rule 'r': marker 'hull' is numeric"),
+            "{err}"
+        );
+        // An unknown marker is still reported as such, not as a type error.
+        assert_eq!(
+            resolve_when("zz is engaged").unwrap_err().cause(),
+            &CompileError::UnknownMarker("zz".into())
+        );
+    }
+
+    #[test]
+    fn a_magnitude_test_on_a_categorical_marker_is_a_compile_error() {
+        for (when, test) in [
+            ("state high", "high"),
+            ("state strong", "strong"),
+            ("state above 0.5", "above 0.5"),
+            (
+                "state above population quantile 0.9",
+                "above population quantile 0.9",
+            ),
+            ("becomes state high", "high"),
+        ] {
+            let err = resolve_when(when).unwrap_err();
+            assert_eq!(
+                err.cause(),
+                &CompileError::NotNumeric {
+                    marker: "state".into(),
+                    test: test.into()
+                },
+                "{when}"
+            );
+            assert!(err.to_string().starts_with("in rule 'r': "), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_group_with_a_categorical_member_cannot_be_high() {
+        for (pred, group) in [
+            ("any of g is high", "g"),
+            ("all of g are high", "g"),
+            ("none of g is high", "g"),
+        ] {
+            let src = format!(
+                "group g = [a, state, hull]\nrule r:\n  when {pred}\n  then add 1 points\n  because \"x\"\n"
+            );
+            let err = resolve(&parse(&src).unwrap(), &Squad).unwrap_err();
+            assert_eq!(
+                err.cause(),
+                &CompileError::CategoricalInGroup {
+                    group: group.into(),
+                    marker: "state".into()
+                },
+                "{pred}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "in rule 'r': group 'g' holds categorical marker 'state': \
+                 'is high' compares magnitudes"
+            );
+        }
+        // Declaring the group is not the error; using it with `is high` is.
+        assert!(resolve(&parse("group g = [a, state]\n").unwrap(), &Squad).is_ok());
+        // A numeric group next to it still resolves.
+        let src = "group g = [a, hull]\nrule r:\n  when any of g is high and state is engaged\n  then add 1 points\n  because \"x\"\n";
+        assert!(resolve(&parse(src).unwrap(), &Squad).is_ok());
+    }
+
+    #[test]
+    fn categorical_errors_in_a_channel_name_the_channel() {
+        let prog =
+            parse("channel c:\n  weights { a 0.5, hull 0.5 }\n  actionable when state high\n")
+                .unwrap();
+        let err = resolve(&prog, &Squad).unwrap_err();
+        assert!(
+            matches!(err.cause(), CompileError::NotNumeric { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().starts_with("in channel 'c': "), "{err}");
+        // A categorical test is a valid actionable condition.
+        let prog = parse(
+            "channel c:\n  weights { a 0.5, hull 0.5 }\n  actionable when state is engaged\n",
+        )
+        .unwrap();
+        assert!(resolve(&prog, &Squad).is_ok());
+        // A code is not a magnitude to weigh into a score.
+        let prog =
+            parse("channel c:\n  weights { a 0.5, state 0.5 }\n  actionable when score >= 45\n")
+                .unwrap();
+        assert_eq!(
+            resolve(&prog, &Squad).unwrap_err(),
+            CompileError::CategoricalWeight {
+                channel: "c".into(),
+                marker: "state".into()
+            }
+        );
     }
 
     #[test]

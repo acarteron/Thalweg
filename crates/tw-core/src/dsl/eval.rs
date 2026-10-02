@@ -101,6 +101,10 @@ pub struct CompiledPack {
     /// Marker names by index (see [`crate::dsl::ast::Program::marker_names`]), used only to render
     /// provenance. Carried from the resolver so [`CompiledPack::explain`] can name what matched.
     pub marker_names: Vec<String>,
+    /// The value set of each categorical marker (see
+    /// [`crate::dsl::ast::Program::marker_values`]), used only to render provenance: a witness
+    /// reads `state is engaged`, not the code.
+    pub marker_values: Vec<Vec<String>>,
     /// What the pack declares that [`compile`] validated but [`CompiledPack::evaluate`] does not
     /// act on (see [`CompileWarning`]). Empty for a pack whose every statement takes effect.
     pub warnings: Vec<CompileWarning>,
@@ -139,6 +143,7 @@ impl core::fmt::Display for CompileWarning {
 #[derive(Clone, Copy)]
 struct Vocab<'a> {
     names: &'a [String],
+    values: &'a [Vec<String>],
     timebase: Timebase,
 }
 
@@ -258,6 +263,7 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
         bonus_cap: prog.bonus_cap,
         timebase: prog.timebase,
         marker_names: prog.marker_names.clone(),
+        marker_values: prog.marker_values.clone(),
         warnings,
     }
 }
@@ -317,6 +323,7 @@ impl CompiledPack {
     fn vocab(&self) -> Vocab<'_> {
         Vocab {
             names: &self.marker_names,
+            values: &self.marker_values,
             timebase: self.timebase,
         }
     }
@@ -507,6 +514,11 @@ fn render_pred(p: &Predicate<Resolved>, voc: Vocab) -> String {
         Predicate::Marker { marker, cmp } => {
             format!("{}{}", marker_label(voc.names, *marker), render_cmp(*cmp))
         }
+        Predicate::Is { marker, value } => format!(
+            "{} is {}",
+            marker_label(voc.names, *marker),
+            value_label(voc.values, *marker, *value)
+        ),
         Predicate::AnyHigh(idxs) => format!("any[{}]>=0.35", marker_list(voc.names, idxs)),
         Predicate::AllHigh(idxs) => format!("all[{}]>=0.35", marker_list(voc.names, idxs)),
         Predicate::NoneHigh(idxs) => format!("none[{}]<0.35", marker_list(voc.names, idxs)),
@@ -529,6 +541,15 @@ fn marker_label(names: &[String], idx: usize) -> String {
     match names.get(idx) {
         Some(name) if !name.is_empty() => name.clone(),
         _ => format!("m{idx}"),
+    }
+}
+
+/// Human label of value `code` of categorical marker `idx`: its declared NAME, or `#{code}` when
+/// the table has no entry (as `marker_label` falls back to `m{idx}`).
+fn value_label(values: &[Vec<String>], idx: usize, code: usize) -> String {
+    match values.get(idx).and_then(|vs| vs.get(code)) {
+        Some(name) => name.clone(),
+        None => format!("#{code}"),
     }
 }
 
@@ -921,6 +942,10 @@ fn eval_and(items: &[EventExpr<Resolved>], tl: &Timeline, now: usize) -> bool {
 fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
     match p {
         Predicate::Marker { marker, cmp } => ctx.marker(*marker) >= cmp.threshold(),
+        // Exact equality on the code. NaN equals nothing and a non-integral value equals no
+        // integer, so a slot the host left undefined or filled with a stray magnitude matches no
+        // value at all, rather than the nearest one.
+        Predicate::Is { marker, value } => ctx.marker(*marker) == *value as f64,
         Predicate::AnyHigh(idxs) => idxs.iter().any(|&i| ctx.marker(i) >= 0.35),
         Predicate::AllHigh(idxs) => !idxs.is_empty() && idxs.iter().all(|&i| ctx.marker(i) >= 0.35),
         // Defined as the negation of `AnyHigh`, not as "every marker is below 0.35": a NaN marker
@@ -1883,5 +1908,209 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(none.evaluate(&ctx).bonus, 1.0);
+    }
+
+    // ---- categorical markers ----------------------------------------------------------------
+
+    /// `a` numeric (0), `state` categorical (1), `radio` categorical (2).
+    struct Squad;
+    impl IndicatorRegistry for Squad {
+        fn marker_index(&self, name: &str) -> Option<usize> {
+            ["a", "state", "radio"].iter().position(|m| *m == name)
+        }
+        fn marker_count(&self) -> usize {
+            3
+        }
+        fn marker_values(&self, idx: usize) -> Option<Vec<&str>> {
+            match idx {
+                1 => Some(vec!["searching", "engaged", "fleeing", "destroyed"]),
+                2 => Some(vec!["off", "on"]),
+                _ => None,
+            }
+        }
+    }
+
+    const SEARCHING: f64 = 0.0;
+    const ENGAGED: f64 = 1.0;
+    const FLEEING: f64 = 2.0;
+    const DESTROYED: f64 = 3.0;
+
+    fn squad(when: &str) -> CompiledPack {
+        let src = format!("rule r:\n when {when}\n then add 1 points\n because \"x\"\n");
+        compile(&resolve(&parse(&src).unwrap(), &Squad).unwrap())
+    }
+
+    /// A tick at `sec` with `state` and `radio` codes (and `a` at 0).
+    fn sq(sec: i64, state: f64, radio: f64) -> Snapshot {
+        snap_s(sec, 0.0, state, radio)
+    }
+
+    fn fires_now(p: &CompiledPack, state: f64) -> bool {
+        p.evaluate(&Toy {
+            markers: vec![0.0, state, 0.0],
+            ..Default::default()
+        })
+        .bonus
+            == 1.0
+    }
+
+    #[test]
+    fn is_matches_the_exact_code_only() {
+        let p = squad("state is engaged");
+        // Never the fast path: that one is a `>=` threshold.
+        assert!(p.simple.is_empty());
+        assert!(fires_now(&p, ENGAGED));
+        for other in [SEARCHING, FLEEING, DESTROYED] {
+            assert!(!fires_now(&p, other), "{other}");
+        }
+        // The first value is code 0, and -0.0 is 0.0.
+        assert!(fires_now(&squad("state is searching"), SEARCHING));
+        assert!(fires_now(&squad("state is searching"), -0.0));
+    }
+
+    /// NaN and non-integral values match nothing, rather than the nearest value.
+    #[test]
+    fn nan_and_non_integral_codes_match_no_value() {
+        for v in ["searching", "engaged", "fleeing", "destroyed"] {
+            let p = squad(&format!("state is {v}"));
+            for bad in [
+                f64::NAN,
+                0.5,
+                1.0 + f64::EPSILON,
+                1.0 - f64::EPSILON / 2.0,
+                2.999,
+                f64::INFINITY,
+                -1.0,
+                4.0,
+            ] {
+                assert!(!fires_now(&p, bad), "{v} matched {bad}");
+            }
+        }
+        // ...so `not` of a test on such a slot holds: it is not engaged.
+        assert!(fires_now(&squad("not state is engaged"), f64::NAN));
+        assert!(fires_now(&squad("not state is engaged"), 1.5));
+    }
+
+    #[test]
+    fn becomes_is_the_rising_edge_of_a_value() {
+        let p = squad("becomes state is engaged");
+        let run = |codes: &[f64]| {
+            p.evaluate(&win(codes
+                .iter()
+                .enumerate()
+                .map(|(i, c)| sq(i as i64, *c, 0.0))
+                .collect()))
+                .bonus
+                == 1.0
+        };
+        assert!(run(&[SEARCHING, ENGAGED]));
+        assert!(!run(&[ENGAGED, ENGAGED]));
+        assert!(!run(&[ENGAGED, FLEEING]));
+        assert!(run(&[ENGAGED, FLEEING, ENGAGED]));
+        // No predecessor: a holding state counts as an edge, as for any state.
+        assert!(run(&[ENGAGED]));
+        // From an undefined code to engaged is an edge too: NaN was not engaged.
+        assert!(run(&[f64::NAN, ENGAGED]));
+        assert!(!run(&[]));
+    }
+
+    #[test]
+    fn a_categorical_state_over_a_window() {
+        let p = squad("state is engaged over the last 3 events");
+        let w = |codes: &[f64]| {
+            win(codes
+                .iter()
+                .enumerate()
+                .map(|(i, c)| sq(i as i64, *c, 0.0))
+                .collect())
+        };
+        assert_eq!(
+            p.evaluate(&w(&[SEARCHING, ENGAGED, ENGAGED, ENGAGED]))
+                .bonus,
+            1.0
+        );
+        assert_eq!(p.evaluate(&w(&[ENGAGED, FLEEING, ENGAGED])).bonus, 0.0);
+        assert_eq!(p.evaluate(&w(&[ENGAGED, f64::NAN, ENGAGED])).bonus, 0.0);
+        let p = squad("state is destroyed at least once over the last 3 events");
+        assert_eq!(
+            p.evaluate(&w(&[DESTROYED, SEARCHING, SEARCHING])).bonus,
+            1.0
+        );
+        assert_eq!(
+            p.evaluate(&w(&[DESTROYED, SEARCHING, SEARCHING, SEARCHING]))
+                .bonus,
+            0.0
+        );
+    }
+
+    #[test]
+    fn a_categorical_state_under_a_duration_filter() {
+        let p = squad("becomes radio is on during state is engaged for at least 2 seconds");
+        // Engaged since 0 s, radio comes on at 3 s: the filtered state holds.
+        let ctx = win(vec![
+            sq(0, ENGAGED, 0.0),
+            sq(1, ENGAGED, 0.0),
+            sq(3, ENGAGED, 1.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 1.0);
+        // Engaged for 1 s only.
+        let ctx = win(vec![
+            sq(0, SEARCHING, 0.0),
+            sq(2, ENGAGED, 0.0),
+            sq(3, ENGAGED, 1.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+        // A switch of value breaks the run, as a numeric state dropping would.
+        let ctx = win(vec![
+            sq(0, ENGAGED, 0.0),
+            sq(1, FLEEING, 0.0),
+            sq(3, ENGAGED, 1.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    #[test]
+    fn categorical_edges_feed_precedes() {
+        let p =
+            squad("becomes state is engaged precedes within 5 seconds becomes state is destroyed");
+        let ctx = win(vec![
+            sq(0, SEARCHING, 0.0),
+            sq(1, ENGAGED, 0.0),
+            sq(4, DESTROYED, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 1.0);
+        // Too late.
+        let ctx = win(vec![
+            sq(0, SEARCHING, 0.0),
+            sq(1, ENGAGED, 0.0),
+            sq(9, DESTROYED, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+        // Destroyed straight from searching: nothing preceded it.
+        let ctx = win(vec![sq(0, SEARCHING, 0.0), sq(1, DESTROYED, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    /// The witness names the value, never its code.
+    #[test]
+    fn provenance_names_the_value_not_its_code() {
+        let p = squad("becomes state is engaged during radio is on");
+        let ctx = win(vec![sq(0, SEARCHING, 1.0), sq(5, ENGAGED, 1.0)]);
+        let out = p.evaluate(&ctx);
+        assert_eq!(out.fired.len(), 1);
+        let w = p.explain(&out.fired[0], &ctx).witness;
+        assert_eq!(w.detail, "becomes state is engaged during radio is on");
+        assert_eq!(w.at_seconds, Some(5));
+
+        let p = squad("not state is destroyed and a high");
+        let ctx = Toy {
+            markers: vec![0.9, FLEEING, 0.0],
+            ..Default::default()
+        };
+        let out = p.evaluate(&ctx);
+        let detail = p.explain(&out.fired[0], &ctx).witness.detail;
+        assert_eq!(detail, "(not state is destroyed and a>=0.35)");
+        // No table (a pack built by hand): the code, marked as one.
+        assert_eq!(value_label(&[], 1, 2), "#2");
     }
 }
