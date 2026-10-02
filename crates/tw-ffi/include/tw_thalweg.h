@@ -15,6 +15,13 @@
  * instead: you name your markers, say how each is maintained, write a `.rules` pack, and push
  * numbers. The core keeps every bit of state.
  *
+ * TWO WAYS TO DECLARE A DOMAIN. Marker by marker in code (tw_config_new, tw_config_add_marker,
+ * tw_config_add_smoothed_marker, tw_config_track_drift), or in one call from a `.domain` text
+ * (tw_config_from_domain), which adds kinds, entities and categorical markers: the pack can then
+ * say `hellblade(any) state is engaged` or `becomes hellblade(role command) state is destroyed`.
+ * Either way the value array of tw_engine_ingest is one double per slot, and HOSTS PUSH EVERY SLOT,
+ * EVERY TICK, IN SLOT ORDER (see tw_config_from_domain for the order).
+ *
  * THE DIVISION OF LABOUR, which is the point of the whole design:
  *   - the HOST observes its world and pushes raw per-tick numbers;
  *   - the CORE smooths them, detects regime breaks, keeps the history window, evaluates the rules,
@@ -25,6 +32,8 @@
  * USAGE
  *   1. tw_selftest(12) > 0            -- proof of life, no handles, call this first
  *   2. tw_config_new                  -- declare markers, drift, window
+ *      or tw_config_from_domain       -- the same from a .domain text, then resolve slot indices
+ *                                        and categorical codes by name, once
  *   3. tw_engine_create               -- compile the .rules pack against those markers
  *   4. tw_engine_ingest per tick      -- push values, get a verdict
  *   5. tw_engine_why / has_flag       -- read the explanation and the decision hooks
@@ -118,6 +127,68 @@ uint8_t tw_level_of(double score);
 /* --- declaring the domain ------------------------------------------------------------------- */
 
 TwConfig *tw_config_new(void);
+
+/*
+ * Builds a config from a `.domain` text, in place of a sequence of tw_config_add_* calls. Returns a
+ * new config that you OWN (free it with tw_config_free), or NULL on failure with the reason, and its
+ * line, written into `err` (pass NULL to ignore it). A non-NULL `err` with `err_cap` > 0 is always
+ * left NUL-terminated: the empty string on success. `text` NULL or not UTF-8 is a failure too. The
+ * text is only read during the call; you keep ownership of it.
+ *
+ *     kind hellblade:
+ *       marker state is one of [patrolling, engaged, destroyed]
+ *       marker hull smoothed by 0.5 weight 0.25
+ *     entity alpha is hellblade with role command
+ *     entity bravo is hellblade
+ *     marker pressure smoothed by 0.3 weight 0.5, drift 0.01 0.15
+ *
+ * SLOT ORDER, which is the order of the value array of tw_engine_ingest and the marker index of
+ * tw_engine_marker: subject markers and entities in FILE order, each entity giving one slot per
+ * marker of its kind, in the kind's order. Above: 0 alpha.state, 1 alpha.hull, 2 bravo.state,
+ * 3 bravo.hull, 4 pressure. Hosts push every slot, every tick, in slot order. Resolve the indices
+ * with tw_config_slot_index rather than hard-coding them.
+ *
+ * MAINTENANCE comes from the text: `smoothed by A` is a smoothed marker with alpha A, otherwise it
+ * is raw; `weight W` is its share of the base score (0 when absent: it feeds rules only); `drift D L`
+ * points the drift detector at that slot, restarting on signal. A categorical marker (`is one of`)
+ * is raw with weight 0: you push its value's CODE (tw_config_value_code) as a double. The window
+ * and the score smoothing keep their defaults (64 ticks, 0.25): use tw_config_set_window and
+ * tw_config_set_score_alpha.
+ *
+ * The config keeps the declaration, and tw_engine_create compiles the pack against it, so entity
+ * selectors (`hellblade(any)`, `hellblade(all)`, `hellblade(bravo)`, `hellblade(role command)`) and
+ * categorical tests (`bravo.state is engaged`) resolve. A config built by tw_config_new has no
+ * domain, and a selector in its pack fails to compile with "needs a domain declaration".
+ *
+ * On such a config, tw_config_add_marker and tw_config_add_smoothed_marker return -1 (its markers
+ * ARE the slots), and tw_config_track_drift refuses a categorical slot and otherwise REPLACES the
+ * drift the text declared. The grammar is in docs/entities.md.
+ *
+ * Thread-safety: it creates a new handle, so it races with nothing.
+ */
+TwConfig *tw_config_from_domain(const char *text, char *err, size_t err_cap);
+
+/*
+ * The index of slot `name` ("bravo.state", "pressure") in a config built by tw_config_from_domain:
+ * its position in the value array, and its marker index for tw_engine_marker. -1 if the name is
+ * unknown, `cfg` or `name` is NULL, or the config was built marker by marker (use the index
+ * tw_config_add_* returned). A kind's marker alone ("state") is not a slot. A READ: it may run
+ * concurrently with other reads of the same config.
+ */
+int32_t tw_config_slot_index(const TwConfig *cfg, const char *name);
+
+/*
+ * The CODE of `value` in categorical slot `slot` of a config built by tw_config_from_domain: its
+ * index in the slot's value set (`is one of [patrolling, engaged, destroyed]` gives 0, 1, 2). Push
+ * it as a double in that slot. -1 if the slot is unknown or numeric, the value is not in its set,
+ * `cfg` or `value` is NULL, or the config has no domain. A READ, like tw_config_slot_index.
+ *
+ * Resolve codes once at load. tw_engine_ingest REFUSES a categorical slot whose value is not an
+ * integral code of its set (2.5, -1, 3 above): such a value would match no value at all.
+ */
+int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *value);
+
+/* Frees a config from tw_config_new or tw_config_from_domain. NULL is accepted, like free(). */
 void tw_config_free(TwConfig *cfg);
 
 /*
@@ -125,7 +196,7 @@ void tw_config_free(TwConfig *cfg);
  * happened, 0.0 otherwise) and for values you derive yourself. Returns its index, or -1.
  *
  * Indices are assigned in declaration order, and that same order is what tw_engine_ingest expects
- * its value array in.
+ * its value array in. -1 on a config built by tw_config_from_domain, whose markers are its slots.
  */
 int32_t tw_config_add_marker(TwConfig *cfg, const char *name);
 
@@ -133,7 +204,7 @@ int32_t tw_config_add_marker(TwConfig *cfg, const char *name);
  * Declares a SMOOTHED marker: the core keeps an exponential moving average with `alpha` and the
  * rules see the SMOOTHED value. `weight` is its share of the base score - pass 0.0 for a marker
  * that exists only for the rules to reason about. Returns its index, or -1, which includes `alpha`
- * outside (0, 1] and a `weight` that is NaN or infinite.
+ * outside (0, 1], a `weight` that is NaN or infinite, and a config built by tw_config_from_domain.
  *
  * Smoothing is what turns a jittery per-event signal into a STATE that an interval operator
  * (`during`, `overlapping`) can reason about. Impulses stay raw; levels and rates get smoothed.
@@ -144,7 +215,8 @@ int32_t tw_config_add_smoothed_marker(TwConfig *cfg, const char *name, double al
  * Points the Page-Hinkley drift detector at marker `index`. This is the single `drift_rising`
  * channel the rules can test. It detects a SUSTAINED CHANGE OF REGIME, which is a different
  * question from "is this value high" - that is what makes it worth having. Returns false if the
- * index is unknown or a parameter is out of range.
+ * index is unknown, a parameter is out of range, or the index is a categorical slot of a config
+ * built by tw_config_from_domain (a code is not a magnitude).
  *
  * `delta` is the tolerated slope, `lambda` the accumulated deviation that trips it. Lower lambda =
  * quicker and noisier. Both must be finite; `delta` >= 0 (0 is the detector with no slack) and
@@ -189,8 +261,9 @@ TwEngine *tw_engine_create(const TwConfig *cfg, const char *rules_src, char *err
 void tw_engine_destroy(TwEngine *handle);
 
 /*
- * Pushes one tick for `subject`: `count` raw marker values IN DECLARATION ORDER, stamped `ts` units
- * of host time (see tw_engine_units_per_second). Writes the verdict to `out` (may be NULL).
+ * Pushes one tick for `subject`: `count` raw marker values IN DECLARATION ORDER (slot order for a
+ * config built by tw_config_from_domain), stamped `ts` units of host time (see
+ * tw_engine_units_per_second). Writes the verdict to `out` (may be NULL).
  *
  * Returns false if the call was malformed, INCLUDING when `count` is not exactly the number of
  * markers you declared. That is a refusal on purpose: padding a short array with zeros would pin a
@@ -199,8 +272,11 @@ void tw_engine_destroy(TwEngine *handle);
  * the same contract enforced at the other end.
  *
  * A value that is NaN or infinite is REFUSED too (false, nothing changes): absorbed into a smoothed
- * marker it would stay there for the rest of the session. `values` may be NULL only when `count` is
- * 0, which is only valid for a config that declared no marker.
+ * marker it would stay there for the rest of the session. So is, for a config built by
+ * tw_config_from_domain, a categorical slot whose value is not an integral code of its value set
+ * (see tw_config_value_code): it would match no value, and the slot would silently read as "none
+ * of them". `values` may be NULL only when `count` is 0, which is only valid for a config that
+ * declared no marker.
  *
  * `subject` is any string: one per patrol, per player, per account. The core keeps a separate
  * series and separate state for each, which is what lets one subject escalate while another stays
@@ -269,6 +345,9 @@ double tw_engine_marker(const TwEngine *handle, const char *subject, int32_t ind
  * A non-NULL `buf` with `cap` > 0 is ALWAYS left NUL-terminated, whatever happens: unknown subject,
  * NULL handle or subject, poisoned engine all give the empty string. Output longer than `cap` - 1
  * bytes is truncated (never inside a multi-byte character) and still terminated.
+ *
+ * With a domain, the provenance names entities and values, never codes: `any[alpha.state,
+ * bravo.state] is engaged (matched bravo.state)`, `becomes alpha.state is destroyed`.
  *
  * This is the explainability crossing the ABI, and it is not decoration: without it the host sees a
  * number move and cannot say why, which is the thing Thalweg exists to avoid.

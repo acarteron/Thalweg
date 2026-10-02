@@ -1,11 +1,11 @@
 # Entities and categorical values: design note
 
-Status: proposed, 2026-10-02. Status: steps 1 to 3 implemented: categorical markers (`<marker>
+Status: proposed, 2026-10-02. Status: steps 1 to 4 implemented: categorical markers (`<marker>
 is <value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)), the `.domain` parser
-with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below), and kinds,
+with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below), kinds,
 entities and selectors in rules (step 3 implemented: see "The rules surface" and
-[rules-dsl.md](rules-dsl.md#entity-selectors-kindpick-marker-test) for the grammar). Steps 4 and
-5 are not.
+[rules-dsl.md](rules-dsl.md#entity-selectors-kindpick-marker-test) for the grammar), and the C ABI
+(step 4 implemented, tw-ffi 0.4.0: see "The C ABI"). Step 5 is not.
 
 A rule can name several **entities inside one subject** (the drones of a squad, the sensors of a
 home, the cards of a customer) and test **categorical values** (`is engaged`, `becomes destroyed`).
@@ -249,9 +249,43 @@ point" would need a new keyword (`each`), left out until a host needs it.
 - `tw_config_from_domain(const char *text, char *err, size_t cap)` builds a configuration from a
   `.domain` text, replacing a hand-written sequence of `tw_config_add_*` calls (which stay, for
   hosts that build domains in code).
-- `tw_config_slot_index(cfg, "d3.state")` and `tw_config_value_code(cfg, "d3.state", "engaged")`
+- `tw_config_slot_index(cfg, "d3.state")` and `tw_config_value_code(cfg, slot, "engaged")`
   resolve names once at load; the host then pushes codes in the value array like any other value.
 - Header, smoke test and ABI version follow the usual rules (a minor bump in 0.x).
+
+As built (step 4, tw-ffi 0.4.0):
+
+```c
+TwConfig *tw_config_from_domain(const char *text, char *err, size_t err_cap);
+int32_t tw_config_slot_index(const TwConfig *cfg, const char *name);
+int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *value);
+```
+
+- **One marker per slot, in slot order.** Marker index `i` is slot `i` (value array of
+  `tw_engine_ingest`, index of `tw_engine_marker`). Hosts push every slot, every tick, in slot
+  order.
+- **Maintenance from the text.** Numeric: `smoothed by` gives a smoothed marker with that alpha,
+  otherwise raw; `weight` (default 0); `drift` points the detector at that slot with the core's
+  default policy (restart on signal). Categorical: raw, weight 0, no drift. Window and score
+  smoothing keep their defaults (64 ticks, 0.25) and are set with the existing setters.
+- **The config keeps the `DomainSpec`**, and `tw_engine_create` compiles the pack against it, so
+  selectors and `is <value>` work through the ABI and the provenance names entities and values
+  (`contact[any[alpha.state, bravo.state, charlie.state] is engaged (matched bravo.state) @ 1s]`).
+  A config built with `tw_config_new` has no domain: a selector in its pack is the core's "needs a
+  domain declaration" error.
+- **Lookups.** `tw_config_slot_index` is -1 for an unknown name, a kind marker alone (`state`) or a
+  config without a domain; `tw_config_value_code` is -1 for an unknown or numeric slot, an unknown
+  value or a config without a domain. Both return -1 on a NULL argument.
+- **Ingestion refuses a bad code.** A categorical slot must hold an integral code of its value set
+  (`0 .. n-1`); anything else (2.5, -1, n) makes `tw_engine_ingest` return false and change
+  nothing, as a NaN does, since it would match no value.
+- **A domain config keeps its slots.** `tw_config_add_marker` and `tw_config_add_smoothed_marker`
+  return -1 on it; `tw_config_track_drift` refuses a categorical slot and otherwise replaces the
+  drift the text declared.
+- **Errors.** NULL, invalid UTF-8 or a `.domain` error gives NULL and a message in `err`
+  (`domain error (line 4): entity 'd1' is of unknown kind 'tank': expected one of drone`), with
+  the ABI's usual buffer guarantee: `err` is NUL-terminated whenever it is non-NULL and `cap > 0`,
+  the empty string on success.
 
 ## What Thalweg ships, and what the user writes
 

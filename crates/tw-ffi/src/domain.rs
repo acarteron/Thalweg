@@ -21,7 +21,9 @@
 
 use std::collections::HashMap;
 
-use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot, Timebase};
+use tw_core::dsl::{
+    CompiledPack, DomainSpec, EvalCtx, IndicatorRegistry, MarkerType, Snapshot, Timebase,
+};
 use tw_core::{Domain, Ema, Event, PageHinkley, fuse_parts};
 
 /// How the core maintains one marker across the stream.
@@ -97,6 +99,12 @@ pub struct Config {
     pub window_cap: usize,
     /// Smoothing of the fused score itself: how fast the verdict is allowed to move.
     pub score_alpha: f64,
+    /// The `.domain` declaration this config was built from ([`Config::from_domain`]), or `None`
+    /// for a config declared marker by marker. When present, `markers` mirrors its slot table one
+    /// for one, the pack is compiled against it (so selectors such as `drone(any) state` and
+    /// categorical tests such as `d1.state is engaged` resolve), and its categorical slots only
+    /// accept the codes of their value sets ([`Config::value_count`]).
+    pub domain: Option<DomainSpec>,
 }
 
 impl Default for Config {
@@ -106,11 +114,66 @@ impl Default for Config {
             drift: None,
             window_cap: 64,
             score_alpha: 0.25,
+            domain: None,
         }
     }
 }
 
 impl Config {
+    /// A config built from a parsed `.domain`: one marker per slot, in [`DomainSpec::slots`] order
+    /// (the order the host pushes values in), maintained as the domain declares it. A numeric
+    /// marker with `smoothed by` is smoothed with that alpha, raw otherwise, and carries its
+    /// `weight` (0 by default); a categorical marker is raw with weight 0, since its value is a
+    /// code, not a magnitude. The slot declaring `drift` (the parser allows at most one) feeds the
+    /// drift detector, with the core's default policy (restart on signal). Window and score
+    /// smoothing keep their defaults: the domain declares what exists, not how long to remember it.
+    pub fn from_domain(spec: DomainSpec) -> Self {
+        let mut markers = Vec::with_capacity(spec.slots().len());
+        let mut drift = None;
+        for (i, slot) in spec.slots().iter().enumerate() {
+            let decl = spec
+                .slot_marker(i)
+                .expect("chaque emplacement a sa declaration");
+            markers.push(match &decl.ty {
+                MarkerType::Categorical(_) => MarkerSpec::raw(slot.name.clone()),
+                MarkerType::Numeric(n) => {
+                    if let Some(d) = n.drift {
+                        drift = Some(DriftSpec {
+                            marker: i,
+                            delta: d.delta,
+                            lambda: d.lambda,
+                            restart_on_signal: true,
+                        });
+                    }
+                    match n.alpha {
+                        Some(alpha) => MarkerSpec::smoothed(slot.name.clone(), alpha, n.weight),
+                        None => MarkerSpec {
+                            weight: n.weight,
+                            ..MarkerSpec::raw(slot.name.clone())
+                        },
+                    }
+                }
+            });
+        }
+        Config {
+            markers,
+            drift,
+            domain: Some(spec),
+            ..Config::default()
+        }
+    }
+
+    /// The size of the value set of marker `idx` if it is categorical, `None` if it is numeric or
+    /// the config has no domain. A categorical marker takes the codes `0..n`: its value's index in
+    /// the set, as an `f64`.
+    pub fn value_count(&self, idx: usize) -> Option<usize> {
+        self.domain
+            .as_ref()?
+            .slot_marker(idx)?
+            .values()
+            .map(<[_]>::len)
+    }
+
     /// Checks every parameter the core primitives assert on: each alpha in `(0, 1]` ([`Ema`]),
     /// and the drift detector's `delta >= 0` and `lambda > 0`, both finite ([`PageHinkley`]).
     fn validate(&self) -> Result<(), String> {
@@ -128,6 +191,37 @@ impl Config {
                 return Err(format!(
                     "l'alpha du marqueur {} doit etre dans ]0, 1], recu {alpha}",
                     m.name
+                ));
+            }
+        }
+        if let Some(spec) = &self.domain {
+            let slots = spec.slots();
+            let mirrors = slots.len() == self.markers.len()
+                && slots
+                    .iter()
+                    .zip(&self.markers)
+                    .all(|(s, m)| s.name == m.name);
+            if !mirrors {
+                return Err(
+                    "les marqueurs ne correspondent plus aux emplacements du domaine".to_string(),
+                );
+            }
+            for (i, m) in self.markers.iter().enumerate() {
+                if self.value_count(i).is_some()
+                    && (m.smoothing != Smoothing::Raw || m.weight != 0.0)
+                {
+                    return Err(format!(
+                        "le marqueur categoriel {} doit rester brut et de poids nul",
+                        m.name
+                    ));
+                }
+            }
+            if let Some(d) = &self.drift
+                && self.value_count(d.marker).is_some()
+            {
+                return Err(format!(
+                    "la derive ne peut pas suivre le marqueur categoriel {}",
+                    self.markers[d.marker].name
                 ));
             }
         }
@@ -149,15 +243,23 @@ impl Config {
 }
 
 /// The registry that binds `.rules` marker names to indices. Built from [`Config`], so the pack and
-/// the host agree on names by construction.
+/// the host agree on names by construction. A config built from a `.domain` also reports its value
+/// sets and its domain, so categorical tests and selectors compile; a config declared marker by
+/// marker has neither, and a selector in its pack is the core's "needs a domain" error.
 pub struct Registry<'a>(pub &'a Config);
 
-impl tw_core::dsl::IndicatorRegistry for Registry<'_> {
+impl IndicatorRegistry for Registry<'_> {
     fn marker_index(&self, name: &str) -> Option<usize> {
         self.0.index_of(name)
     }
     fn marker_count(&self) -> usize {
         self.0.markers.len()
+    }
+    fn marker_values(&self, idx: usize) -> Option<Vec<&str>> {
+        self.0.domain.as_ref()?.marker_values(idx)
+    }
+    fn domain(&self) -> Option<&DomainSpec> {
+        self.0.domain.as_ref()
     }
 }
 
@@ -436,6 +538,7 @@ mod tests {
             }),
             window_cap: 16,
             score_alpha: 0.5,
+            domain: None,
         }
     }
 
@@ -665,5 +768,40 @@ rule spree:
         assert_eq!(fired(16), 20.0, "la fenetre couvre les 2 minutes");
         // A cap of 4 keeps ts=120..180 only: the span is not covered.
         assert_eq!(fired(4), 0.0, "fenetre tronquee par le plafond");
+    }
+
+    /// A config built from a `.domain` whose markers were edited in Rust so they no longer mirror
+    /// the slots, or so a categorical slot is smoothed, weighted or drift-tracked, is refused: the
+    /// pack would otherwise compile against one table while the host pushes another.
+    #[test]
+    fn a_domain_config_must_mirror_its_slots() {
+        let spec = tw_core::dsl::parse_domain(
+            "kind drone:\n  marker state is one of [idle, busy]\nentity d1 is drone\nmarker load\n",
+        )
+        .expect("le domaine doit se lire");
+        let base = Config::from_domain(spec);
+        let rules = "rule r:\n  when d1.state is busy\n  then add 1 points\n  because \"x\"\n";
+        assert!(MarkerDomain::new(base.clone(), rules).is_ok());
+
+        let mut extra = base.clone();
+        extra.markers.push(MarkerSpec::raw("extra"));
+        let mut renamed = base.clone();
+        renamed.markers[1].name = "other".into();
+        let mut smoothed = base.clone();
+        smoothed.markers[0].smoothing = Smoothing::Ema { alpha: 0.5 };
+        let mut weighted = base.clone();
+        weighted.markers[0].weight = 1.0;
+        let mut drifting = base;
+        drifting.drift = Some(DriftSpec {
+            marker: 0,
+            delta: 0.0,
+            lambda: 1.0,
+            restart_on_signal: true,
+        });
+        for cfg in [extra, renamed, smoothed, weighted, drifting] {
+            if MarkerDomain::new(cfg, rules).is_ok() {
+                panic!("un config qui ne reflete plus son domaine doit etre refuse");
+            }
+        }
     }
 }

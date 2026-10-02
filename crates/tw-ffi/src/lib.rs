@@ -11,6 +11,14 @@
 //! pack instead of a Rust trait impl. The core still owns every primitive - `Ema`, `PageHinkley`,
 //! the window, the banding.
 //!
+//! A config is built one of two ways. Marker by marker (`tw_config_add_marker` and friends), for a
+//! host that builds its domain in code; or in one call from a `.domain` text
+//! ([`tw_config_from_domain`]), which declares kinds, entities and categorical markers, applies
+//! their maintenance attributes, and keeps the declaration so the pack can use entity selectors
+//! (`drone(any) state is engaged`). Either way the host pushes every slot, every tick, in slot
+//! order; [`tw_config_slot_index`] and [`tw_config_value_code`] resolve names and categorical codes
+//! once at load.
+//!
 //! # The three rules of the boundary
 //!
 //! 1. **No panic crosses.** Unwinding into C++ is undefined behaviour, so every entry point wraps
@@ -40,6 +48,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tw_core::Engine;
 
 use domain::{Config, DriftSpec, MarkerDomain, MarkerSpec, Sample, Smoothing, Verdict};
+use tw_core::dsl::parse_domain;
 
 /// A domain under construction. Built up call by call, consumed by [`tw_engine_create`].
 pub struct TwConfig {
@@ -54,6 +63,10 @@ pub struct TwEngine {
     /// at 0 is a rule that silently never fires, which is the exact failure the pack compiler
     /// exists to make loud.
     marker_count: usize,
+    /// Per marker, the size of its value set if it is categorical (a config built from a
+    /// `.domain`), `None` if numeric. Cached so [`tw_engine_ingest`] can refuse a code outside the
+    /// set: such a code matches no value, so the slot would silently read as "none of them".
+    value_counts: Vec<Option<usize>>,
     /// Axis units per second, from the pack's `timebase`. Exposed so a host can check its own
     /// clock against what the pack was written for.
     units_per_second: f64,
@@ -130,10 +143,120 @@ pub extern "C" fn tw_config_new() -> *mut TwConfig {
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// Builds a config from a `.domain` text (kinds, entities, markers; see `docs/entities.md`), in
+/// place of a sequence of `tw_config_add_*` calls. Returns null on failure, with the reason (and
+/// its line) written into `err`.
+///
+/// There is one marker per slot of the domain, in slot order: subject markers and entities in file
+/// order, each entity giving one slot per marker of its kind. That is the order
+/// [`tw_engine_ingest`] expects its values in, and slot `i` is marker index `i` everywhere else
+/// ([`tw_engine_marker`]). Maintenance comes from the text: `smoothed by` makes a smoothed marker
+/// with that alpha, otherwise it is raw; `weight` is its share of the base score (0 by default);
+/// `drift` points the drift detector at that slot, restarting on signal (the core's default). A
+/// categorical marker (`is one of [...]`) is raw with weight 0, and carries a code. The window and
+/// the score smoothing keep their defaults; set them with the usual setters.
+///
+/// The config keeps the declaration, so [`tw_engine_create`] compiles the pack against it: entity
+/// selectors and categorical tests resolve. A config built this way refuses
+/// [`tw_config_add_marker`] and [`tw_config_add_smoothed_marker`] (its markers ARE the slots).
+///
+/// `err` is always left NUL-terminated when it is non-null and `err_cap > 0`: empty on success.
+/// Free the result with [`tw_config_free`].
+///
+/// # Safety
+/// `text` must be null or a valid NUL-terminated C string, and `err` either null or writable for
+/// `err_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_from_domain(
+    text: *const c_char,
+    err: *mut c_char,
+    err_cap: usize,
+) -> *mut TwConfig {
+    unsafe { clear_cstr(err, err_cap) };
+    if text.is_null() {
+        unsafe { write_cstr("texte du domaine absent", err, err_cap) };
+        return std::ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(text) = (unsafe { CStr::from_ptr(text) }).to_str() else {
+            unsafe { write_cstr("le domaine n'est pas de l'UTF-8 valide", err, err_cap) };
+            return std::ptr::null_mut();
+        };
+        match parse_domain(text) {
+            Ok(spec) => Box::into_raw(Box::new(TwConfig {
+                inner: Config::from_domain(spec),
+            })),
+            Err(e) => {
+                unsafe { write_cstr(&e.to_string(), err, err_cap) };
+                std::ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// The index of slot `name` (`d1.state`, `kill-rate`) in a config built by
+/// [`tw_config_from_domain`]: its position in the value array of [`tw_engine_ingest`]. -1 if the
+/// name is unknown, if the config was built marker by marker (use the index `tw_config_add_*`
+/// returned), or on a null argument.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `name` null or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_slot_index(cfg: *const TwConfig, name: *const c_char) -> i32 {
+    if cfg.is_null() || name.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+            return -1;
+        };
+        unsafe { &*cfg }
+            .inner
+            .domain
+            .as_ref()
+            .and_then(|d| d.slot_index(name))
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(-1)
+    }))
+    .unwrap_or(-1)
+}
+
+/// The code of `value` in categorical slot `slot` of a config built by [`tw_config_from_domain`]:
+/// its index in the slot's value set, which the host pushes as a double. -1 if the slot is unknown
+/// or numeric, the value is not in its set, the config has no domain, or an argument is null.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `value` null or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_value_code(
+    cfg: *const TwConfig,
+    slot: i32,
+    value: *const c_char,
+) -> i32 {
+    if cfg.is_null() || value.is_null() || slot < 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(value) = (unsafe { CStr::from_ptr(value) }).to_str() else {
+            return -1;
+        };
+        unsafe { &*cfg }
+            .inner
+            .domain
+            .as_ref()
+            .and_then(|d| d.value_code(slot as usize, value))
+            .and_then(|c| i32::try_from(c).ok())
+            .unwrap_or(-1)
+    }))
+    .unwrap_or(-1)
+}
+
 /// Frees a config. Null is accepted, like `free`.
 ///
 /// # Safety
-/// `cfg` must come from [`tw_config_new`] and must not be used afterwards.
+/// `cfg` must come from [`tw_config_new`] or [`tw_config_from_domain`] and must not be used
+/// afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tw_config_free(cfg: *mut TwConfig) {
     if cfg.is_null() {
@@ -146,7 +269,8 @@ pub unsafe extern "C" fn tw_config_free(cfg: *mut TwConfig) {
 ///
 /// Raw is for impulses - 1.0 on the tick something happened, 0.0 otherwise - and for values the
 /// host derives itself. Indices are assigned in declaration order and are the order
-/// [`tw_engine_ingest`] expects its values in.
+/// [`tw_engine_ingest`] expects its values in. Refused (-1) on a config built by
+/// [`tw_config_from_domain`], whose markers are the domain's slots.
 ///
 /// # Safety
 /// `name` must be a valid NUL-terminated C string.
@@ -158,7 +282,8 @@ pub unsafe extern "C" fn tw_config_add_marker(cfg: *mut TwConfig, name: *const c
 /// Declares a SMOOTHED marker: the core keeps an `Ema` with `alpha` and the rules see the smoothed
 /// value. `weight` is its share of the base score (0.0 for a marker that only feeds rules).
 /// Returns its index, or -1 on failure, which includes `alpha` outside `(0, 1]` and a non-finite
-/// `weight`: either would poison every score from the first tick on.
+/// `weight`: either would poison every score from the first tick on, and a config built by
+/// [`tw_config_from_domain`].
 ///
 /// # Safety
 /// `name` must be a valid NUL-terminated C string.
@@ -195,6 +320,9 @@ unsafe fn add_marker(
             return -1;
         };
         let cfg = unsafe { &mut *cfg };
+        if cfg.inner.domain.is_some() {
+            return -1; // les marqueurs d'un domaine sont ses emplacements, rien a ajouter
+        }
         if cfg.inner.index_of(name).is_some() {
             return -1; // un nom deux fois: le pack ne saurait plus lequel il designe
         }
@@ -211,7 +339,9 @@ unsafe fn add_marker(
 /// Points the drift detector at marker `index` with Page-Hinkley parameters `delta`/`lambda`.
 /// Returns false if the index is unknown, `delta` is not a finite number `>= 0` (the per-step
 /// slack; 0 is the textbook detector with no slack), or `lambda` is not a finite number `> 0` (a
-/// threshold of 0 or below would fire on every tick). This is the single `drift_rising` channel
+/// threshold of 0 or below would fire on every tick). Also false for a categorical slot of a
+/// config built by [`tw_config_from_domain`]: a code is not a magnitude. On such a config this
+/// call REPLACES the drift the text declared, if any. This is the single `drift_rising` channel
 /// the DSL sees.
 ///
 /// `restart_on_signal` says what a declared change point does to the detector's own reference.
@@ -239,7 +369,7 @@ pub unsafe extern "C" fn tw_config_track_drift(
     catch_unwind(AssertUnwindSafe(|| {
         let cfg = unsafe { &mut *cfg };
         let idx = index as usize;
-        if idx >= cfg.inner.markers.len() {
+        if idx >= cfg.inner.markers.len() || cfg.inner.value_count(idx).is_some() {
             return false;
         }
         cfg.inner.drift = Some(DriftSpec {
@@ -323,12 +453,14 @@ pub unsafe extern "C" fn tw_engine_create(
         };
         let config = unsafe { &*cfg }.inner.clone();
         let marker_count = config.markers.len();
+        let value_counts = (0..marker_count).map(|i| config.value_count(i)).collect();
         match MarkerDomain::new(config, src) {
             Ok(domain) => {
                 let units_per_second = domain.timebase().units_per_second() as f64;
                 Box::into_raw(Box::new(TwEngine {
                     engine: Engine::new(domain),
                     marker_count,
+                    value_counts,
                     units_per_second,
                     poisoned: false,
                 }))
@@ -365,7 +497,10 @@ pub unsafe extern "C" fn tw_engine_destroy(handle: *mut TwEngine) {
 /// the whole session, and a marker pinned at 0 is a rule that never fires, reported by nothing. The
 /// pack compiler already refuses a name it does not know; this is the same failure at the other
 /// end of the same contract. A non-finite value is refused for the same reason: one NaN absorbed
-/// into an `Ema` stays there for the rest of the session. A refused call changes nothing.
+/// into an `Ema` stays there for the rest of the session. So is, for a config built from a
+/// `.domain`, a categorical slot whose value is not an integral code of its value set
+/// ([`tw_config_value_code`]): such a code matches no value, and the slot would silently read as
+/// "none of them". A refused call changes nothing.
 ///
 /// `ts` matters: the temporal operators' bounds are expressed on this axis, so a host that always
 /// passes 0 will find that `precedes within N seconds` never matches.
@@ -398,7 +533,7 @@ pub unsafe extern "C" fn tw_engine_ingest(
         } else {
             unsafe { std::slice::from_raw_parts(values, count) }
         };
-        if !raw.iter().all(|x| x.is_finite()) {
+        if !admissible(raw, &unsafe { &*handle }.value_counts) {
             return false;
         }
         let raw = raw.to_vec();
@@ -420,6 +555,14 @@ pub unsafe extern "C" fn tw_engine_ingest(
     .unwrap_or_else(|_| {
         unsafe { (*handle).poisoned = true };
         false
+    })
+}
+
+/// Whether one tick's values can be ingested: every value finite, and every categorical slot (a
+/// `Some(n)` in `value_counts`) holding an integral code in `0..n`.
+fn admissible(raw: &[f64], value_counts: &[Option<usize>]) -> bool {
+    raw.iter().zip(value_counts).all(|(&x, n)| {
+        x.is_finite() && n.is_none_or(|n| x >= 0.0 && x.fract() == 0.0 && x < n as f64)
     })
 }
 
@@ -673,6 +816,7 @@ pub extern "C" fn tw_selftest(ticks: u32) -> f64 {
             drift: None,
             window_cap: 16,
             score_alpha: 0.5,
+            domain: None,
         };
         let rules = "rule hot:\n  when rate high\n  then add 10 points\n  because \"autotest\"\n";
         let Ok(domain) = MarkerDomain::new(config, rules) else {
@@ -1338,6 +1482,426 @@ mod tests {
             assert_eq!(tw_engine_units_per_second(engine), 0.0);
             assert!(!tw_engine_forget(engine, c"s".as_ptr()));
             tw_engine_destroy(engine);
+        }
+    }
+
+    // --- configuration depuis un .domain ---------------------------------------------------------
+
+    /// Three hellblades (a categorical state, a smoothed hull), one of them the leader, and a
+    /// subject-level pressure watched by the drift detector. Slots: 0 alpha.state, 1 alpha.hull,
+    /// 2 bravo.state, 3 bravo.hull, 4 charlie.state, 5 charlie.hull, 6 pressure.
+    const SQUAD: &CStr = c"kind hellblade:
+  marker state is one of [patrolling, engaged, destroyed]
+  marker hull smoothed by 0.5 weight 0.25
+
+entity alpha is hellblade with role command
+entity bravo is hellblade
+entity charlie is hellblade
+
+marker pressure smoothed by 0.3 weight 0.25, drift 0.01 0.15
+";
+
+    const SQUAD_RULES: &CStr = c"rule contact:
+  when hellblade(any) state is engaged
+  then add 10 points
+  because \"un hellblade est engage\"
+
+rule leader_down:
+  when becomes hellblade(role command) state is destroyed
+  then flag on regroup
+  because \"le chef est tombe\"
+
+rule wing_lost:
+  when becomes hellblade(any) state is destroyed
+  then flag on wing_lost
+  because \"un hellblade est perdu\"
+";
+
+    unsafe fn squad_config() -> *mut TwConfig {
+        unsafe {
+            let mut err = [0x7f as c_char; 256];
+            let cfg = tw_config_from_domain(SQUAD.as_ptr(), err.as_mut_ptr(), err.len());
+            assert!(!cfg.is_null(), "le domaine doit se lire");
+            assert_eq!(err[0], 0, "succes: erreur vide");
+            cfg
+        }
+    }
+
+    unsafe fn why_of(engine: *const TwEngine, subject: &CStr) -> String {
+        unsafe {
+            let mut buf = [0 as c_char; 512];
+            tw_engine_why(engine, subject.as_ptr(), buf.as_mut_ptr(), buf.len());
+            CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string()
+        }
+    }
+
+    /// The domain's slots become the markers, in slot order, maintained as the text says.
+    #[test]
+    fn a_domain_config_mirrors_the_slots() {
+        unsafe {
+            let cfg = squad_config();
+            let inner = &(*cfg).inner;
+            let names: Vec<&str> = inner.markers.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "alpha.state",
+                    "alpha.hull",
+                    "bravo.state",
+                    "bravo.hull",
+                    "charlie.state",
+                    "charlie.hull",
+                    "pressure"
+                ]
+            );
+            assert_eq!(
+                inner.markers[0].smoothing,
+                Smoothing::Raw,
+                "categoriel: brut"
+            );
+            assert_eq!(inner.markers[0].weight, 0.0, "categoriel: poids nul");
+            assert_eq!(inner.markers[1].smoothing, Smoothing::Ema { alpha: 0.5 });
+            assert_eq!(inner.markers[1].weight, 0.25);
+            assert_eq!(inner.markers[6].smoothing, Smoothing::Ema { alpha: 0.3 });
+            let drift = inner.drift.expect("la derive est declaree");
+            assert_eq!(drift.marker, 6);
+            assert_eq!((drift.delta, drift.lambda), (0.01, 0.15));
+            assert!(drift.restart_on_signal, "la politique par defaut du coeur");
+
+            // Un marqueur numerique sans `smoothed by` est brut, avec son poids.
+            let raw = tw_config_from_domain(
+                c"marker hits weight 0.5\n".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            );
+            let hits = &(*raw).inner;
+            assert_eq!(hits.markers[0].smoothing, Smoothing::Raw);
+            assert_eq!(hits.markers[0].weight, 0.5);
+            assert!(hits.drift.is_none());
+            tw_config_free(raw);
+            tw_config_free(cfg);
+        }
+    }
+
+    /// Names and codes resolve once, at load; anything unknown is -1.
+    #[test]
+    fn slots_and_codes_resolve_by_name() {
+        unsafe {
+            let cfg = squad_config();
+            assert_eq!(tw_config_slot_index(cfg, c"alpha.state".as_ptr()), 0);
+            assert_eq!(tw_config_slot_index(cfg, c"charlie.hull".as_ptr()), 5);
+            assert_eq!(tw_config_slot_index(cfg, c"pressure".as_ptr()), 6);
+            assert_eq!(tw_config_slot_index(cfg, c"delta.state".as_ptr()), -1);
+            assert_eq!(
+                tw_config_slot_index(cfg, c"state".as_ptr()),
+                -1,
+                "un marqueur de type seul n'est pas un emplacement"
+            );
+            assert_eq!(tw_config_value_code(cfg, 2, c"patrolling".as_ptr()), 0);
+            assert_eq!(tw_config_value_code(cfg, 2, c"destroyed".as_ptr()), 2);
+            assert_eq!(tw_config_value_code(cfg, 2, c"fleeing".as_ptr()), -1);
+            assert_eq!(
+                tw_config_value_code(cfg, 3, c"engaged".as_ptr()),
+                -1,
+                "emplacement numerique"
+            );
+            assert_eq!(tw_config_value_code(cfg, 7, c"engaged".as_ptr()), -1);
+            assert_eq!(tw_config_value_code(cfg, -1, c"engaged".as_ptr()), -1);
+
+            // NULL partout: -1, jamais de crash.
+            assert_eq!(
+                tw_config_slot_index(std::ptr::null(), c"pressure".as_ptr()),
+                -1
+            );
+            assert_eq!(tw_config_slot_index(cfg, std::ptr::null()), -1);
+            assert_eq!(
+                tw_config_value_code(std::ptr::null(), 0, c"engaged".as_ptr()),
+                -1
+            );
+            assert_eq!(tw_config_value_code(cfg, 0, std::ptr::null()), -1);
+            tw_config_free(cfg);
+
+            // Un config construit a la main n'a pas de domaine.
+            let hand = tw_config_new();
+            tw_config_add_marker(hand, c"rate".as_ptr());
+            assert_eq!(tw_config_slot_index(hand, c"rate".as_ptr()), -1);
+            assert_eq!(tw_config_value_code(hand, 0, c"x".as_ptr()), -1);
+            tw_config_free(hand);
+        }
+    }
+
+    /// A bad text gives NULL and a message with its line; the buffer is terminated on every path.
+    #[test]
+    fn a_bad_domain_reports_why() {
+        unsafe {
+            let mut err = [0x7f as c_char; 256];
+            let cfg = tw_config_from_domain(
+                c"kind drone:\n  marker state is one of [a, b]\n\nentity d1 is tank\n".as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(cfg.is_null());
+            let message = CStr::from_ptr(err.as_ptr()).to_str().unwrap();
+            assert!(
+                message.contains("tank") && message.contains("line 4"),
+                "l'erreur nomme le type et la ligne: {message}"
+            );
+
+            err[0] = 0x7f;
+            assert!(tw_config_from_domain(std::ptr::null(), err.as_mut_ptr(), err.len()).is_null());
+            assert_ne!(err[0], 0x7f, "texte NULL: message ecrit");
+            assert!(!CStr::from_ptr(err.as_ptr()).to_bytes().is_empty());
+
+            let mut tiny = [0x7f as c_char; 6];
+            assert!(
+                tw_config_from_domain(c"kind".as_ptr(), tiny.as_mut_ptr(), tiny.len()).is_null()
+            );
+            assert_eq!(tiny[5], 0, "tronque et termine");
+            assert!(tw_config_from_domain(c"kind".as_ptr(), std::ptr::null_mut(), 0).is_null());
+            assert!(tw_config_from_domain(c"kind".as_ptr(), err.as_mut_ptr(), 0).is_null());
+
+            let bad_utf8 = [0xffu8, 0];
+            assert!(
+                tw_config_from_domain(bad_utf8.as_ptr() as *const c_char, err.as_mut_ptr(), 32)
+                    .is_null()
+            );
+            assert!(
+                CStr::from_ptr(err.as_ptr())
+                    .to_str()
+                    .unwrap()
+                    .contains("UTF-8")
+            );
+        }
+    }
+
+    /// A domain config's markers are its slots: adding one, or pointing drift at a categorical
+    /// slot, is refused; a numeric slot may take the drift and the usual setters still apply.
+    #[test]
+    fn a_domain_config_keeps_its_slots() {
+        unsafe {
+            let cfg = squad_config();
+            assert_eq!(tw_config_add_marker(cfg, c"extra".as_ptr()), -1);
+            assert_eq!(
+                tw_config_add_smoothed_marker(cfg, c"extra".as_ptr(), 0.3, 1.0),
+                -1
+            );
+            let inner = &(*cfg).inner;
+            assert_eq!(inner.markers.len(), 7);
+            assert!(
+                !tw_config_track_drift(cfg, 0, 0.01, 0.15, true),
+                "categoriel"
+            );
+            assert!(
+                tw_config_track_drift(cfg, 1, 0.01, 0.15, false),
+                "numerique"
+            );
+            assert_eq!((*cfg).inner.drift.unwrap().marker, 1);
+            tw_config_set_window(cfg, 16);
+            assert!(tw_config_set_score_alpha(cfg, 0.5));
+            let engine = tw_engine_create(cfg, SQUAD_RULES.as_ptr(), std::ptr::null_mut(), 0);
+            assert!(!engine.is_null());
+            tw_engine_destroy(engine);
+            tw_config_free(cfg);
+        }
+    }
+
+    /// Selectors and categorical tests compile through the ABI against the domain, fire on the
+    /// pushed codes, and the provenance names the entity and the value.
+    #[test]
+    fn selectors_work_through_the_abi() {
+        unsafe {
+            let cfg = squad_config();
+            let mut err = [0 as c_char; 256];
+            let engine = tw_engine_create(cfg, SQUAD_RULES.as_ptr(), err.as_mut_ptr(), err.len());
+            assert!(
+                !engine.is_null(),
+                "{}",
+                CStr::from_ptr(err.as_ptr()).to_str().unwrap()
+            );
+            let bravo = tw_config_slot_index(cfg, c"bravo.state".as_ptr()) as usize;
+            let alpha = tw_config_slot_index(cfg, c"alpha.state".as_ptr()) as usize;
+            let engaged = tw_config_value_code(cfg, bravo as i32, c"engaged".as_ptr()) as f64;
+            let destroyed = tw_config_value_code(cfg, alpha as i32, c"destroyed".as_ptr()) as f64;
+            tw_config_free(cfg);
+
+            let mut values = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.2];
+            let mut v = TwVerdict::default();
+            assert!(tw_engine_ingest(
+                engine,
+                c"squad".as_ptr(),
+                0,
+                values.as_ptr(),
+                7,
+                &mut v
+            ));
+            assert_eq!(v.fired, 0, "tout le monde patrouille");
+
+            values[bravo] = engaged;
+            assert!(tw_engine_ingest(
+                engine,
+                c"squad".as_ptr(),
+                1,
+                values.as_ptr(),
+                7,
+                &mut v
+            ));
+            assert_eq!(v.fired, 1);
+            assert_eq!(v.bonus, 10.0);
+            let why = why_of(engine, c"squad");
+            assert!(
+                why.contains("contact") && why.contains("matched bravo.state"),
+                "la provenance nomme l'entite: {why}"
+            );
+            assert!(why.contains("engaged"), "et la valeur, pas son code: {why}");
+
+            values[alpha] = destroyed;
+            assert!(tw_engine_ingest(
+                engine,
+                c"squad".as_ptr(),
+                2,
+                values.as_ptr(),
+                7,
+                &mut v
+            ));
+            assert!(tw_engine_has_flag(
+                engine,
+                c"squad".as_ptr(),
+                c"regroup".as_ptr()
+            ));
+            assert!(tw_engine_has_flag(
+                engine,
+                c"squad".as_ptr(),
+                c"wing_lost".as_ptr()
+            ));
+            assert_eq!(v.flags, 2);
+            let why = why_of(engine, c"squad");
+            assert!(
+                why.contains("alpha.state is destroyed"),
+                "la provenance nomme l'entite tombee: {why}"
+            );
+
+            // Un front ne tire qu'une fois.
+            assert!(tw_engine_ingest(
+                engine,
+                c"squad".as_ptr(),
+                3,
+                values.as_ptr(),
+                7,
+                &mut v
+            ));
+            assert!(!tw_engine_has_flag(
+                engine,
+                c"squad".as_ptr(),
+                c"regroup".as_ptr()
+            ));
+            assert_eq!(
+                tw_engine_marker(engine, c"squad".as_ptr(), alpha as i32),
+                destroyed,
+                "un emplacement categoriel se relit comme son code"
+            );
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// A categorical slot takes an integral code of its value set, nothing else; the refusal
+    /// changes nothing, like a NaN's. Numeric slots of the same tick are not constrained.
+    #[test]
+    fn an_invalid_code_is_refused_at_ingest() {
+        unsafe {
+            let cfg = squad_config();
+            let engine = tw_engine_create(cfg, SQUAD_RULES.as_ptr(), std::ptr::null_mut(), 0);
+            tw_config_free(cfg);
+            for bad in [3.0, -1.0, 0.5, 2.0000001, 1e9, f64::NAN] {
+                let values = [bad, 1.0, 0.0, 1.0, 0.0, 1.0, 0.2];
+                assert!(
+                    !tw_engine_ingest(
+                        engine,
+                        c"s".as_ptr(),
+                        0,
+                        values.as_ptr(),
+                        7,
+                        std::ptr::null_mut()
+                    ),
+                    "le code {bad} doit etre refuse"
+                );
+            }
+            let mut verdict = TwVerdict::default();
+            assert!(
+                !tw_engine_verdict(engine, c"s".as_ptr(), &mut verdict),
+                "un ingest refuse ne cree pas le sujet"
+            );
+            let values = [2.0, 7.5, 0.0, -3.0, 1.0, 1.0, 0.2];
+            assert!(
+                tw_engine_ingest(
+                    engine,
+                    c"s".as_ptr(),
+                    0,
+                    values.as_ptr(),
+                    7,
+                    std::ptr::null_mut()
+                ),
+                "codes valides, numeriques libres"
+            );
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// A hand-built config has no domain: a selector in its pack fails with the core's message.
+    #[test]
+    fn a_hand_built_config_cannot_use_selectors() {
+        unsafe {
+            let cfg = tw_config_new();
+            tw_config_add_marker(cfg, c"d1.state".as_ptr());
+            let mut err = [0 as c_char; 256];
+            let engine = tw_engine_create(
+                cfg,
+                c"rule r:\n  when drone(any) state high\n  then add 1 points\n  because \"x\"\n"
+                    .as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(engine.is_null());
+            let message = CStr::from_ptr(err.as_ptr()).to_str().unwrap();
+            assert!(
+                message.contains("needs a domain"),
+                "le message du coeur: {message}"
+            );
+            tw_config_free(cfg);
+        }
+    }
+
+    /// A domain engine poisons like any other, and the config lookups never touch an engine.
+    #[test]
+    fn a_domain_engine_poisons_like_any_other() {
+        unsafe {
+            let cfg = squad_config();
+            let engine = tw_engine_create(cfg, SQUAD_RULES.as_ptr(), std::ptr::null_mut(), 0);
+            let values = [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.2];
+            PANIC_AFTER_INGEST.with(|p| p.set(true));
+            assert!(!tw_engine_ingest(
+                engine,
+                c"s".as_ptr(),
+                0,
+                values.as_ptr(),
+                7,
+                std::ptr::null_mut()
+            ));
+            assert!(!tw_engine_ingest(
+                engine,
+                c"s".as_ptr(),
+                1,
+                values.as_ptr(),
+                7,
+                std::ptr::null_mut()
+            ));
+            assert_eq!(why_of(engine, c"s"), "");
+            assert_eq!(
+                tw_config_slot_index(cfg, c"bravo.state".as_ptr()),
+                2,
+                "le config reste lisible"
+            );
+            tw_engine_destroy(engine);
+            tw_config_free(cfg);
         }
     }
 }
