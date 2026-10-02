@@ -106,6 +106,7 @@ window     = [ "at least once" ] "over the last" number unit
 unit       = "event[s]" | "day[s]" | timeunit ;      (* event/day counts must be whole *)
 
 predicate  = marker comparator
+           | marker "is" value                       (* categorical marker only *)
            | "any of" ident "is high"
            | "all of" ident "are high"
            | "none of" ident "is high"
@@ -113,7 +114,8 @@ predicate  = marker comparator
            | marker "above population quantile" number
            | "score" ">=" number                     (* channel score, not a marker *)
            | "score above population quantile" number ;
-comparator = "high" | "strong" | "above" number ;
+comparator = "high" | "strong" | "above" number ;   (* numeric marker only *)
+value      = ident ;                                 (* one of the marker's declared values *)
 effect     = "add" number "points" | "dampen by" number | "flag on" ident
            | "set" ident "to" [ "-" ] number ;      (* a named number for the host *)
 
@@ -196,6 +198,36 @@ fired at tick 3 does not un-fire at tick 4. Neither reading introduces a timer -
 functions of the window the host maintains.
 
 `sustained` says universal in its own name and takes no prefix.
+
+### Categorical markers: `<marker> is <value>`
+
+A marker is either NUMERIC (a magnitude, tested with `high` / `strong` / `above N` / `above
+population quantile Q`) or CATEGORICAL, with an ordered value set the domain declares through its
+registry (`IndicatorRegistry::marker_values`). A categorical marker is tested with `is`:
+
+```
+rule leader_engaged:
+  when becomes state is engaged precedes within 5 seconds becomes state is destroyed
+  then flag on regroup
+  because "Engaged, then lost within five seconds."
+```
+
+`state is engaged` is a level predicate like any other, so it goes everywhere a state goes: in a
+level rule, under `not`, `and` / `or`, a window (`over the last N events`, `at least once`), a
+duration filter (`for at least t`), as an operand of the temporal operators, and under `becomes`,
+whose rising edge is then "the marker took that value" (with no earlier tick, a value that holds
+counts as an edge, as for every state).
+
+- **Codes.** The snapshot carries a categorical marker as a CODE: the index of its current value in
+  the declared set, as an `f64` (`0.0` for the first value, `1.0` for the second, ...).
+  `Snapshot.markers` keeps its layout; the host pushes codes like any other value.
+- **Exact, NaN-safe equality.** `state is engaged` is `marker == code`, exactly. A NaN or a
+  non-integral value (`1.5`, `1.0000001`) in the slot matches NO value, rather than the nearest
+  one, so `not state is engaged` holds over it. A slot the snapshot does not carry reads `0.0`
+  through `EvalCtx::marker`, which is the FIRST value's code: a host must push every slot.
+- **Grammar.** `is` after a marker name was a parse error before, and the group aggregators (`any
+  of g is high`, `none of g is high`) consume their own `is`, so no existing pack changes meaning. The
+  value is any word; whether it is declared is a resolution check.
 
 ### `timebase`: what the host's timestamps are counted in
 
@@ -299,6 +331,7 @@ pub enum WindowQuantifier { Each, AtLeastOnce }        // Each is the default
 
 pub enum Predicate {
     Marker { marker: String, cmp: Comparator },
+    Is { marker: String, value: String },             // "state is engaged"; resolved, value is the code
     AnyHigh(String),
     AllHigh(String),
     NoneHigh(String),
@@ -434,7 +467,9 @@ pub struct Witness { pub detail: String, pub at_seconds: Option<i64> }
 names the branch that fired (e.g. `or#1(becomes rapid-losses >= 0.35)`). Leaves are NAMED: the
 resolver records the name each marker bound to (`Program::marker_names`, carried into
 `CompiledPack`), so the witness reads as the author wrote the rule rather than exposing the
-compiled index. A marker the pack never referenced falls back to `m<idx>`. The table is built at
+compiled index. A marker the pack never referenced falls back to `m<idx>`. A categorical test
+renders with the value's NAME (`state is engaged`), from the value sets the resolver copies out of
+the registry (`Program::marker_values`), never with its code. The tables are built at
 COMPILE time and never touched during evaluation, so the on-demand witness stays free for runs
 that ask for no explanation. `at_seconds` is the current tick's timestamp, or `None` if the domain
 keeps no window. So a temporal rule's explanation is `rule R fired because <branch> at <t>`, not
@@ -453,6 +488,13 @@ just `rule R fired`.
 - `score >= N` and `score above population quantile Q` are valid only in a channel's `actionable`
   condition. In a rule they are a compile error: a rule has no score to read, and the `EvalCtx`
   default of 0 would make `score >= 0` always fire.
+- A test must fit the marker's type. On a categorical marker, a value outside its declared set is
+  an error listing the valid ones (`unknown value 'engagd' for marker 'state': expected one of
+  searching, engaged, fleeing, destroyed`), and a magnitude test (`high`, `strong`, `above N`,
+  `above population quantile Q`) is an error. On a numeric marker, `is <value>` is an error.
+- A group holding a categorical marker cannot be tested with `is high` / `are high` (an error
+  naming the member); declaring such a group is not itself an error. A channel cannot weight a
+  categorical marker: a code is not a magnitude to fuse into a score.
 - An error raised inside a rule, channel or group names it: `in rule 'r': unknown marker 'zz'`.
 - `hours`/`minutes`/`seconds`/`milliseconds` lower to `Seconds` (timebase units); a value that is
   not a whole number of those units, or that overflows them, is an error.

@@ -1,6 +1,7 @@
 # Entities and categorical values: design note
 
-Status: proposed, 2026-10-02. Nothing here is implemented yet.
+Status: proposed, 2026-10-02. Status: step 1 implemented (categorical markers: `<marker> is
+<value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)). Steps 2 to 5 are not.
 
 A rule can name several **entities inside one subject** (the drones of a squad, the sensors of a
 home, the cards of a customer) and test **categorical values** (`is engaged`, `becomes destroyed`).
