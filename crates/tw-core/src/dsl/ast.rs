@@ -2,15 +2,17 @@
 //! [`super::resolve`](fn@super::resolve) binds them to indices against a domain's indicator
 //! registry. The tree is generic over how a name is represented ([`Names`]): the parser produces
 //! a [`Parsed`] tree (names are `String`), the resolver produces a [`Resolved`] tree (a marker is
-//! a `usize` index, a group is the `Vec<usize>` of its members). Same grammar, two stages, one
-//! set of types.
+//! a `usize` index, a group is the `Vec<usize>` of its members, a categorical value is its code).
+//! Same grammar, two stages, one set of types.
 
-/// How a stage of the pipeline represents the two kinds of name a condition can reference: a
-/// single MARKER (an indicator) and a GROUP (a named set of markers). Parsing leaves both as
-/// text; resolution binds a marker to its index and inlines a group to its member indices.
+/// How a stage of the pipeline represents the names a condition can reference: a single MARKER
+/// (an indicator), a GROUP (a named set of markers) and a categorical VALUE (`engaged` in
+/// `state is engaged`). Parsing leaves all three as text; resolution binds a marker to its index,
+/// inlines a group to its member indices and turns a value into its code.
 pub trait Names {
     type Marker: Clone + core::fmt::Debug;
     type Group: Clone + core::fmt::Debug;
+    type Value: Clone + core::fmt::Debug;
 }
 
 /// The parser's stage: every name is still text.
@@ -19,14 +21,17 @@ pub struct Parsed;
 impl Names for Parsed {
     type Marker = String;
     type Group = String;
+    type Value = String;
 }
 
-/// The resolver's stage: a marker is an index into the domain registry, a group is its members.
+/// The resolver's stage: a marker is an index into the domain registry, a group is its members,
+/// a categorical value is its CODE (its index in the marker's declared value set).
 #[derive(Clone, Copy, Debug)]
 pub struct Resolved;
 impl Names for Resolved {
     type Marker = usize;
     type Group = Vec<usize>;
+    type Value = usize;
 }
 
 /// A whole rule pack: groups, rules, optional channels and alert wiring, and the bonus cap.
@@ -52,6 +57,11 @@ pub struct Program<N: Names> {
     /// An entry is empty for a marker the pack never referenced. Nothing reads this at evaluation
     /// time; it is paid for once, at compile time.
     pub marker_names: Vec<String>,
+    /// The declared value set of each categorical marker, by marker index, so provenance can say
+    /// `state is engaged` instead of `state is #1`. Filled by the resolver from the registry
+    /// (empty on a [`Parsed`] program); an entry is empty for a numeric marker. Compile-time data,
+    /// like [`Self::marker_names`]: nothing reads it at evaluation time.
+    pub marker_values: Vec<Vec<String>>,
 }
 
 /// A named set of markers, referenced by the `any of`/`all of`/`none of` predicates.
@@ -278,6 +288,10 @@ pub enum WindowQuantifier {
 pub enum Predicate<N: Names> {
     /// `<marker> high|strong|above <n>`.
     Marker { marker: N::Marker, cmp: Comparator },
+    /// `<marker> is <value>`: a CATEGORICAL marker holds one value of its declared set. Resolved,
+    /// `value` is the value's code (its index in the set), and the test is an exact equality of
+    /// the marker's f64 against that code: a NaN or non-integral value never matches.
+    Is { marker: N::Marker, value: N::Value },
     /// `any of <group> is high`.
     AnyHigh(N::Group),
     /// `all of <group> are high`.

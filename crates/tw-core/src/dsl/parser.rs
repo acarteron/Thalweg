@@ -250,6 +250,7 @@ impl Parser {
             // A parsed tree still carries its names inline (`Parsed::Marker = String`); the table
             // is the resolver's job, since only it knows the index each name binds to.
             marker_names: Vec::new(),
+            marker_values: Vec::new(),
         };
         let mut timebase_declared = false;
         // The singleton directives: a second declaration used to overwrite the first in silence,
@@ -988,6 +989,17 @@ impl Parser {
                 cmp: Comparator::Strong,
             });
         }
+        // `<marker> is <value>`, the categorical test. The group aggregators (`any of g is high`)
+        // consumed their own `is` above, so an `is` right after a marker name is always this one;
+        // before it existed that position was a parse error, so no existing pack changes meaning.
+        // Whether the marker is categorical and the value declared is the resolver's call.
+        if self.eat_word("is") {
+            let line = self.line();
+            return match self.bump() {
+                Some(Tok::Word(value)) => Ok(Predicate::Is { marker, value }),
+                _ => Self::err_at(line, format!("expected a value after '{marker} is'")),
+            };
+        }
         if self.eat_word("above") {
             if self.eat_word("population") {
                 self.expect_word("quantile")?;
@@ -1001,7 +1013,8 @@ impl Parser {
             });
         }
         self.err(format!(
-            "expected a comparator (high / strong / above N) after marker '{marker}', found {}",
+            "expected a comparator (high / strong / above N / is <value>) after marker '{marker}', \
+             found {}",
             self.describe()
         ))
     }
@@ -1727,6 +1740,88 @@ mod tests {
             }
             other => panic!("expected a single becomes: {other:?}"),
         }
+    }
+
+    /// `<marker> is <value>` is a predicate like any other: a level condition, a state under
+    /// `becomes`, `not`, a window or a duration filter.
+    #[test]
+    fn parses_the_categorical_test_everywhere_a_state_goes() {
+        let is = |c: &Condition<Parsed>, m: &str, v: &str| matches!(c, Condition::Pred(Predicate::Is { marker, value }) if marker == m && value == v);
+        match when("state is engaged").unwrap() {
+            Trigger::Level(c) => assert!(is(&c, "state", "engaged"), "{c:?}"),
+            other => panic!("expected a level: {other:?}"),
+        }
+        match when("becomes state is destroyed").unwrap() {
+            Trigger::Event(EventExpr::Becomes(s)) => assert!(is(&s.cond, "state", "destroyed")),
+            other => panic!("expected a becomes: {other:?}"),
+        }
+        match when("not state is engaged over the last 3 events").unwrap() {
+            Trigger::Level(Condition::Windowed { inner, .. }) => match *inner {
+                Condition::Not(c) => assert!(is(&c, "state", "engaged")),
+                other => panic!("expected a not: {other:?}"),
+            },
+            other => panic!("expected a window: {other:?}"),
+        }
+        match when("becomes hit high during state is engaged for at least 3 seconds").unwrap() {
+            Trigger::Event(EventExpr::During { state, .. }) => {
+                assert!(is(&state.cond, "state", "engaged"));
+                assert_eq!(state.duration, Some(Duration::AtLeast(3)));
+            }
+            other => panic!("expected a during: {other:?}"),
+        }
+        match when("becomes state is engaged precedes within 5 seconds becomes state is fleeing")
+            .unwrap()
+        {
+            Trigger::Event(EventExpr::Precedes { first, then, .. }) => {
+                assert!(
+                    matches!(*first, EventExpr::Becomes(ref s) if is(&s.cond, "state", "engaged"))
+                );
+                assert!(
+                    matches!(*then, EventExpr::Becomes(ref s) if is(&s.cond, "state", "fleeing"))
+                );
+            }
+            other => panic!("expected a precedes: {other:?}"),
+        }
+        // Combined with numeric tests by `and` / `or`.
+        match when("state is engaged and hull high").unwrap() {
+            Trigger::Level(Condition::All(items)) => {
+                assert!(is(&items[0], "state", "engaged"));
+                assert!(matches!(
+                    items[1],
+                    Condition::Pred(Predicate::Marker { .. })
+                ));
+            }
+            other => panic!("expected an and: {other:?}"),
+        }
+    }
+
+    /// The group aggregators keep their own `is high`: the new `is` does not capture them.
+    #[test]
+    fn the_group_aggregators_still_parse_as_before() {
+        assert!(matches!(
+            when("any of g is high").unwrap(),
+            Trigger::Level(Condition::Pred(Predicate::AnyHigh(ref g))) if g == "g"
+        ));
+        assert!(matches!(
+            when("none of g is high").unwrap(),
+            Trigger::Level(Condition::Pred(Predicate::NoneHigh(ref g))) if g == "g"
+        ));
+        assert!(matches!(
+            when("all of g are high").unwrap(),
+            Trigger::Level(Condition::Pred(Predicate::AllHigh(ref g))) if g == "g"
+        ));
+        // A value spelled like a comparator is still a value: the resolver judges it.
+        assert!(matches!(
+            when("state is high").unwrap(),
+            Trigger::Level(Condition::Pred(Predicate::Is { ref value, .. })) if value == "high"
+        ));
+    }
+
+    #[test]
+    fn a_categorical_test_needs_a_value() {
+        let e = when("state is 3").unwrap_err();
+        assert_eq!(e.msg, "expected a value after 'state is'");
+        assert_eq!(e.line, 2);
     }
 
     /// A token-reading error is reported on the line of the token that was read, not the next one.
