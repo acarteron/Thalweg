@@ -57,6 +57,39 @@ static const char *RULES =
 	"  then set backoff to 12\n"
 	"  because \"une impulsion recente: on laisse retomber\"\n";
 
+/*
+ * The same kind of host, with its domain DECLARED in a `.domain` text: three hellblades (a
+ * categorical state, a smoothed hull), the first one leading, and a subject-level threat watched
+ * by the drift detector. Slots: 0 alpha.state, 1 alpha.hull, 2 bravo.state, 3 bravo.hull,
+ * 4 charlie.state, 5 charlie.hull, 6 threat.
+ */
+static const char *SQUAD_DOMAIN =
+	"kind hellblade:\n"
+	"  marker state is one of [patrolling, engaged, destroyed]\n"
+	"  marker hull smoothed by 0.5 weight 0.25\n"
+	"\n"
+	"entity alpha is hellblade with role command\n"
+	"entity bravo is hellblade\n"
+	"entity charlie is hellblade\n"
+	"\n"
+	"marker threat smoothed by 0.3 weight 0.25, drift 0.01 0.15\n";
+
+static const char *SQUAD_RULES =
+	"rule contact:\n"
+	"  when hellblade(any) state is engaged\n"
+	"  then add 10 points\n"
+	"  because \"un hellblade est au contact\"\n"
+	"\n"
+	"rule leader_down:\n"
+	"  when becomes hellblade(role command) state is destroyed\n"
+	"  then flag on regroup\n"
+	"  because \"le chef est tombe\"\n"
+	"\n"
+	"rule wing_lost:\n"
+	"  when becomes hellblade(any) state is destroyed\n"
+	"  then flag on wing_lost\n"
+	"  because \"un hellblade est perdu\"\n";
+
 int main(void)
 {
 	printf("Thalweg ABI C, version %s\n", tw_version());
@@ -214,6 +247,104 @@ int main(void)
 	tw_config_free(bad_cfg);
 
 	tw_engine_destroy(engine);
+
+	/*
+	 * 13. Le domaine DECLARE en texte: types, entites, valeurs categorielles. Un seul appel remplace
+	 * la suite de tw_config_add_*, et le pack peut alors parler d'entites (`hellblade(any)`).
+	 */
+	printf("\n[13] configuration depuis un .domain\n");
+	TwConfig *squad = tw_config_from_domain(SQUAD_DOMAIN, err, sizeof err);
+	check(squad != NULL, "le domaine se lit");
+	check(err[0] == '\0', "succes: l'erreur est une chaine vide");
+
+	/* Les noms et les codes se resolvent UNE fois, au chargement. */
+	int32_t alpha_state = tw_config_slot_index(squad, "alpha.state");
+	int32_t bravo_state = tw_config_slot_index(squad, "bravo.state");
+	int32_t charlie_state = tw_config_slot_index(squad, "charlie.state");
+	int32_t threat = tw_config_slot_index(squad, "threat");
+	printf("      emplacements: alpha.state=%d bravo.state=%d charlie.state=%d threat=%d\n",
+	       alpha_state, bravo_state, charlie_state, threat);
+	check(alpha_state == 0 && bravo_state == 2 && charlie_state == 4 && threat == 6,
+	      "l'ordre des emplacements est l'ordre du fichier");
+	int32_t engaged = tw_config_value_code(squad, bravo_state, "engaged");
+	int32_t destroyed = tw_config_value_code(squad, alpha_state, "destroyed");
+	check(engaged == 1 && destroyed == 2, "les codes sont les rangs dans l'ensemble de valeurs");
+	check(tw_config_slot_index(squad, "delta.state") == -1, "emplacement inconnu: -1");
+	check(tw_config_slot_index(squad, "state") == -1, "un marqueur de type seul n'est pas un emplacement");
+	check(tw_config_value_code(squad, bravo_state, "fleeing") == -1, "valeur inconnue: -1");
+	check(tw_config_value_code(squad, threat, "engaged") == -1, "emplacement numerique: -1");
+	check(tw_config_value_code(squad, 99, "engaged") == -1, "indice hors domaine: -1");
+	check(tw_config_slot_index(NULL, "threat") == -1, "config NULL: -1");
+	check(tw_config_add_marker(squad, "extra") == -1, "un domaine ne prend pas de marqueur en plus");
+
+	TwEngine *director = tw_engine_create(squad, SQUAD_RULES, err, sizeof err);
+	printf("      compilation du pack a selecteurs -> %s\n", director ? "ok" : err);
+	check(director != NULL, "les selecteurs compilent contre le domaine");
+
+	/* Le meme pack contre un config construit a la main: pas de domaine, pas de selecteur. */
+	TwConfig *hand = tw_config_new();
+	tw_config_add_marker(hand, "threat");
+	TwEngine *no_domain = tw_engine_create(hand, SQUAD_RULES, err, sizeof err);
+	check(no_domain == NULL, "sans domaine, un selecteur est refuse");
+	check(strstr(err, "domain") != NULL, "et l'erreur dit qu'il faut un domaine");
+	check(tw_config_slot_index(hand, "threat") == -1, "un config a la main n'a pas d'emplacements nommes");
+	tw_config_free(hand);
+	tw_config_free(squad);
+
+	/* On pousse TOUS les emplacements, a chaque tick, dans l'ordre des emplacements. */
+	double squad_values[7] = { 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.2 };
+	TwVerdict sv = { 0 };
+	check(tw_engine_ingest(director, "escouade", 0, squad_values, 7, &sv), "tick de patrouille accepte");
+	check(sv.fired == 0, "tout le monde patrouille: rien ne tire");
+
+	squad_values[bravo_state] = (double)engaged;
+	tw_engine_ingest(director, "escouade", 1, squad_values, 7, &sv);
+	check(sv.fired == 1 && sv.bonus == 10.0, "un hellblade engage: `contact` tire");
+	char squad_why[512] = { 0 };
+	tw_engine_why(director, "escouade", squad_why, sizeof squad_why);
+	printf("      provenance: %s\n", squad_why);
+	check(strstr(squad_why, "matched bravo.state") != NULL, "la provenance nomme l'entite engagee");
+	check(strstr(squad_why, "engaged") != NULL, "et la valeur, pas son code");
+
+	squad_values[alpha_state] = (double)destroyed;
+	tw_engine_ingest(director, "escouade", 2, squad_values, 7, &sv);
+	check(tw_engine_has_flag(director, "escouade", "regroup"), "le chef tombe: `regroup` est leve");
+	check(tw_engine_has_flag(director, "escouade", "wing_lost"), "et `wing_lost` aussi");
+	check(sv.flags == 2, "deux flags sur ce tick");
+	tw_engine_why(director, "escouade", squad_why, sizeof squad_why);
+	printf("      provenance: %s\n", squad_why);
+	check(strstr(squad_why, "alpha.state is destroyed") != NULL, "la provenance nomme l'entite tombee");
+
+	tw_engine_ingest(director, "escouade", 3, squad_values, 7, &sv);
+	check(!tw_engine_has_flag(director, "escouade", "regroup"), "un front ne tire qu'une fois");
+
+	/* Les refus: un code hors de l'ensemble ne correspondrait a aucune valeur. */
+	double bad_code[7] = { 3.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.2 };
+	check(!tw_engine_ingest(director, "autre", 4, bad_code, 7, NULL), "code hors ensemble: refuse");
+	bad_code[0] = 0.5;
+	check(!tw_engine_ingest(director, "autre", 4, bad_code, 7, NULL), "code non entier: refuse");
+	bad_code[0] = -1.0;
+	check(!tw_engine_ingest(director, "autre", 4, bad_code, 7, NULL), "code negatif: refuse");
+	check(!tw_engine_verdict(director, "autre", &sv), "et les refus n'ont pas cree le sujet");
+	tw_engine_destroy(director);
+
+	/* Un texte fautif: NULL, et un message qui donne la ligne. */
+	memset(err, 'x', sizeof err);
+	TwConfig *broken = tw_config_from_domain("kind drone:\n  marker state is one of [a, b]\n\n"
+						 "entity d1 is tank\n",
+						 err, sizeof err);
+	printf("      domaine fautif -> \"%s\"\n", err);
+	check(broken == NULL, "un type inconnu est refuse");
+	check(strstr(err, "tank") != NULL && strstr(err, "line 4") != NULL,
+	      "l'erreur nomme le type fautif et sa ligne");
+	memset(err, 'x', sizeof err);
+	check(tw_config_from_domain(NULL, err, sizeof err) == NULL && err[0] != 'x' && strlen(err) > 0,
+	      "texte NULL: refuse, avec un message");
+	char tiny_err[6];
+	memset(tiny_err, 'x', sizeof tiny_err);
+	check(tw_config_from_domain("kind", tiny_err, sizeof tiny_err) == NULL &&
+		      tiny_err[sizeof tiny_err - 1] == '\0',
+	      "petit tampon: tronque et termine");
 
 	printf("\n%s (%d echec%s)\n", failures ? "ECHEC" : "TOUT PASSE", failures,
 	       failures == 1 ? "" : "s");
