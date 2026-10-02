@@ -125,7 +125,8 @@ adoption.
 
 1. **Licence.** Thalweg is GPL-3.0-or-later. A studio linking `libtw_ffi.a` into a closed game, or an
    operator embedding it in a proprietary service, needs a commercial or dual licence from the
-   copyright holder.
+   copyright holder. This is already current: bp-integration, a team project, links the library
+   statically.
 2. **Uncalibrated weights.** They follow the literature but are not learned; they need a real proxy
    label from an operator.
 3. **Performance ceiling.** A linear heuristic will likely trail a gradient-boosted model trained on
@@ -138,8 +139,8 @@ adoption.
    Kafka or Flink connector, and history capped at 180 days.
 7. **Narrow drift detection.** Page-Hinkley detects upward shifts only, on one scalar series per
    domain: no drops, no multivariate breaks.
-8. **Young DSL.** No event counting, channels and alerts validated but not executed, no negative
-   numbers outside `set`, no string escapes.
+8. **Young DSL.** Channels and alerts validated but not executed, no negative numbers outside `set`,
+   no string escapes. Counting is absent by design (see below), not missing.
 9. **Bus factor.** Mostly one person, with no third-party audit or certification and no study of the
    messages' effect on players.
 
@@ -147,8 +148,9 @@ Game-side limits:
 
 - **Threshold reachability.** The Unreal host notes a threshold that was unreachable at the game's
   real pace for months; nothing checks this automatically.
-- **No counting in the DSL.** tw-scaphe computes `sweep` (pings in the last 20 s) in its domain
-  because `precedes` cannot pair consecutive events.
+- **Counts need code.** Aggregation is a deliberate non-goal of the DSL ("all aggregation lives in
+  the domain indicators", [rules-dsl.md](rules-dsl.md)), so tw-scaphe computes `sweep` (pings in the
+  last 20 s) in Rust. A host using the C ABI has no way to declare such a count.
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
   hand-written ABI header and the move to 0.3.0, desync is a real risk.
 - **Large packs without tests.** At 724 lines, a pack needs scenario tests (scripted input, expected
@@ -186,7 +188,7 @@ the group's posture and flags while they execute.
 
 | Solution | Pros | Cons | Prefer it over Thalweg when |
 | --- | --- | --- | --- |
-| **Thalweg** | Declarative, designer-editable rules; detects regime breaks over time; a reason for each decision; bit-exact determinism; same core in Bevy and Unreal | No action execution, navigation or perception; no event counting yet; packs grow without scenario tests; GPL-3 | (reference row) |
+| **Thalweg** | Declarative, designer-editable rules; detects regime breaks over time; a reason for each decision; bit-exact determinism; same core in Bevy and Unreal | No action execution, navigation or perception; counts need domain code; packs grow without scenario tests; GPL-3 | (reference row) |
 | Hand-written director (L4D AI Director style) | Fully tailored to the game; no abstraction cost; proven in shipped games | Logic and thresholds buried in engine code; designers need a programmer; usually no explanation; rewritten per game | One specific pacing model, owned by a programmer for good |
 | Hidden difficulty score (RE4-style rank, rubber-banding) | Trivial to build; cheap at runtime; invisible to the player | Opaque, hard to tune or debug; reacts to a counter, not a regime change; can feel unfair or be exploited | A simple invisible nudge is enough |
 | Utility AI (IAUS) | Rich per-agent decisions with response curves; scales to many agents; well documented | Decides per agent, not per group or phase; curve tuning is an art; little memory of time | Choosing what each enemy does now (complements Thalweg) |
@@ -195,7 +197,7 @@ the group's posture and flags while they execute.
 | AI middleware (e.g. Kythera AI) | Complete package (navigation, perception, behaviors), editor integration, support | Cost and lock-in; does not target pacing or regime detection | Navigation and agent AI matter more than group direction |
 
 The unique combination is temporal reasoning, explanation and determinism declared in data. Its costs
-are the licence, the missing counting operator and the lack of a pack test harness.
+are the licence, the lack of a pack test harness, and no declarative count for C ABI hosts.
 
 ## Compared with CEP and stream processing
 
@@ -209,7 +211,7 @@ compete.
 | Deployment | In process, anywhere (server, browser, game) | In process, single JVM | Distributed cluster | Embedded or server, K8s | Embedded in the JVM | Embedded with Kafka |
 | Rule language | `.rules` DSL, close to plain English | EPL (SQL-like), patterns, `match_recognize` | Java pattern API; SQL `MATCH_RECOGNIZE` | SiddhiQL (SQL-like) | DRL rules with temporal operators | Windowed aggregations and joins, no pattern matching |
 | Temporal operators | Yes, Allen-inspired (`becomes`, `precedes within`, `during`, absence) | Yes (followed-by, `timer:within`, `not`) | Yes (`next`, `followedBy`, `within`, quantifiers) | Yes (patterns, sequences) | Yes, the 13 Allen operators | Windows only |
-| Counting, quantifiers | Limited (no event count yet) | Yes | Yes (`times`, `oneOrMore`) | Yes | Yes (`accumulate`) | Yes (aggregations) |
+| Counting, quantifiers | Not in rules, by design: counts are domain indicators | Yes | Yes (`times`, `oneOrMore`) | Yes | Yes (`accumulate`) | Yes (aggregations) |
 | Built-in score and explanation | **Yes**: 0..100 score, named contributions, rule provenance | No | No | No | Partial (which rule fired) | No |
 | Drift / regime detection | **Yes** (Page-Hinkley, EMA) | No | No | No | No | No |
 | Scale-out | No (one process; partitioning left to the host) | Single node (HA in commercial editions) | **Yes**, keyed parallelism | Partial | No | **Yes**, Kafka partitions |
@@ -240,8 +242,8 @@ sidecar. In games and browsers, Thalweg runs alone, where no JVM engine can go.
 - **State snapshots and restore** (Flink checkpoints): for production restarts and for game saves.
 - **Watermarks with allowed lateness** (Flink, Kafka Streams): buffer slightly late events instead
   of dropping them.
-- **Counting quantifiers** (Flink `times`, Esper `match_recognize`): the missing
-  `count of <event> within <span>`.
+- **Windowed counts** (Flink `times`, Esper `match_recognize`): as a declared marker kind in
+  `tw-ffi`, not a rule operator, since the DSL keeps aggregation out by design.
 - **A test pseudo clock** (Drools Fusion): a replayable scenario harness for packs.
 
 ## Positioning and plan
@@ -258,73 +260,79 @@ alone.
 
 ### Plan for the updated priorities
 
-The plan runs in three phases with a gambling track alongside; each phase ends on a gate that can be
-checked, and no dates are set yet.
+The plan runs in three stages, cheapest and most unblocking first. The third stage starts only once a
+gambling pilot is decided, and no dates are set yet.
 
 ```mermaid
 flowchart LR
-  subgraph P1["Phase 1: Foundations"]
-    p1a["CI builds tw-ffi libraries"]
-    p1b["Licence decision"]
-    p1c["Re-measure bwin baseline"]
+  subgraph S1["Stage 1: Now, cheap and unblocking"]
+    s1a["Licence decision"]
+    s1b["Re-measure bwin baseline"]
+    s1c["Boosted challenger on bwin"]
+    s1d["Exposure alert band"]
+    s1e["CI-built tw-ffi releases"]
   end
-  subgraph P2["Phase 2: Authoring tools"]
-    p2a["DSL count operator"]
-    p2b["Pack scenario tests"]
-    p2c["Reachability report"]
+  subgraph S2["Stage 2: Next, the game market"]
+    s2a["Pack scenario tests"]
+    s2b["Count marker kind in tw-ffi"]
+    s2c["Header signature check"]
+    s2d["Reachability report"]
   end
-  subgraph P3["Phase 3: Production plumbing"]
-    p3a["State snapshot and restore"]
-    p3b["Late-event buffer"]
-    p3c["Kafka streaming POC"]
+  subgraph S3["Stage 3: When a gambling pilot exists"]
+    s3a["State snapshot and restore"]
+    s3b["Kafka streaming POC"]
+    s3c["Calibration on operator data"]
+    s3d["Message impact study"]
   end
-  GA{{"Gate A: hosts link CI-built libraries; new bwin baseline recorded"}}
+  GA{{"Gate A: licence decided; bwin baseline and challenger recorded; libraries vendored from a CI release"}}
   GB{{"Gate B: every host pack runs its scenario tests in CI"}}
-  GC{{"Gate C: a restored replay equals the live run"}}
-  P1 --> GA --> P2 --> GB --> P3 --> GC
-  subgraph G["Gambling track, alongside the phases"]
-    g1["Calibrate weights"] ~~~ g2["Boosted challenger"] ~~~ g3["Exposure alert band"] ~~~ g4["Message impact study"]
-  end
+  GC{{"Gate C: defined when the pilot is decided"}}
+  S1 --> GA --> S2 --> GB --> S3 --> GC
 ```
 
-**Phase 1: Foundations**
+**Stage 1: Now, cheap and unblocking**
 
-- [ ] CI builds and publishes `tw-ffi` for Linux and Win64; bp-integration pulls those libraries
-  instead of vendoring by hand. Done when a fresh clone gets current libraries with no workstation
-  build.
 - [ ] Decide the licence for external adopters: keep GPL-3, dual licence, or a commercial exception.
-  Done when the decision is written in the README.
-- [ ] Re-measure the bwin baseline after the 18 fixes, in the studies repo. Done when new AUC, recall
-  and FPR sit next to the old ones, with the cause of each shift.
+  bp-integration already links the library statically, so this matters before that game is
+  distributed. Done when the decision is in the README and bp-integration has an explicit grant.
+- [ ] Re-measure the bwin baseline after the 18 fixes, in the studies repo (runners and data are
+  ready). Done when new AUC, recall and FPR sit next to the old ones, with the cause of each shift.
+- [ ] Train a gradient-boosted challenger on bwin with the same split. Done when the AUC gap
+  between it and Thalweg is recorded: the price of explainability.
+- [ ] Give the exposure channel its own higher alert band. Done when its FPR on bwin is within the
+  5% budget the studies use, with its recall reported.
+- [ ] CI builds `tw-ffi` for Linux and Win64 (a native MSVC runner) and publishes them as a release.
+  Done when bp-integration's vendored libraries come from a CI release and the provenance file names
+  its tag.
 
-Gate A: every host links libraries built by CI, and the new gambling baseline is recorded.
+Gate A: licence decided, bwin baseline and challenger recorded, libraries vendored from a CI release.
 
-**Phase 2: Authoring tools**
+**Stage 2: Next, the game market**
 
-- [ ] Add `count of <event> within <span>` to the DSL and move tw-scaphe's `sweep` into its pack.
-  Done when the domain no longer computes `sweep`.
-- [ ] Pack scenario tests: scripted input with expected flags and score bands, generalising
-  `thalweg_probe.c`. Done when each host's pack runs its scenarios in CI.
-- [ ] Threshold reachability report: replay recorded sessions and show how often each rule's
-  condition is reached. Done when an unreachable threshold shows up before play-testing.
+- [ ] A scenario format and test runner for packs: scripted ticks in, expected flags and score
+  bands out, generalising `thalweg_probe.c`. Done when each host's pack runs its scenarios in CI
+  (bp-integration needs a CI runner first).
+- [ ] A windowed-count marker kind in `tw-ffi`'s marker-driven domain (e.g. pings in the last 20 s),
+  declared next to smoothing and drift. Aggregation stays out of the rules, as the DSL spec
+  requires. Done when a host declares a count without writing code.
+- [ ] Check the C header's function signatures, not only the `TwVerdict` layout (e.g. cbindgen in
+  check mode). Done when a changed parameter list fails CI.
+- [ ] Threshold reachability report on recorded sessions, reusing the scenario format. Done when an
+  unreachable threshold shows up before play-testing.
 
-Gate B: every host's pack has scenario tests running in CI.
+Gate B: every host's pack runs its scenario tests in CI.
 
-**Phase 3: Production plumbing**
+**Stage 3: When a gambling pilot exists**
 
-- [ ] Snapshot and restore of per-subject state. Done when a run stopped, restored and resumed
-  matches an uninterrupted run bit for bit.
-- [ ] Late-event buffer with allowed lateness. Done when events within the bound are folded in and
-  later ones are still counted.
+- [ ] Snapshot and restore of per-subject state, in a versioned, bit-exact format (no `serde`
+  exists in the core today). Done when a run stopped, restored and resumed matches an uninterrupted
+  run bit for bit.
 - [ ] Streaming proof of concept: Kafka in, a Thalweg service, decisions out. Done when the bwin
   replay through Kafka matches the in-process replay.
+- [ ] Calibrate weights on an operator proxy label. Blocked on a data agreement.
+- [ ] Study the messages' effect on players, with a usage governance policy. The design can start
+  early; running it needs a partner operator and an ethics review.
+- [ ] A late-event buffer with allowed lateness, only if a real source sends late events (hosts
+  push in order today, and replays are sorted).
 
-Gate C: a restored replay equals the live run.
-
-**Gambling track, alongside**
-
-- [ ] Calibrate weights on an operator proxy label.
-- [ ] Train a gradient-boosted challenger to price the cost of explainability.
-- [ ] Give the exposure channel its own higher alert band, within the 5% FPR budget the studies
-  already use.
-- [ ] Design a study of the messages' effect on players, and a usage governance policy.
+Gate C: defined when the pilot is decided.
