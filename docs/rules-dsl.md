@@ -152,7 +152,11 @@ timeunit   = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]" ;   (* one
   `-` there is a parse error rather than a silent sign flip.
 - `string` is `"` to the next `"` on the same line, taken verbatim: there are no escapes, so a
   `because` text cannot contain a `"` or a line break.
-- `ident` is `[A-Za-z][A-Za-z0-9_-]*`. Keywords are not reserved.
+- `ident` is `[A-Za-z][A-Za-z0-9_-]*`, optionally followed by `.`-separated segments of the same
+  shape: `d1.state` is one name, the slot of entity `d1`'s marker `state` in a domain declared by
+  a `.domain` file (see [entities.md](entities.md#grammar-of-domain-as-built)). A `.` continues a
+  name only when a letter follows it, so `0.3` is still a number and `a.` is an error. Keywords
+  are not reserved. The same lexer reads `.domain` files.
 - `#` starts a comment to the end of the line. A line ends at `\n`, `\r\n` or a lone `\r`, so error
   line numbers are right whatever editor wrote the pack. Non-ASCII text is fine in strings and
   comments; anywhere else it is an error naming the actual character.

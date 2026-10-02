@@ -1,7 +1,9 @@
 # Entities and categorical values: design note
 
-Status: proposed, 2026-10-02. Status: step 1 implemented (categorical markers: `<marker> is
-<value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)). Steps 2 to 5 are not.
+Status: proposed, 2026-10-02. Status: steps 1 and 2 implemented: categorical markers (`<marker>
+is <value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)) and the `.domain`
+parser with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below). Steps 3
+to 5 are not.
 
 A rule can name several **entities inside one subject** (the drones of a squad, the sensors of a
 home, the cards of a customer) and test **categorical values** (`is engaged`, `becomes destroyed`).
@@ -64,6 +66,76 @@ marker under-fire smoothed by 0.4 weight 0.4
 - A bare `marker` is a subject-level marker, exactly as today.
 - Every marker becomes one slot, named `<entity>.<marker>` (`d1.state`) or `<marker>`. The slot
   order is the declaration order, which is the order the host pushes values in.
+
+### Grammar of `.domain` (as built)
+
+The text is read by the `.rules` lexer (same comments, numbers, identifiers and line endings; see
+[rules-dsl.md](rules-dsl.md#lexical-rules)) and parsed by `tw_core::dsl::parse_domain` into a
+`DomainSpec`.
+
+```ebnf
+domain      = { kind | entity | marker } ;
+kind        = "kind" name ":" marker { marker } ;      (* markers indented deeper than "kind" *)
+entity      = "entity" name "is" name [ "with" attribute { "," attribute } ] ;
+attribute   = name name ;                              (* attribute name, then its value *)
+marker      = "marker" name { [ "," ] clause } ;
+clause      = "is" "one" "of" "[" name { "," name } "]"   (* categorical *)
+            | "smoothed" "by" number                      (* alpha in (0, 1] *)
+            | "weight" number                             (* share of the base score *)
+            | "drift" number number ;                     (* Page-Hinkley delta >= 0, lambda > 0 *)
+name        = ident without "." ;
+```
+
+- **Where a kind ends.** The lexer is not indentation-sensitive, but it records each token's column,
+  and the parser uses it at one place only: a `marker` belongs to the `kind` above it when the
+  `marker` keyword sits in a column to the right of that `kind` keyword. A `marker` at the kind's
+  column (or to its left) is a subject marker, and a `kind` or `entity` ends the block. So the
+  template's layout (kind at column 1, its markers indented) reads as it looks, and a subject
+  marker written right after a kind is never swallowed by it. A tab counts as one column. A kind
+  with no indented marker is an error.
+- **Clauses** come in any order, each at most once, optionally separated by commas (`smoothed by
+  0.25 weight 0.6, drift 0.02 0.3`). A numeric marker without `smoothed by` is raw (used as
+  pushed); without `weight` its weight is 0 (it feeds rules only). The spec stores these
+  maintenance attributes; the native domains maintain their own indicators and ignore them, the
+  C ABI (step 4) applies them. `drift` keeps no restart flag: the step 4 loader picks the core's
+  default (restart on signal).
+- **Attribute values** are names (words), not numbers.
+
+**Slot order (the host's push order).** Subject markers and entities contribute slots in FILE
+ORDER; a kind contributes nothing by itself, wherever it sits, and an entity may name a kind
+declared below it. An entity contributes one slot per marker of its kind, in the kind's marker
+order, so an entity's slots are contiguous (`EntityDecl::first_slot`). The template above gives:
+
+```
+0 leader.state   1 leader.hull   2 d1.state   3 d1.hull   4 d2.state   5 d2.hull
+6 d3.state       7 d3.hull       8 kill-rate  9 under-fire
+```
+
+A slot the host does not push reads `0.0`, which for a categorical slot is the code of its FIRST
+value: a host pushes every slot, every tick.
+
+**Checks, each an error with its line** (the second declaration's line for a duplicate):
+
+- a duplicate kind, entity or subject marker, or a duplicate marker inside a kind; kinds, entities
+  and subject markers share one namespace, and a kind's marker cannot be named like a kind (a
+  subject marker may share a kind marker's name: `hull` and `d1.hull` are different slots);
+- an entity of an unknown kind (the message lists the declared kinds), a duplicate attribute on
+  one entity;
+- a kind, entity, marker or attribute named `any`, `all` or `none` (the selector keywords); a name
+  or value containing `.` (it separates the entity from the marker in a slot name);
+- an empty value set, a value listed twice;
+- `smoothed by` outside `(0, 1]`, `drift` with `lambda <= 0`, a clause given twice; numbers are
+  non-negative and finite by the lexical rules;
+- `smoothed by`, `weight` or `drift` on a categorical marker (see "Refused on categorical markers");
+- `drift` on more than one slot: the core has a single `drift rising` channel (a kind marker with
+  `drift` is therefore valid for one entity only);
+- a kind with no marker.
+
+**Registry.** `DomainSpec` implements `IndicatorRegistry`: a marker name in a `.rules` pack is a
+slot name (`d1.state is engaged`, `kill-rate high`), and a categorical slot reports its value set.
+`tw_core::dsl::compile_with_domain(rules, domain)` parses both and returns the spec with the
+compiled pack; `DomainSpec::slot_index` and `DomainSpec::value_code` let a host resolve names and
+codes once at load. A kind's marker alone (`state`) is not a slot until selectors exist (step 3).
 
 ## The rules surface
 
