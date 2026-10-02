@@ -277,6 +277,7 @@ flowchart LR
     s2b["Count marker kind in tw-ffi"]
     s2c["Header signature check"]
     s2d["Reachability report"]
+    s2e["Entities and status values"]
   end
   subgraph S3["Stage 3: When a gambling pilot exists"]
     s3a["State snapshot and restore"]
@@ -319,6 +320,9 @@ Gate A: licence decided, bwin baseline and challenger recorded, libraries vendor
   check mode). Done when a changed parameter list fails CI.
 - [ ] Threshold reachability report on recorded sessions, reusing the scenario format. Done when an
   unreachable threshold shows up before play-testing.
+- [ ] Static entities and categorical values, declared in a `.domain` file the Thalweg user writes,
+  from a template Thalweg ships ([entities.md](entities.md)). Done when a host's pack can say
+  `drone(any) state is engaged` and the explanation names the entity that matched.
 
 Gate B: every host's pack runs its scenario tests in CI.
 
