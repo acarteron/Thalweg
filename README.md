@@ -43,6 +43,8 @@ engine in replay mode, so demo, quantified proof and production run the same log
 | [docs/anj-criteria.md](docs/anj-criteria.md) | The ANJ detection algorithm (23 indicators / 4 groups, risk bands, validation, the operator detection gap) and how the `anj()` profile maps to it. |
 | [docs/glossary.md](docs/glossary.md) | Acronyms used across the docs (ANJ, RG, AUC, FPR, ROC, ...). |
 | [docs/improvements.md](docs/improvements.md) | Improvement backlog: defects found by *using* the core from a host, each with evidence, cause and the cost of fixing it. |
+| [docs/analysis.md](docs/analysis.md) | Analysis and positioning: principles, current and possible uses, advantages and limits, comparison with gambling, fraud, game AI and CEP tools, and the phased plan. |
+| [docs/entities.md](docs/entities.md) | Design note (proposed): static entities and categorical values in a subject, the `.domain` declaration and the template Thalweg ships. |
 
 The as-built indicator/rule reference, the real-data validation findings and the calibrated
 packs live in the private studies repo, not here (this repo ships mechanism, not numbers).
