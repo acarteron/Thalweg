@@ -13,6 +13,10 @@ pub trait Names {
     type Marker: Clone + core::fmt::Debug;
     type Group: Clone + core::fmt::Debug;
     type Value: Clone + core::fmt::Debug;
+    /// An entity SELECTOR (`drone(any) state`). It exists only before resolution: the resolver
+    /// expands every selector into the slots it matches, so the resolved stage cannot hold one
+    /// (its type is uninhabited) and the evaluator never sees a selector.
+    type Selector: Clone + core::fmt::Debug;
 }
 
 /// The parser's stage: every name is still text.
@@ -22,16 +26,87 @@ impl Names for Parsed {
     type Marker = String;
     type Group = String;
     type Value = String;
+    type Selector = Selector;
 }
 
 /// The resolver's stage: a marker is an index into the domain registry, a group is its members,
-/// a categorical value is its CODE (its index in the marker's declared value set).
+/// a categorical value is its CODE (its index in the marker's declared value set). A selector
+/// has been expanded away, so none remains ([`core::convert::Infallible`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Resolved;
 impl Names for Resolved {
     type Marker = usize;
     type Group = Vec<usize>;
     type Value = usize;
+    type Selector = core::convert::Infallible;
+}
+
+/// `<kind>(<pick>) [<marker>]`: the markers of the entities of a domain kind that `pick` chooses
+/// (`drone(any) state`, `drone(role command) hull`, `drone(d1) state`). Only meaningful against
+/// a domain declaration (`.domain`): the resolver expands it into slot indices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selector {
+    /// The kind, as the domain declares it.
+    pub kind: String,
+    /// Which entities of the kind.
+    pub pick: Pick,
+    /// The kind's marker. `None` when omitted, which a kind with exactly one marker allows.
+    pub marker: Option<String>,
+}
+
+impl core::fmt::Display for Selector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}(", self.kind)?;
+        match &self.pick {
+            Pick::Any => write!(f, "any")?,
+            Pick::All => write!(f, "all")?,
+            Pick::None => write!(f, "none")?,
+            Pick::Entity(e) => write!(f, "{e}")?,
+            Pick::Attribute { name, value } => write!(f, "{name} {value}")?,
+        }
+        write!(f, ")")?;
+        if let Some(m) = &self.marker {
+            write!(f, " {m}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The entities a [`Selector`] chooses among those of its kind.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    /// `any`: at least one of them (a state), or each one's own edge (an event).
+    Any,
+    /// `all`: every one of them.
+    All,
+    /// `none`: not one of them.
+    None,
+    /// `<entity>`: that entity only.
+    Entity(String),
+    /// `<attribute> <value>`: the entities declared `with <attribute> <value>`. One match is that
+    /// entity; several read as [`Pick::Any`].
+    Attribute { name: String, value: String },
+}
+
+/// How a test over a SET of markers is quantified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quantifier {
+    /// At least one member passes.
+    Any,
+    /// Every member passes (and the set is not empty).
+    All,
+    /// No member passes.
+    None,
+}
+
+/// The test a quantified predicate applies to each member: a magnitude comparison or a
+/// categorical value.
+#[derive(Clone, Debug)]
+pub enum Test<N: Names> {
+    /// `high`, `strong`, `above N`.
+    Cmp(Comparator),
+    /// `is <value>`.
+    Is(N::Value),
 }
 
 /// A whole rule pack: groups, rules, optional channels and alert wiring, and the bonus cap.
@@ -68,7 +143,12 @@ pub struct Program<N: Names> {
 #[derive(Clone, Debug)]
 pub struct Group {
     pub name: String,
+    /// The member marker names. Empty on a parsed group declared by a selector; the resolver
+    /// fills it with the slot names the selector matched, in slot order.
     pub members: Vec<String>,
+    /// `group <name> = <kind>(<pick>) [<marker>]`: the members are the slots the selector matches
+    /// (`any` and `all` both mean every matching slot; `none` is refused by the parser).
+    pub selector: Option<Selector>,
 }
 
 /// `rule <id>: when <trigger> then <effect> because "<text>"`. `when` is a [`Trigger`]: a level
@@ -193,6 +273,16 @@ pub enum EventExpr<N: Names> {
     /// `becomes <state>`: true only on the tick the state goes false (previous tick) -> true
     /// (current tick). Turns a STATE (a persisting level) into an EVENT (an instant).
     Becomes(StateExpr<N>),
+    /// `becomes <kind>(<pick>) <marker> <test>`, the selector being the whole state (no
+    /// parentheses, no `and` / `or` / `not` / window around it). Parsed-stage only: the resolver
+    /// rewrites it to per-entity edges joined by [`EventExpr::Or`] when the selector reads as
+    /// `any` (so it fires each time any one entity has its edge), to a single [`EventExpr::Becomes`]
+    /// when it matches one entity, and to the edge of the quantified state for `all` / `none`.
+    BecomesSelected {
+        selector: N::Selector,
+        test: Test<N>,
+        duration: Option<Duration>,
+    },
     /// `<event> occurs while <state>` (`Occurs(e, s)`): fires on the FIRST tick, within the current
     /// contiguous run of `state`, at which `event` fires.
     Occurs {
@@ -298,6 +388,22 @@ pub enum Predicate<N: Names> {
     AllHigh(N::Group),
     /// `none of <group> is high`.
     NoneHigh(N::Group),
+    /// A test over a set of markers: `any of <group> is <value>` (`all of .. are`, `none of ..
+    /// is`), and, once resolved, a selector over several entities (`drone(any) state is engaged`,
+    /// `drone(all) hull above 0.5`). Every member is tested alike: a resolved categorical test
+    /// carries one code, valid for every member since they share one value set.
+    Quantified {
+        quant: Quantifier,
+        members: N::Group,
+        test: Test<N>,
+    },
+    /// `<kind>(<pick>) [<marker>] <test>`: a selector, parsed-stage only. The resolver turns it
+    /// into a [`Predicate::Marker`] / [`Predicate::Is`] on one slot when it matches one entity,
+    /// and into a [`Predicate::Quantified`] over the matching slots otherwise.
+    Select {
+        selector: N::Selector,
+        test: Test<N>,
+    },
     /// `drift rising` (reads the Page-Hinkley state).
     DriftRising,
     /// `<marker> above population quantile <q>` (reads a calibrated table).

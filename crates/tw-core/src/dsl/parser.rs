@@ -379,6 +379,29 @@ impl Parser {
         self.expect_word("group")?;
         let name = self.ident()?;
         self.expect_tok(Tok::Eq, "=")?;
+        if self.at_selector() {
+            // `group fleet = drone(any) hull`: the members are the slots the selector matches.
+            let line = self.line();
+            let mut selector = self.selector()?;
+            if selector.pick == Pick::None {
+                return Self::err_at(
+                    line,
+                    format!(
+                        "group '{name}': '{selector}' selects no entity; a group names the slots \
+                         of 'any' / 'all' / an entity / an attribute"
+                    ),
+                );
+            }
+            // The marker is optional (a kind with one marker); a following statement is not one.
+            if self.peek_word().is_some() && !self.at_statement() {
+                selector.marker = Some(self.ident()?);
+            }
+            return Ok(Group {
+                name,
+                members: Vec::new(),
+                selector: Some(selector),
+            });
+        }
         self.expect_tok(Tok::LBracket, "[")?;
         let mut members = vec![self.ident()?];
         while self.peek() == Some(&Tok::Comma) {
@@ -386,7 +409,112 @@ impl Parser {
             members.push(self.ident()?);
         }
         self.expect_tok(Tok::RBracket, "]")?;
-        Ok(Group { name, members })
+        Ok(Group {
+            name,
+            members,
+            selector: None,
+        })
+    }
+
+    /// Does a top-level statement start here? The same lookahead [`Parser::program`] dispatches
+    /// on, so a word that only LOOKS like a keyword (a marker called `rule`) is not mistaken for
+    /// one: `rule <id> :`, `group <id> =`, `channel <id> :`, `alert =`, `bonus cap`, `timebase
+    /// <unit>`.
+    fn at_statement(&self) -> bool {
+        let tok = |i: usize| self.toks.get(self.pos + i).map(|t| &t.tok);
+        match self.peek_word() {
+            Some("rule" | "channel") => self.word_at(1).is_some() && tok(2) == Some(&Tok::Colon),
+            Some("group") => self.word_at(1).is_some() && tok(2) == Some(&Tok::Eq),
+            Some("alert") => tok(1) == Some(&Tok::Eq),
+            Some("bonus") => self.word_at(1) == Some("cap"),
+            Some("timebase") => self.word_at(1).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Is a selector `<kind>(` next: a word immediately followed by `(`? Nowhere else in the
+    /// grammar does a name precede a parenthesis, so no existing pack reads differently.
+    fn at_selector(&self) -> bool {
+        self.peek_word().is_some()
+            && self.toks.get(self.pos + 1).map(|t| &t.tok) == Some(&Tok::LParen)
+    }
+
+    /// `<kind> ( any | all | none | <entity> | <attribute> <value> )`, without the marker (the
+    /// caller reads it, since what may follow differs between a predicate and a group).
+    fn selector(&mut self) -> Result<Selector, ParseError> {
+        let kind = self.ident()?;
+        self.expect_tok(Tok::LParen, "(")?;
+        let line = self.line();
+        let first = match self.bump() {
+            Some(Tok::Word(w)) => w,
+            _ => {
+                return Self::err_at(
+                    line,
+                    format!(
+                        "expected a selector inside '{kind}(...)': any / all / none / an entity \
+                         name / an attribute and its value"
+                    ),
+                );
+            }
+        };
+        let pick = match first.as_str() {
+            "any" => Pick::Any,
+            "all" => Pick::All,
+            "none" => Pick::None,
+            _ => match self.peek_word() {
+                Some(_) => Pick::Attribute {
+                    name: first,
+                    value: self.ident()?,
+                },
+                None => Pick::Entity(first),
+            },
+        };
+        self.expect_tok(Tok::RParen, ")")?;
+        Ok(Selector {
+            kind,
+            pick,
+            marker: None,
+        })
+    }
+
+    /// The words that start a test after a marker. After a selector they also end the optional
+    /// marker name: `drone(any) is engaged` is the one-marker shorthand, not a marker called `is`.
+    fn at_test(&self) -> bool {
+        matches!(self.peek_word(), Some("high" | "strong" | "above" | "is"))
+    }
+
+    /// `<kind>(<pick>) [<marker>] <test>`: a selector predicate.
+    fn selector_predicate(&mut self) -> Result<Predicate<Parsed>, ParseError> {
+        let mut selector = self.selector()?;
+        if self.peek_word().is_some() && !self.at_test() {
+            selector.marker = Some(self.ident()?);
+        }
+        let test = if self.eat_word("high") {
+            Test::Cmp(Comparator::High)
+        } else if self.eat_word("strong") {
+            Test::Cmp(Comparator::Strong)
+        } else if self.eat_word("is") {
+            let line = self.line();
+            match self.bump() {
+                Some(Tok::Word(value)) => Test::Is(value),
+                _ => return Self::err_at(line, format!("expected a value after '{selector} is'")),
+            }
+        } else if self.eat_word("above") {
+            if self.at_word("population") {
+                return self.err(format!(
+                    "'above population quantile' does not apply to a selector ('{selector}'): \
+                     name the slot instead"
+                ));
+            }
+            Test::Cmp(Comparator::Above(self.number()?))
+        } else {
+            return self.err(format!(
+                "expected a comparator (high / strong / above N / is <value>) after '{selector}', \
+                 found {}",
+                self.describe()
+            ));
+        };
+        Ok(Predicate::Select { selector, test })
     }
 
     fn rule(&mut self) -> Result<Rule<Parsed>, ParseError> {
@@ -687,7 +815,19 @@ impl Parser {
             return Ok(Operand::Ev(self.event_group()?));
         }
         if self.eat_word("becomes") {
-            return Ok(Operand::Ev(EventExpr::Becomes(self.state()?)));
+            // `becomes <kind>(..) ..` with the selector as the WHOLE state is an event over the
+            // entities (one edge each); anything else, `becomes ( <selector> .. )` included, is
+            // the edge of the state as written.
+            let direct = self.at_selector();
+            let state = self.state()?;
+            if direct && let Condition::Pred(Predicate::Select { selector, test }) = state.cond {
+                return Ok(Operand::Ev(EventExpr::BecomesSelected {
+                    selector,
+                    test,
+                    duration: state.duration,
+                }));
+            }
+            return Ok(Operand::Ev(EventExpr::Becomes(state)));
         }
         Ok(Operand::St(self.state()?))
     }
@@ -933,28 +1073,50 @@ impl Parser {
         }
     }
 
+    /// `any of <g> is <word>` and its siblings: `high` keeps the historical magnitude test, any
+    /// other word is a categorical value (whether the group is categorical is the resolver's call).
+    fn group_predicate(
+        &mut self,
+        verb: &str,
+        quant: Quantifier,
+        high: fn(String) -> Predicate<Parsed>,
+    ) -> Result<Predicate<Parsed>, ParseError> {
+        self.expect_word("of")?;
+        let g = self.ident()?;
+        self.expect_word(verb)?;
+        if self.peek_word().is_none() {
+            return self.err(format!(
+                "expected 'high' or a value after '{verb}', found {}",
+                self.describe()
+            ));
+        }
+        let word = self.ident()?;
+        Ok(if word == "high" {
+            high(g)
+        } else {
+            Predicate::Quantified {
+                quant,
+                members: g,
+                test: Test::Is(word),
+            }
+        })
+    }
+
     fn predicate(&mut self) -> Result<Predicate<Parsed>, ParseError> {
         // Group aggregators.
         if self.eat_word("any") {
-            self.expect_word("of")?;
-            let g = self.ident()?;
-            self.expect_word("is")?;
-            self.expect_word("high")?;
-            return Ok(Predicate::AnyHigh(g));
+            return self.group_predicate("is", Quantifier::Any, Predicate::AnyHigh);
         }
         if self.eat_word("all") {
-            self.expect_word("of")?;
-            let g = self.ident()?;
-            self.expect_word("are")?;
-            self.expect_word("high")?;
-            return Ok(Predicate::AllHigh(g));
+            return self.group_predicate("are", Quantifier::All, Predicate::AllHigh);
         }
         if self.eat_word("none") {
-            self.expect_word("of")?;
-            let g = self.ident()?;
-            self.expect_word("is")?;
-            self.expect_word("high")?;
-            return Ok(Predicate::NoneHigh(g));
+            return self.group_predicate("is", Quantifier::None, Predicate::NoneHigh);
+        }
+        // A selector, `<kind>(..)`: checked before the `drift` / `score` forms so a kind may take
+        // either name.
+        if self.at_selector() {
+            return self.selector_predicate();
         }
         // `drift rising` (disambiguated from the marker `drift <comparator>` by lookahead).
         if self.at_word("drift") && self.word_at(1) == Some("rising") {
@@ -1815,6 +1977,259 @@ mod tests {
             when("state is high").unwrap(),
             Trigger::Level(Condition::Pred(Predicate::Is { ref value, .. })) if value == "high"
         ));
+    }
+
+    fn sel(kind: &str, pick: Pick, marker: Option<&str>) -> Selector {
+        Selector {
+            kind: kind.into(),
+            pick,
+            marker: marker.map(str::to_string),
+        }
+    }
+
+    /// The selector predicate of a level trigger.
+    fn selected(src: &str) -> (Selector, String) {
+        match when(src).unwrap() {
+            Trigger::Level(Condition::Pred(Predicate::Select { selector, test })) => {
+                (selector, format!("{test:?}"))
+            }
+            other => panic!("{src}: expected a selector, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_every_selector_form() {
+        let attr = |n: &str, v: &str| Pick::Attribute {
+            name: n.into(),
+            value: v.into(),
+        };
+        for (src, selector, test) in [
+            (
+                "drone(any) state is engaged",
+                sel("drone", Pick::Any, Some("state")),
+                "Is(\"engaged\")",
+            ),
+            (
+                "drone(all) hull high",
+                sel("drone", Pick::All, Some("hull")),
+                "Cmp(High)",
+            ),
+            (
+                "drone(none) hull strong",
+                sel("drone", Pick::None, Some("hull")),
+                "Cmp(Strong)",
+            ),
+            (
+                "drone(d1) hull above 0.5",
+                sel("drone", Pick::Entity("d1".into()), Some("hull")),
+                "Cmp(Above(0.5))",
+            ),
+            (
+                "drone(role command) hull high",
+                sel("drone", attr("role", "command"), Some("hull")),
+                "Cmp(High)",
+            ),
+            // The one-marker shorthand: the test words end the (absent) marker name.
+            (
+                "presence(location kitchen) is on",
+                sel("presence", attr("location", "kitchen"), None),
+                "Is(\"on\")",
+            ),
+            (
+                "beacon(any) high",
+                sel("beacon", Pick::Any, None),
+                "Cmp(High)",
+            ),
+            (
+                "beacon(any) above 2",
+                sel("beacon", Pick::Any, None),
+                "Cmp(Above(2.0))",
+            ),
+            (
+                "gauge(all) is high",
+                sel("gauge", Pick::All, None),
+                "Is(\"high\")",
+            ),
+            // A kind may be named like a keyword that a predicate otherwise starts with.
+            (
+                "score(any) high",
+                sel("score", Pick::Any, None),
+                "Cmp(High)",
+            ),
+            (
+                "drift(any) high",
+                sel("drift", Pick::Any, None),
+                "Cmp(High)",
+            ),
+        ] {
+            assert_eq!(selected(src), (selector, test.to_string()), "{src}");
+        }
+        // Selectors render back as written, for the messages.
+        assert_eq!(
+            sel("drone", attr("role", "command"), Some("hull")).to_string(),
+            "drone(role command) hull"
+        );
+        assert_eq!(
+            sel("presence", Pick::None, None).to_string(),
+            "presence(none)"
+        );
+        // Inside booleans, windows and parentheses.
+        assert!(matches!(
+            when("not drone(any) state is destroyed and (kill-rate high or drone(d1) hull high) over the last 3 events").unwrap(),
+            Trigger::Level(Condition::All(_))
+        ));
+    }
+
+    /// `becomes` directly followed by a selector is the per-entity event; any other shape (a
+    /// parenthesis, a compound state) stays the edge of the state as written.
+    #[test]
+    fn becomes_a_selector_is_an_event_over_the_entities() {
+        match when("becomes drone(any) state is destroyed").unwrap() {
+            Trigger::Event(EventExpr::BecomesSelected {
+                selector,
+                test,
+                duration,
+            }) => {
+                assert_eq!(selector, sel("drone", Pick::Any, Some("state")));
+                assert!(matches!(test, Test::Is(ref v) if v == "destroyed"));
+                assert_eq!(duration, None);
+            }
+            other => panic!("expected a selected becomes: {other:?}"),
+        }
+        assert!(matches!(
+            when("becomes drone(all) state is engaged for at least 2 seconds").unwrap(),
+            Trigger::Event(EventExpr::BecomesSelected {
+                duration: Some(Duration::AtLeast(2)),
+                ..
+            })
+        ));
+        for src in [
+            "becomes (drone(any) state is destroyed)",
+            "becomes drone(any) state is destroyed and kill-rate high",
+            "becomes not drone(any) state is destroyed",
+            "becomes drone(any) state is destroyed over the last 2 events",
+        ] {
+            assert!(
+                matches!(when(src).unwrap(), Trigger::Event(EventExpr::Becomes(_))),
+                "{src}"
+            );
+        }
+        // As an operand of the temporal operators and inside an event group.
+        assert!(matches!(
+            when("becomes drone(any) state is destroyed precedes within 5 seconds becomes drone(d1) state is fleeing").unwrap(),
+            Trigger::Event(EventExpr::Precedes { .. })
+        ));
+        match when("{ becomes drone(any) state is destroyed or becomes kill-rate high }").unwrap() {
+            Trigger::Event(EventExpr::Or(items)) => {
+                assert!(matches!(items[0], EventExpr::BecomesSelected { .. }))
+            }
+            other => panic!("expected an or: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_groups_from_selectors_and_categorical_group_tests() {
+        let prog = parse(
+            "group fleet = drone(any) hull\n\
+             group rooms = presence(location kitchen)\n\
+             group listed = [a, b]\n\
+             rule r:\n  when any of fleet is high and all of rooms are on and none of listed is idle\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            prog.groups[0].selector,
+            Some(sel("drone", Pick::Any, Some("hull")))
+        );
+        assert!(prog.groups[0].members.is_empty());
+        // No marker: the next statement is not swallowed as one.
+        assert_eq!(
+            prog.groups[1].selector,
+            Some(sel(
+                "presence",
+                Pick::Attribute {
+                    name: "location".into(),
+                    value: "kitchen".into()
+                },
+                None
+            ))
+        );
+        assert_eq!(prog.groups[2].selector, None);
+        match &prog.rules[0].when {
+            Trigger::Level(Condition::All(items)) => {
+                assert!(matches!(items[0], Condition::Pred(Predicate::AnyHigh(_))));
+                assert!(matches!(
+                    &items[1],
+                    Condition::Pred(Predicate::Quantified { quant: Quantifier::All, members, test: Test::Is(v) })
+                        if members == "rooms" && v == "on"
+                ));
+                assert!(matches!(
+                    &items[2],
+                    Condition::Pred(Predicate::Quantified { quant: Quantifier::None, test: Test::Is(v), .. })
+                        if v == "idle"
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A group selector without a marker before every kind of statement.
+        for next in [
+            "rule r:\n when a high\n then add 1 points\n because \"x\"\n",
+            "group h = [a]\n",
+            "channel c:\n weights { a 1 }\n actionable when score >= 1\n",
+            "alert = c\n",
+            "bonus cap 3\n",
+        ] {
+            let prog = parse(&format!("group g = presence(any)\n{next}")).unwrap();
+            assert_eq!(
+                prog.groups[0].selector.as_ref().unwrap().marker,
+                None,
+                "{next}"
+            );
+        }
+        // ...while a marker merely NAMED like a statement keyword is the group's marker.
+        let prog = parse("group g = kit(any) rule\n").unwrap();
+        assert_eq!(
+            prog.groups[0].selector.as_ref().unwrap().marker.as_deref(),
+            Some("rule")
+        );
+    }
+
+    #[test]
+    fn selector_syntax_errors() {
+        for (src, needle) in [
+            (
+                "drone() state is engaged",
+                "expected a selector inside 'drone(...)'",
+            ),
+            ("drone(any state is engaged", "expected ')'"),
+            ("drone(any x) state is engaged", "expected ')'"),
+            ("drone(role command x) state is engaged", "expected ')'"),
+            (
+                "drone(any) state",
+                "expected a comparator (high / strong / above N / is <value>) after 'drone(any) state'",
+            ),
+            (
+                "drone(any) state is 3",
+                "expected a value after 'drone(any) state is'",
+            ),
+            (
+                "drone(any) hull above population quantile 0.9",
+                "'above population quantile' does not apply to a selector",
+            ),
+            ("any of g is 3", "expected 'high' or a value after 'is'"),
+        ] {
+            let e = when(src).unwrap_err();
+            assert!(e.msg.contains(needle), "{src}: {}", e.msg);
+            // A missing comparator is detected at the next token (`then`, line 3), as for a marker.
+            let line = if needle.contains("comparator") { 3 } else { 2 };
+            assert_eq!(e.line, line, "{src}");
+        }
+        let e = parse("\ngroup g = drone(none) hull\n").unwrap_err();
+        assert_eq!(e.line, 2);
+        assert!(
+            e.msg.contains("group 'g': 'drone(none)' selects no entity"),
+            "{}",
+            e.msg
+        );
     }
 
     #[test]

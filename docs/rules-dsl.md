@@ -84,7 +84,9 @@ adoption of a general CEP runtime.
 ```ebnf
 program    = [ timebase ] { "bonus" "cap" number | group | rule | channel | alert } ;
 timebase   = "timebase" ( "seconds" | "milliseconds" ) ;   (* default: seconds *)
-group      = "group" ident "=" "[" ident { "," ident } "]" ;
+group      = "group" ident "=" "[" ident { "," ident } "]"
+           | "group" ident "=" selector [ ident ] ;   (* domain only; not "none"; marker optional
+                                                         for a one-marker kind *)
 rule       = "rule" ident ":" "when" trigger "then" effect "because" string ;
 channel    = "channel" ident ":" "weights" "{" weight { "," weight } "}"
                                  "actionable" "when" condition ;
@@ -107,15 +109,21 @@ unit       = "event[s]" | "day[s]" | timeunit ;      (* event/day counts must be
 
 predicate  = marker comparator
            | marker "is" value                       (* categorical marker only *)
-           | "any of" ident "is high"
-           | "all of" ident "are high"
-           | "none of" ident "is high"
+           | selector [ ident ] test                 (* domain only; see "Entity selectors" *)
+           | "any of" ident "is" ( "high" | value )  (* value: categorical group only *)
+           | "all of" ident "are" ( "high" | value )
+           | "none of" ident "is" ( "high" | value )
            | "drift rising"
            | marker "above population quantile" number
            | "score" ">=" number                     (* channel score, not a marker *)
            | "score above population quantile" number ;
 comparator = "high" | "strong" | "above" number ;   (* numeric marker only *)
 value      = ident ;                                 (* one of the marker's declared values *)
+selector   = ident "(" pick ")" ;                    (* a kind of the domain *)
+pick       = "any" | "all" | "none"
+           | ident                                   (* an entity of the kind *)
+           | ident ident ;                           (* an attribute and its value *)
+test       = comparator | "is" value ;
 effect     = "add" number "points" | "dampen by" number | "flag on" ident
            | "set" ident "to" [ "-" ] number ;      (* a named number for the host *)
 
@@ -123,6 +131,9 @@ effect     = "add" number "points" | "dampen by" number | "flag on" ident
 state      = condition [ duration ] ;                 (* something that HOLDS over an interval *)
 duration   = "for at least" span | "less than" span ; (* run-length filter on the state *)
 event      = "becomes" state                          (* rising edge of a state -> an instant  *)
+           | "becomes" selector [ ident ] test [ duration ]
+                                                      (* the selector IS the state: "any" is one
+                                                         edge per entity; see "Entity selectors" *)
            | event "occurs" [ bound ] "while" state   (* first tick event fires within a state run *)
            | state "occurs" [ bound ] "while" state   (* first partial superposition of two states *)
            | event "during"      state                (* EACH time event fires while state holds *)
@@ -232,6 +243,73 @@ counts as an edge, as for every state).
 - **Grammar.** `is` after a marker name was a parse error before, and the group aggregators (`any
   of g is high`, `none of g is high`) consume their own `is`, so no existing pack changes meaning. The
   value is any word; whether it is declared is a resolution check.
+- **Groups.** A group holds markers of ONE type: numeric, or categorical with one value set (a
+  mixed group, or categorical members whose value sets differ, is a compile error at the group). A
+  categorical group takes `any of g is <value>`, `all of g are <value>`, `none of g is <value>`;
+  `is high` stays the magnitude test of a numeric group, except on a categorical group that
+  declares a value called `high`, where it is that value.
+
+### Entity selectors: `<kind>(<pick>) <marker> <test>`
+
+Against a domain declaration (`.domain`, compiled with `compile_with_domain`; see
+[entities.md](entities.md)), a rule can name the entities of a kind instead of one slot:
+
+```
+group fleet = drone(any) hull
+
+rule squad_engaged:
+  when drone(any) state is engaged over the last 3 seconds
+  then add 10 points
+  because "Some drone has been engaged on every tick of the last three seconds."
+
+rule leader_down:
+  when becomes drone(role command) state is destroyed
+  then flag on regroup
+  because "The squad lost its leader."
+```
+
+| Pick | Matches | As a state | Under `becomes` (selector alone) |
+|---|---|---|---|
+| `any` | every entity of the kind | at least one holds | one edge per entity, `{ e1 or ... or en }` |
+| `all` | every entity of the kind | every one holds | the edge of "all hold" |
+| `none` | every entity of the kind | not one holds | the edge of "none holds" |
+| `<entity>` | that entity | its slot | its slot's edge |
+| `<attribute> <value>` | the entities declared `with <attribute> <value>` | one match: its slot; several: as `any` | one match: its edge; several: as `any` |
+
+- **Expansion.** Everything resolves at compile time to the slots the selector matches, in slot
+  (declaration) order: a one-entity selector becomes the plain slot test (`d1.state is engaged`;
+  a numeric one with `add` is a fast-path rule), a several-entity one a quantified predicate over
+  the slots, and `becomes <kind>(any) ...` an `{ or }` of per-entity edges. The engine is
+  unchanged.
+- **The marker** is the kind's marker; a kind with exactly one marker may omit it (`presence(location
+  kitchen) is on`). After a selector, `high`, `strong`, `above` and `is` start the test, so a kind
+  marker named after one of them is reachable only by its slot name (`d1.high high`).
+- **`becomes` and parentheses.** The per-entity reading of `any` applies when the selector is the
+  WHOLE state of the `becomes`: `becomes drone(any) state is destroyed` fires each time one drone is
+  destroyed (two on one tick fire once). Anything else is the edge of the state as written:
+  `becomes (drone(any) state is destroyed)` fires on the first loss only, and so does a compound
+  state (`becomes drone(any) state is destroyed and kill-rate high`, `becomes not ...`, a window).
+  A duration filter goes on each entity's edge (`becomes drone(any) state is engaged for at least 3
+  seconds`).
+- **An attribute several entities share reads as `any`.** It is how Maloya read `Presence(Kitchen)`
+  (some presence sensor in the kitchen), and it degrades gracefully: adding a second kitchen sensor
+  to the domain widens the rule instead of breaking the build. A pack that means "every one" says
+  `all` explicitly, which an attribute cannot express today (see entities.md).
+- **Groups.** `group fleet = drone(any) hull` names the matching slots; `any` and `all` both mean
+  every matching slot, and `none` is a parse error (it names no slot). A group from a selector is
+  used like any other (`any of fleet is high`, `all of states are engaged`).
+- **Checks** (compile errors, naming the rule or group): a selector against a registry with no
+  domain; an unknown kind (listing the declared ones), an unknown marker of the kind, an omitted
+  marker on a kind with several, an entity that is not of the kind, an attribute no entity of the
+  kind declares, a value no entity has (listing the values), a kind with no entity; the test must
+  fit the marker's type (`is <value>` with a declared value on a categorical marker, a comparator on
+  a numeric one). A `.rules` group may not take the name of a kind, an entity or a slot of the
+  domain. A kind's marker alone (`state`) is not a slot and stays an unknown marker.
+- **Provenance** names slots, so the explanation says which entity matched: a per-entity edge reads
+  `or#2(becomes d3.state is destroyed)`, two on one tick `or#0,1(becomes d1.state is destroyed;
+  becomes d2.state is destroyed)`, a quantified state `all[d1.state, d2.state, d3.state] is
+  engaged`, and a level `any` adds the members that hold on the tick explained: `any[d1.state,
+  d2.state, d3.state] is engaged (matched d2.state)`.
 
 ### `timebase`: what the host's timestamps are counted in
 
@@ -312,7 +390,12 @@ pub struct Program {
     pub timebase: Timebase,                           // the `timebase` directive; Seconds if absent
 }
 pub enum Timebase { Seconds, Milliseconds }           // unit of the HOST's timestamp axis
-pub struct Group   { pub name: String, pub members: Vec<String> }
+pub struct Group   { pub name: String, pub members: Vec<String>, pub selector: Option<Selector> }
+// `drone(any) state`: parsed stage only (Resolved::Selector is uninhabited), expanded to slots.
+pub struct Selector { pub kind: String, pub pick: Pick, pub marker: Option<String> }
+pub enum Pick { Any, All, None, Entity(String), Attribute { name: String, value: String } }
+pub enum Quantifier { Any, All, None }
+pub enum Test { Cmp(Comparator), Is(String) }          // resolved, Is carries the code
 pub struct Rule    { pub id: String, pub when: Trigger, pub then: Effect, pub because: String }
 pub struct Channel { pub id: String, pub weights: Vec<(String, f64)>, pub actionable: Condition }
 pub struct Alert   { pub channels: Vec<String>, pub present_separately: bool }
@@ -339,6 +422,9 @@ pub enum Predicate {
     AnyHigh(String),
     AllHigh(String),
     NoneHigh(String),
+    // "any of g is engaged"; resolved, also a selector over several entities (members = slots)
+    Quantified { quant: Quantifier, members: String, test: Test },
+    Select { selector: Selector, test: Test },        // parsed stage only
     DriftRising,
     AbovePopQuantile { marker: String, q: f64 },
     ScoreAtLeast(f64),                                // "score >= N" (a channel's banded score)
@@ -360,6 +446,9 @@ pub enum Bound { Within(u32), AtLeast(u32) }
 // An EVENT: something that fires at an INSTANT. Sort-distinct from StateExpr (see the grammar).
 pub enum EventExpr {
     Becomes(StateExpr),                                                    // rising edge of a state
+    // "becomes drone(any) state is destroyed": parsed stage only, resolved to an Or of per-entity
+    // edges (any), one Becomes (one entity) or the edge of a Quantified state (all / none)
+    BecomesSelected { selector: Selector, test: Test, duration: Option<Duration> },
     Occurs      { event: Box<EventExpr>, state: StateExpr },               // first fire within a run
     OccursState { first: StateExpr, second: StateExpr, bound: Option<Bound> }, // first superposition
     During      { event: Box<EventExpr>, state: StateExpr },               // each fire while state holds
@@ -468,7 +557,8 @@ pub struct Witness { pub detail: String, pub at_seconds: Option<i64> }
 ```
 
 `detail` is a compact structural render of the matched (sub-)expression - for an `or`/`and` it
-names the branch that fired (e.g. `or#1(becomes rapid-losses >= 0.35)`). Leaves are NAMED: the
+names the branch that fired (e.g. `or#1(becomes rapid-losses >= 0.35)`; when several branches
+of an `or` fire on the same tick, all of them: `or#0,2(...; ...)`). Leaves are NAMED: the
 resolver records the name each marker bound to (`Program::marker_names`, carried into
 `CompiledPack`), so the witness reads as the author wrote the rule rather than exposing the
 compiled index. A marker the pack never referenced falls back to `m<idx>`. A categorical test
@@ -496,9 +586,13 @@ just `rule R fired`.
   an error listing the valid ones (`unknown value 'engagd' for marker 'state': expected one of
   searching, engaged, fleeing, destroyed`), and a magnitude test (`high`, `strong`, `above N`,
   `above population quantile Q`) is an error. On a numeric marker, `is <value>` is an error.
-- A group holding a categorical marker cannot be tested with `is high` / `are high` (an error
-  naming the member); declaring such a group is not itself an error. A channel cannot weight a
+- A group holds markers of one type. Declaring a group that mixes numeric and categorical
+  markers, or categorical markers of different value sets, is an error naming both members. A
+  categorical group cannot be tested with `is high` / `are high` (unless `high` is one of its
+  values), and a numeric group cannot be tested with `is <value>`. A channel cannot weight a
   categorical marker: a code is not a magnitude to fuse into a score.
+- Selectors resolve only against a domain declaration, and every name in one is checked (see
+  "Entity selectors"). Against a domain, a group cannot be named like a kind, an entity or a slot.
 - An error raised inside a rule, channel or group names it: `in rule 'r': unknown marker 'zz'`.
 - `hours`/`minutes`/`seconds`/`milliseconds` lower to `Seconds` (timebase units); a value that is
   not a whole number of those units, or that overflows them, is an error.

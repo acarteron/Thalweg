@@ -194,8 +194,9 @@ impl DomainSpec {
     }
 }
 
-/// The spec is a registry: a marker name is a slot name, and a categorical slot reports its
-/// value set. Unpushed slots read `0.0`, the first value's code, so a host pushes every slot.
+/// The spec is a registry: a marker name is a slot name, a categorical slot reports its value set,
+/// and the spec exposes itself as the domain selectors expand against. Unpushed slots read `0.0`,
+/// the first value's code, so a host pushes every slot.
 impl IndicatorRegistry for DomainSpec {
     fn marker_index(&self, name: &str) -> Option<usize> {
         self.slot_index(name)
@@ -209,6 +210,12 @@ impl IndicatorRegistry for DomainSpec {
         self.slot_marker(idx)?
             .values()
             .map(|v| v.iter().map(String::as_str).collect())
+    }
+
+    /// The spec itself: its kinds and entities are what selectors (`drone(any) state`) expand
+    /// against.
+    fn domain(&self) -> Option<&DomainSpec> {
+        Some(self)
     }
 }
 
@@ -1228,7 +1235,7 @@ rule pressed:
         assert!(err("d1.state high").contains("categorical"));
         assert!(err("d1.hull is engaged").contains("numeric"));
         assert!(err("d9.state is engaged").contains("unknown marker 'd9.state'"));
-        // A kind's marker alone is not a slot: it needs its entity (selectors are step 3).
+        // A kind's marker alone is not a slot: it needs its entity, or a selector.
         assert!(err("state is engaged").contains("unknown marker 'state'"));
         assert!(compile_with_domain(&rule("kill-rate strong"), SQUAD).is_ok());
         // A channel cannot weight a categorical slot.

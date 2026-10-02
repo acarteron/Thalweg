@@ -1,11 +1,13 @@
 //! Name resolution: binds the parser's textual names to indices against a domain's indicator
 //! registry, inlines groups to their member indices, turns categorical values into their codes,
-//! and validates channel weights. An unknown marker, group or value is a COMPILE ERROR, not a
+//! expands entity selectors (`drone(any) state`) into the slots they match against the registry's
+//! domain declaration, and validates channel weights. An unknown marker, group or value is a COMPILE ERROR, not a
 //! silent miss, and so is a test that does not fit the marker's type (`is <value>` on a numeric
 //! marker, `high` on a categorical one). Output is a [`Program<Resolved>`] the evaluator can walk
 //! without further lookups.
 
 use super::ast::*;
+use super::domain_spec::DomainSpec;
 use std::collections::HashMap;
 
 /// The domain's contract for the resolver: map a marker NAME (kebab, as written in the DSL) to
@@ -27,6 +29,13 @@ pub trait IndicatorRegistry {
     /// Borrowed strings, so a registry can answer from `'static` tables or from names it owns.
     /// Asked only at compile time.
     fn marker_values(&self, _idx: usize) -> Option<Vec<&str>> {
+        None
+    }
+
+    /// The domain declaration behind this registry, if it has one: the kinds and entities a
+    /// selector (`drone(any) state`) is expanded against. `None` (the default) for a registry
+    /// written in code, against which a selector is a compile error.
+    fn domain(&self) -> Option<&DomainSpec> {
         None
     }
 }
@@ -91,6 +100,71 @@ pub enum CompileError {
         channel: String,
         marker: String,
     },
+    /// A group mixing numeric and categorical markers: `is high` and `is <value>` cannot both
+    /// apply to it.
+    MixedGroup {
+        group: String,
+        numeric: String,
+        categorical: String,
+    },
+    /// A group of categorical markers whose value sets differ: `is <value>` would mean a different
+    /// code, or nothing, depending on the member.
+    GroupValueSets {
+        group: String,
+        first: String,
+        other: String,
+    },
+    /// `any of <group> is <value>` on a group of numeric markers.
+    NumericGroup {
+        group: String,
+        value: String,
+    },
+    /// A `.rules` group named like a kind, an entity or a slot of the domain it compiles against.
+    /// `what` says which (`kind`, `entity`, `slot`); the group is named by the [`Self::InGroup`]
+    /// context around it.
+    GroupNameTaken {
+        what: &'static str,
+    },
+    /// A selector (`drone(any) state`, as written) compiled against a registry with no domain
+    /// declaration.
+    SelectorNeedsDomain(String),
+    /// A selector naming a kind the domain does not declare. `expected` lists the declared ones.
+    UnknownKind {
+        kind: String,
+        expected: Vec<String>,
+    },
+    /// A selector naming a marker its kind does not declare.
+    UnknownKindMarker {
+        kind: String,
+        marker: String,
+        expected: Vec<String>,
+    },
+    /// A selector omitting the marker of a kind that declares several.
+    MarkerRequired {
+        kind: String,
+        expected: Vec<String>,
+    },
+    /// A selector naming an entity that is not one of its kind (unknown, or of another kind).
+    UnknownEntity {
+        kind: String,
+        entity: String,
+        expected: Vec<String>,
+    },
+    /// A selector naming an attribute no entity of its kind declares.
+    UnknownAttribute {
+        kind: String,
+        attribute: String,
+    },
+    /// A selector naming an attribute value no entity of its kind has. `expected` lists the values
+    /// the entities of the kind give that attribute.
+    NoEntityMatches {
+        kind: String,
+        attribute: String,
+        value: String,
+        expected: Vec<String>,
+    },
+    /// A selector over a kind that has no entity.
+    NoEntity(String),
     /// `error` happened while resolving rule `rule`.
     InRule {
         rule: String,
@@ -169,6 +243,85 @@ impl core::fmt::Display for CompileError {
                 "channel '{channel}' weights categorical marker '{marker}': only a numeric marker \
                  feeds a score"
             ),
+            CompileError::MixedGroup {
+                group,
+                numeric,
+                categorical,
+            } => write!(
+                f,
+                "group '{group}' mixes numeric marker '{numeric}' and categorical marker \
+                 '{categorical}': a group is tested with 'is high' or with 'is <value>', not both"
+            ),
+            CompileError::GroupValueSets {
+                group,
+                first,
+                other,
+            } => write!(
+                f,
+                "group '{group}' holds categorical markers '{first}' and '{other}' with different \
+                 value sets"
+            ),
+            CompileError::NumericGroup { group, value } => write!(
+                f,
+                "group '{group}' holds numeric markers: 'is {value}' needs categorical ones \
+                 (test a numeric group with 'is high')"
+            ),
+            CompileError::GroupNameTaken { what } => {
+                write!(f, "the name is already a {what} of the domain")
+            }
+            CompileError::SelectorNeedsDomain(s) => write!(
+                f,
+                "selector '{s}' needs a domain declaration: compile the pack against a .domain \
+                 (compile_with_domain)"
+            ),
+            CompileError::UnknownKind { kind, expected } => write!(
+                f,
+                "unknown kind '{kind}': {}",
+                one_of(expected, "the domain declares no kind")
+            ),
+            CompileError::UnknownKindMarker {
+                kind,
+                marker,
+                expected,
+            } => write!(
+                f,
+                "kind '{kind}' has no marker '{marker}': expected one of {}",
+                expected.join(", ")
+            ),
+            CompileError::MarkerRequired { kind, expected } => write!(
+                f,
+                "kind '{kind}' has several markers: name one after the selector ({})",
+                expected.join(", ")
+            ),
+            CompileError::UnknownEntity {
+                kind,
+                entity,
+                expected,
+            } => write!(
+                f,
+                "'{entity}' is not an entity of kind '{kind}': {}",
+                one_of(expected, "the kind has no entity")
+            ),
+            CompileError::UnknownAttribute { kind, attribute } => write!(
+                f,
+                "no entity of kind '{kind}' declares attribute '{attribute}'"
+            ),
+            CompileError::NoEntityMatches {
+                kind,
+                attribute,
+                value,
+                expected,
+            } => write!(
+                f,
+                "no entity of kind '{kind}' has {attribute} '{value}': expected one of {}",
+                expected.join(", ")
+            ),
+            CompileError::NoEntity(kind) => {
+                write!(
+                    f,
+                    "kind '{kind}' has no entity: the selector matches nothing"
+                )
+            }
             CompileError::InRule { rule, error } => write!(f, "in rule '{rule}': {error}"),
             CompileError::InChannel { channel, error } => {
                 write!(f, "in channel '{channel}': {error}")
@@ -179,6 +332,15 @@ impl core::fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+/// `expected one of a, b`, or `empty` when there is nothing to list.
+fn one_of(expected: &[String], empty: &str) -> String {
+    if expected.is_empty() {
+        empty.to_string()
+    } else {
+        format!("expected one of {}", expected.join(", "))
+    }
+}
 
 /// Tolerance for the channel weight-sum check.
 const WEIGHT_SUM_TOL: f64 = 1e-6;
@@ -208,18 +370,236 @@ impl IndicatorRegistry for Recording<'_> {
     fn marker_values(&self, idx: usize) -> Option<Vec<&str>> {
         self.inner.marker_values(idx)
     }
+    fn domain(&self) -> Option<&DomainSpec> {
+        self.inner.domain()
+    }
 }
 
-/// A group as the resolver keeps it: its member indices, plus the NAME of its first categorical
-/// member if it has one. The group itself is legal (a later selector may well name a set of
-/// categorical slots); it is its use with `is high` that is refused, and the message names the
-/// member that makes it so.
+/// A group as the resolver keeps it: its member indices, the NAME of its first member (for
+/// messages), and its value set if it is categorical. A group holds markers of one type only (see
+/// [`group_values`]), so the value set is every member's, and one code tests them all.
 struct GroupInfo {
     members: Vec<usize>,
-    categorical: Option<String>,
+    first: String,
+    values: Option<Vec<String>>,
 }
 
 type Groups = HashMap<String, GroupInfo>;
+
+/// What a selector expanded to: the matching slots, in slot order, and how a test over them is
+/// quantified. `quant` is `None` when the selector names ONE entity (by name, or an attribute only
+/// one entity has): then the single slot is tested directly.
+struct Selection {
+    slots: Vec<usize>,
+    /// The slot names (`d1.state`), parallel to `slots`.
+    names: Vec<String>,
+    quant: Option<Quantifier>,
+}
+
+/// Expands `sel` against the registry's domain declaration into slot indices.
+///
+/// The slots are looked up by NAME through `reg` (`d1.state`), so the recording proxy of
+/// [`resolve`] learns their names and provenance can say which entity matched. Entities come in
+/// declaration order, which is slot order: quantifiers and per-entity edges iterate it.
+fn select(reg: &dyn IndicatorRegistry, sel: &Selector) -> Result<Selection, CompileError> {
+    let Some(spec) = reg.domain() else {
+        return Err(CompileError::SelectorNeedsDomain(sel.to_string()));
+    };
+    let Some(k) = spec.kind_index(&sel.kind) else {
+        return Err(CompileError::UnknownKind {
+            kind: sel.kind.clone(),
+            expected: spec.kinds.iter().map(|k| k.name.clone()).collect(),
+        });
+    };
+    let kind = &spec.kinds[k];
+    let markers = || kind.markers.iter().map(|m| m.name.clone()).collect();
+    let m = match &sel.marker {
+        Some(name) => kind
+            .markers
+            .iter()
+            .position(|m| m.name == *name)
+            .ok_or_else(|| CompileError::UnknownKindMarker {
+                kind: kind.name.clone(),
+                marker: name.clone(),
+                expected: markers(),
+            })?,
+        None if kind.markers.len() == 1 => 0,
+        None => {
+            return Err(CompileError::MarkerRequired {
+                kind: kind.name.clone(),
+                expected: markers(),
+            });
+        }
+    };
+    let of_kind: Vec<_> = spec.entities.iter().filter(|e| e.kind == k).collect();
+    let (chosen, quant) = match &sel.pick {
+        Pick::Any => (of_kind, Some(Quantifier::Any)),
+        Pick::All => (of_kind, Some(Quantifier::All)),
+        Pick::None => (of_kind, Some(Quantifier::None)),
+        Pick::Entity(name) => match of_kind.iter().find(|e| e.name == *name) {
+            Some(e) => (vec![*e], None),
+            None => {
+                return Err(CompileError::UnknownEntity {
+                    kind: kind.name.clone(),
+                    entity: name.clone(),
+                    expected: of_kind.iter().map(|e| e.name.clone()).collect(),
+                });
+            }
+        },
+        Pick::Attribute { name, value } => {
+            let mut expected: Vec<String> = Vec::new();
+            for v in of_kind.iter().filter_map(|e| e.attribute(name)) {
+                if !expected.iter().any(|x| x == v) {
+                    expected.push(v.to_string());
+                }
+            }
+            if expected.is_empty() {
+                return Err(CompileError::UnknownAttribute {
+                    kind: kind.name.clone(),
+                    attribute: name.clone(),
+                });
+            }
+            let hits: Vec<_> = of_kind
+                .into_iter()
+                .filter(|e| e.attribute(name) == Some(value.as_str()))
+                .collect();
+            if hits.is_empty() {
+                return Err(CompileError::NoEntityMatches {
+                    kind: kind.name.clone(),
+                    attribute: name.clone(),
+                    value: value.clone(),
+                    expected,
+                });
+            }
+            // Several entities sharing the attribute read as `any` (see docs/entities.md).
+            let quant = (hits.len() > 1).then_some(Quantifier::Any);
+            (hits, quant)
+        }
+    };
+    if chosen.is_empty() {
+        return Err(CompileError::NoEntity(kind.name.clone()));
+    }
+    let marker_name = &kind.markers[m].name;
+    let names: Vec<String> = chosen
+        .iter()
+        .map(|e| format!("{}.{marker_name}", e.name))
+        .collect();
+    let slots = names
+        .iter()
+        .map(|n| marker(reg, n))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Selection {
+        slots,
+        names,
+        quant,
+    })
+}
+
+/// The test of a selector, checked against the type of its kind's marker (`idx` is any of the
+/// matched slots: they share the marker, hence its type and value set). `label` is the selector
+/// as written, for the messages.
+fn resolve_test(
+    reg: &dyn IndicatorRegistry,
+    idx: usize,
+    label: &str,
+    test: &Test<Parsed>,
+) -> Result<Test<Resolved>, CompileError> {
+    let values = reg.marker_values(idx);
+    match (test, values) {
+        (Test::Cmp(cmp), None) => Ok(Test::Cmp(*cmp)),
+        (Test::Cmp(cmp), Some(_)) => Err(CompileError::NotNumeric {
+            marker: label.to_string(),
+            test: comparator_text(*cmp),
+        }),
+        (Test::Is(value), None) => Err(CompileError::NotCategorical {
+            marker: label.to_string(),
+            value: value.clone(),
+        }),
+        (Test::Is(value), Some(values)) => match values.iter().position(|v| v == value) {
+            Some(code) => Ok(Test::Is(code)),
+            None => Err(CompileError::UnknownValue {
+                marker: label.to_string(),
+                value: value.clone(),
+                expected: values.into_iter().map(str::to_string).collect(),
+            }),
+        },
+    }
+}
+
+/// A resolved test on ONE slot, as the plain predicate it is (`d1.state is engaged`).
+fn slot_predicate(slot: usize, test: &Test<Resolved>) -> Predicate<Resolved> {
+    match test {
+        Test::Cmp(cmp) => Predicate::Marker {
+            marker: slot,
+            cmp: *cmp,
+        },
+        Test::Is(value) => Predicate::Is {
+            marker: slot,
+            value: *value,
+        },
+    }
+}
+
+/// The value set shared by a group's members, `None` for a numeric group. A group mixing numeric
+/// and categorical markers, or categorical markers of different value sets, is refused: no single
+/// test (`is high`, `is <value>`) would mean the same thing on every member.
+fn group_values(
+    reg: &dyn IndicatorRegistry,
+    group: &str,
+    names: &[String],
+    members: &[usize],
+) -> Result<Option<Vec<String>>, CompileError> {
+    let mut numeric: Option<&String> = None;
+    let mut categorical: Option<(&String, Vec<&str>)> = None;
+    for (name, &idx) in names.iter().zip(members) {
+        match reg.marker_values(idx) {
+            None => {
+                if let Some((c, _)) = &categorical {
+                    return Err(CompileError::MixedGroup {
+                        group: group.to_string(),
+                        numeric: name.clone(),
+                        categorical: (*c).clone(),
+                    });
+                }
+                numeric.get_or_insert(name);
+            }
+            Some(values) => {
+                if let Some(n) = numeric {
+                    return Err(CompileError::MixedGroup {
+                        group: group.to_string(),
+                        numeric: n.clone(),
+                        categorical: name.clone(),
+                    });
+                }
+                match &categorical {
+                    Some((first, set)) if *set != values => {
+                        return Err(CompileError::GroupValueSets {
+                            group: group.to_string(),
+                            first: (*first).clone(),
+                            other: name.clone(),
+                        });
+                    }
+                    Some(_) => {}
+                    None => categorical = Some((name, values)),
+                }
+            }
+        }
+    }
+    Ok(categorical.map(|(_, vs)| vs.into_iter().map(str::to_string).collect()))
+}
+
+/// What a `.rules` group name would shadow in `spec`, if anything.
+fn domain_name(spec: &DomainSpec, name: &str) -> Option<&'static str> {
+    if spec.kind_index(name).is_some() {
+        Some("kind")
+    } else if spec.entity_index(name).is_some() {
+        Some("entity")
+    } else if spec.slot_index(name).is_some() {
+        Some("slot")
+    } else {
+        None
+    }
+}
 
 /// Resolves a parsed program against `reg`. Returns the resolved program or the first error.
 pub fn resolve(
@@ -233,35 +613,51 @@ pub fn resolve(
         seen: core::cell::RefCell::new(Vec::new()),
     };
     let reg: &dyn IndicatorRegistry = &recording;
-    // Build the group table (name -> member indices), erroring on a duplicate name or an
-    // unknown member marker.
+    // Build the group table (name -> member indices), erroring on a duplicate name, a name the
+    // domain already gives to a kind / entity / slot, an unknown member marker or selector, or a
+    // group mixing marker types.
     let mut groups: Groups = HashMap::new();
+    let mut declared: Vec<Group> = Vec::with_capacity(prog.groups.len());
     for g in &prog.groups {
         if groups.contains_key(&g.name) {
             return Err(CompileError::DuplicateGroup(g.name.clone()));
         }
-        let members = g
-            .members
-            .iter()
-            .map(|m| marker(reg, m))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| CompileError::InGroup {
-                group: g.name.clone(),
-                error: Box::new(error),
-            })?;
-        let categorical = g
-            .members
-            .iter()
-            .zip(&members)
-            .find(|(_, idx)| reg.marker_values(**idx).is_some())
-            .map(|(name, _)| name.clone());
+        let in_group = |error| CompileError::InGroup {
+            group: g.name.clone(),
+            error: Box::new(error),
+        };
+        if let Some(what) = reg.domain().and_then(|spec| domain_name(spec, &g.name)) {
+            return Err(in_group(CompileError::GroupNameTaken { what }));
+        }
+        let (names, members) = match &g.selector {
+            Some(sel) => {
+                let s = select(reg, sel).map_err(in_group)?;
+                (s.names, s.slots)
+            }
+            None => {
+                let members = g
+                    .members
+                    .iter()
+                    .map(|m| marker(reg, m))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(in_group)?;
+                (g.members.clone(), members)
+            }
+        };
+        let values = group_values(reg, &g.name, &names, &members).map_err(in_group)?;
         groups.insert(
             g.name.clone(),
             GroupInfo {
                 members,
-                categorical,
+                first: names[0].clone(),
+                values,
             },
         );
+        declared.push(Group {
+            name: g.name.clone(),
+            members: names,
+            selector: g.selector.clone(),
+        });
     }
 
     let mut rules: Vec<Rule<Resolved>> = Vec::with_capacity(prog.rules.len());
@@ -352,7 +748,7 @@ pub fn resolve(
     }
 
     Ok(Program {
-        groups: prog.groups.clone(),
+        groups: declared,
         rules,
         channels,
         alert: prog.alert.clone(),
@@ -407,19 +803,71 @@ fn categorical_value(
     }
 }
 
-/// A group under `is high` / `are high`, the only way a predicate uses one: its members, refused
-/// if one of them is categorical.
-fn group(groups: &Groups, name: &str) -> Result<Vec<usize>, CompileError> {
-    let g = groups
+fn group<'g>(groups: &'g Groups, name: &str) -> Result<&'g GroupInfo, CompileError> {
+    groups
         .get(name)
-        .ok_or_else(|| CompileError::UnknownGroup(name.to_string()))?;
-    if let Some(marker) = &g.categorical {
-        return Err(CompileError::CategoricalInGroup {
+        .ok_or_else(|| CompileError::UnknownGroup(name.to_string()))
+}
+
+/// A group under `is high` / `are high`: the magnitude test on a numeric group. On a categorical
+/// group it is refused, unless `high` is one of its VALUES: `any of g is high` then reads as the
+/// categorical test it spells, as `<marker> is high` does on one marker.
+fn high_group(
+    groups: &Groups,
+    name: &str,
+    quant: Quantifier,
+    high: fn(Vec<usize>) -> Predicate<Resolved>,
+) -> Result<Predicate<Resolved>, CompileError> {
+    let g = group(groups, name)?;
+    let Some(values) = &g.values else {
+        return Ok(high(g.members.clone()));
+    };
+    match values.iter().position(|v| v == "high") {
+        Some(code) => Ok(Predicate::Quantified {
+            quant,
+            members: g.members.clone(),
+            test: Test::Is(code),
+        }),
+        None => Err(CompileError::CategoricalInGroup {
             group: name.to_string(),
-            marker: marker.clone(),
-        });
+            marker: g.first.clone(),
+        }),
     }
-    Ok(g.members.clone())
+}
+
+/// `any of <group> is <value>` (and `all` / `none`): the categorical test on every member.
+fn quantified_group(
+    groups: &Groups,
+    name: &str,
+    test: &Test<Parsed>,
+) -> Result<(Vec<usize>, Test<Resolved>), CompileError> {
+    let g = group(groups, name)?;
+    let test = match (test, &g.values) {
+        (Test::Cmp(cmp), None) => Test::Cmp(*cmp),
+        (Test::Cmp(_), Some(_)) => {
+            return Err(CompileError::CategoricalInGroup {
+                group: name.to_string(),
+                marker: g.first.clone(),
+            });
+        }
+        (Test::Is(value), None) => {
+            return Err(CompileError::NumericGroup {
+                group: name.to_string(),
+                value: value.clone(),
+            });
+        }
+        (Test::Is(value), Some(values)) => match values.iter().position(|v| v == value) {
+            Some(code) => Test::Is(code),
+            None => {
+                return Err(CompileError::UnknownValue {
+                    marker: g.first.clone(),
+                    value: value.clone(),
+                    expected: values.clone(),
+                });
+            }
+        },
+    };
+    Ok((g.members.clone(), test))
 }
 
 /// A comparator as the author wrote it, for an error message.
@@ -489,6 +937,44 @@ fn resolve_event(
     let st = |s: &StateExpr<Parsed>| resolve_state(s, reg, groups, score_ok);
     Ok(match e {
         EventExpr::Becomes(s) => EventExpr::Becomes(st(s)?),
+        EventExpr::BecomesSelected {
+            selector,
+            test,
+            duration,
+        } => {
+            let sel = select(reg, selector)?;
+            let test = resolve_test(reg, sel.slots[0], &selector.to_string(), test)?;
+            let edge = |cond: Predicate<Resolved>| {
+                EventExpr::Becomes(StateExpr {
+                    cond: Condition::Pred(cond),
+                    duration: *duration,
+                })
+            };
+            match sel.quant {
+                // One entity: its own edge.
+                None => edge(slot_predicate(sel.slots[0], &test)),
+                // `any` quantifies the EVENT: one edge per entity, in slot order, fired when any
+                // one of them has its edge (several on one tick fire once).
+                Some(Quantifier::Any) => {
+                    let mut edges: Vec<_> = sel
+                        .slots
+                        .iter()
+                        .map(|&slot| edge(slot_predicate(slot, &test)))
+                        .collect();
+                    if edges.len() == 1 {
+                        edges.remove(0)
+                    } else {
+                        EventExpr::Or(edges)
+                    }
+                }
+                // `all` / `none` quantify the STATE, and `becomes` takes its edge.
+                Some(quant) => edge(Predicate::Quantified {
+                    quant,
+                    members: sel.slots,
+                    test,
+                }),
+            }
+        }
         EventExpr::Occurs { event, state } => EventExpr::Occurs {
             event: Box::new(ev(event)?),
             state: st(state)?,
@@ -556,9 +1042,33 @@ fn resolve_predicate(
             let (marker, value) = categorical_value(reg, m, value)?;
             Predicate::Is { marker, value }
         }
-        Predicate::AnyHigh(g) => Predicate::AnyHigh(group(groups, g)?),
-        Predicate::AllHigh(g) => Predicate::AllHigh(group(groups, g)?),
-        Predicate::NoneHigh(g) => Predicate::NoneHigh(group(groups, g)?),
+        Predicate::AnyHigh(g) => high_group(groups, g, Quantifier::Any, Predicate::AnyHigh)?,
+        Predicate::AllHigh(g) => high_group(groups, g, Quantifier::All, Predicate::AllHigh)?,
+        Predicate::NoneHigh(g) => high_group(groups, g, Quantifier::None, Predicate::NoneHigh)?,
+        Predicate::Quantified {
+            quant,
+            members,
+            test,
+        } => {
+            let (members, test) = quantified_group(groups, members, test)?;
+            Predicate::Quantified {
+                quant: *quant,
+                members,
+                test,
+            }
+        }
+        Predicate::Select { selector, test } => {
+            let sel = select(reg, selector)?;
+            let test = resolve_test(reg, sel.slots[0], &selector.to_string(), test)?;
+            match sel.quant {
+                None => slot_predicate(sel.slots[0], &test),
+                Some(quant) => Predicate::Quantified {
+                    quant,
+                    members: sel.slots,
+                    test,
+                },
+            }
+        }
         Predicate::DriftRising => Predicate::DriftRising,
         Predicate::AbovePopQuantile { marker: m, q } => Predicate::AbovePopQuantile {
             marker: numeric_marker(reg, m, || format!("above population quantile {q}"))?,
@@ -824,7 +1334,7 @@ mod tests {
             ("none of g is high", "g"),
         ] {
             let src = format!(
-                "group g = [a, state, hull]\nrule r:\n  when {pred}\n  then add 1 points\n  because \"x\"\n"
+                "group g = [state]\nrule r:\n  when {pred}\n  then add 1 points\n  because \"x\"\n"
             );
             let err = resolve(&parse(&src).unwrap(), &Squad).unwrap_err();
             assert_eq!(
@@ -841,8 +1351,21 @@ mod tests {
                  'is high' compares magnitudes"
             );
         }
-        // Declaring the group is not the error; using it with `is high` is.
-        assert!(resolve(&parse("group g = [a, state]\n").unwrap(), &Squad).is_ok());
+        // Declaring a categorical group is not the error; using it with `is high` is. Declaring a
+        // group that MIXES numeric and categorical markers is, wherever the categorical one sits.
+        assert!(resolve(&parse("group g = [state]\n").unwrap(), &Squad).is_ok());
+        for members in ["a, state, hull", "state, a"] {
+            let err =
+                resolve(&parse(&format!("group g = [{members}]\n")).unwrap(), &Squad).unwrap_err();
+            assert!(
+                matches!(err.cause(), CompileError::MixedGroup { .. }),
+                "{err}"
+            );
+            assert!(
+                err.to_string()
+                    .starts_with("in group 'g': group 'g' mixes numeric marker")
+            );
+        }
         // A numeric group next to it still resolves.
         let src = "group g = [a, hull]\nrule r:\n  when any of g is high and state is engaged\n  then add 1 points\n  because \"x\"\n";
         assert!(resolve(&parse(src).unwrap(), &Squad).is_ok());
@@ -876,6 +1399,495 @@ mod tests {
                 marker: "state".into()
             }
         );
+    }
+
+    // ---- selectors, against a domain declaration -------------------------------------------------
+
+    /// Slots: leader.state 0, leader.hull 1, d1.state 2, d1.hull 3, d2.state 4, d2.hull 5,
+    /// d3.state 6, d3.hull 7, p1.detected 8, p2.detected 9, kill-rate 10.
+    const FLEET: &str = "\
+kind drone:
+  marker state is one of [searching, engaged, fleeing, destroyed]
+  marker hull smoothed by 0.3
+kind presence:
+  marker detected is one of [off, on]
+kind beacon:
+  marker level
+entity leader is drone with role command
+entity d1 is drone with role scout
+entity d2 is drone with role scout
+entity d3 is drone
+entity p1 is presence with location kitchen
+entity p2 is presence with location hall
+marker kill-rate
+";
+
+    fn fleet() -> crate::dsl::DomainSpec {
+        crate::dsl::parse_domain(FLEET).unwrap()
+    }
+
+    fn on_fleet(src: &str) -> Result<Program<Resolved>, CompileError> {
+        resolve(&parse(src).unwrap(), &fleet())
+    }
+
+    fn fleet_when(when: &str) -> Result<Program<Resolved>, CompileError> {
+        on_fleet(&format!(
+            "rule r:\n  when {when}\n  then add 1 points\n  because \"x\"\n"
+        ))
+    }
+
+    /// The level predicate a one-rule pack resolves to.
+    fn level_pred(when: &str) -> Predicate<Resolved> {
+        match fleet_when(when).unwrap().rules.remove(0).when {
+            Trigger::Level(Condition::Pred(p)) => p,
+            other => panic!("{when}: expected a single predicate, got {other:?}"),
+        }
+    }
+
+    fn quantified(p: &Predicate<Resolved>) -> (Quantifier, Vec<usize>, String) {
+        match p {
+            Predicate::Quantified {
+                quant,
+                members,
+                test,
+            } => (*quant, members.clone(), format!("{test:?}")),
+            other => panic!("expected a quantified predicate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_selector_form_resolves_on_a_state() {
+        let states = vec![0, 2, 4, 6];
+        let hulls = vec![1, 3, 5, 7];
+        for (when, quant, members, test) in [
+            (
+                "drone(any) state is engaged",
+                Quantifier::Any,
+                &states,
+                "Is(1)",
+            ),
+            (
+                "drone(all) state is fleeing",
+                Quantifier::All,
+                &states,
+                "Is(2)",
+            ),
+            (
+                "drone(none) state is destroyed",
+                Quantifier::None,
+                &states,
+                "Is(3)",
+            ),
+            ("drone(any) hull high", Quantifier::Any, &hulls, "Cmp(High)"),
+            (
+                "drone(all) hull strong",
+                Quantifier::All,
+                &hulls,
+                "Cmp(Strong)",
+            ),
+            (
+                "drone(none) hull above 0.5",
+                Quantifier::None,
+                &hulls,
+                "Cmp(Above(0.5))",
+            ),
+            // An attribute several entities share reads as `any`.
+            (
+                "drone(role scout) state is engaged",
+                Quantifier::Any,
+                &vec![2, 4],
+                "Is(1)",
+            ),
+            (
+                "drone(role scout) hull high",
+                Quantifier::Any,
+                &vec![3, 5],
+                "Cmp(High)",
+            ),
+            // A one-marker kind may omit its marker, numeric or categorical.
+            ("presence(any) is on", Quantifier::Any, &vec![8, 9], "Is(1)"),
+            (
+                "presence(all) detected is off",
+                Quantifier::All,
+                &vec![8, 9],
+                "Is(0)",
+            ),
+            ("beacon(any) high", Quantifier::Any, &vec![], "Cmp(High)"),
+        ] {
+            if members.is_empty() {
+                // `beacon` has no entity: a selector matching nothing is an error.
+                let err = fleet_when(when).unwrap_err();
+                assert_eq!(err.cause(), &CompileError::NoEntity("beacon".into()));
+                continue;
+            }
+            assert_eq!(
+                quantified(&level_pred(when)),
+                (quant, members.clone(), test.to_string()),
+                "{when}"
+            );
+        }
+        // One entity, by name or by an attribute only it has: its slot, as a plain predicate.
+        for (when, marker, value) in [
+            ("drone(d1) state is engaged", 2, 1),
+            ("drone(role command) state is destroyed", 0, 3),
+            ("presence(location kitchen) is on", 8, 1),
+        ] {
+            assert!(
+                matches!(level_pred(when), Predicate::Is { marker: m, value: v } if m == marker && v == value),
+                "{when}"
+            );
+        }
+        assert!(matches!(
+            level_pred("drone(d3) hull above 0.5"),
+            Predicate::Marker { marker: 7, cmp: Comparator::Above(t) } if t == 0.5
+        ));
+        // The slots' names reach the provenance table.
+        let p = fleet_when("drone(any) state is engaged").unwrap();
+        assert_eq!(p.marker_names[4], "d2.state");
+        // A selector inside the boolean and temporal layers.
+        assert!(
+            fleet_when(
+                "not drone(any) state is destroyed and kill-rate high over the last 3 events"
+            )
+            .is_ok()
+        );
+        assert!(fleet_when("becomes kill-rate high during drone(all) hull high").is_ok());
+    }
+
+    /// The event reading: `any` (or an attribute several entities share) is one edge per entity;
+    /// `all` / `none`, and any selector in parentheses, is the edge of the quantified state.
+    #[test]
+    fn every_selector_form_resolves_on_an_event() {
+        let event = |when: &str| match fleet_when(when).unwrap().rules.remove(0).when {
+            Trigger::Event(e) => e,
+            other => panic!("{when}: expected an event, got {other:?}"),
+        };
+        let edge_on = |e: &EventExpr<Resolved>| match e {
+            EventExpr::Becomes(s) => match &s.cond {
+                Condition::Pred(Predicate::Is { marker, .. }) => *marker,
+                Condition::Pred(Predicate::Marker { marker, .. }) => *marker,
+                other => panic!("expected a one-slot edge, got {other:?}"),
+            },
+            other => panic!("expected a becomes, got {other:?}"),
+        };
+        for (when, slots) in [
+            ("becomes drone(any) state is destroyed", vec![0, 2, 4, 6]),
+            ("becomes drone(role scout) state is engaged", vec![2, 4]),
+            ("becomes drone(any) hull above 0.5", vec![1, 3, 5, 7]),
+            ("becomes presence(any) is on", vec![8, 9]),
+        ] {
+            match event(when) {
+                EventExpr::Or(items) => {
+                    assert_eq!(
+                        items.iter().map(edge_on).collect::<Vec<_>>(),
+                        slots,
+                        "{when}"
+                    )
+                }
+                other => panic!("{when}: expected an or, got {other:?}"),
+            }
+        }
+        // One entity: its own edge.
+        assert_eq!(edge_on(&event("becomes drone(d2) state is fleeing")), 4);
+        assert_eq!(
+            edge_on(&event("becomes drone(role command) state is destroyed")),
+            0
+        );
+        // The quantified state's edge.
+        for (when, quant) in [
+            ("becomes drone(all) state is engaged", Quantifier::All),
+            ("becomes drone(none) state is destroyed", Quantifier::None),
+            ("becomes (drone(any) state is destroyed)", Quantifier::Any),
+            (
+                "becomes (drone(role scout) state is engaged)",
+                Quantifier::Any,
+            ),
+        ] {
+            match event(when) {
+                EventExpr::Becomes(s) => match &s.cond {
+                    Condition::Pred(p) => assert_eq!(quantified(p).0, quant, "{when}"),
+                    other => panic!("{when}: {other:?}"),
+                },
+                other => panic!("{when}: expected a becomes, got {other:?}"),
+            }
+        }
+        // A duration filter goes on each entity's edge.
+        match event("becomes drone(any) state is engaged for at least 3 seconds") {
+            EventExpr::Or(items) => assert!(items.iter().all(
+                |e| matches!(e, EventExpr::Becomes(s) if s.duration == Some(Duration::AtLeast(3)))
+            )),
+            other => panic!("expected an or, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_selector_needs_a_domain() {
+        let err = resolve_when("drone(any) state is engaged").unwrap_err();
+        assert_eq!(
+            err.cause(),
+            &CompileError::SelectorNeedsDomain("drone(any) state".into())
+        );
+        assert_eq!(
+            err.to_string(),
+            "in rule 'r': selector 'drone(any) state' needs a domain declaration: compile the \
+             pack against a .domain (compile_with_domain)"
+        );
+        let err = resolve(
+            &parse("group g = drone(role command) hull\n").unwrap(),
+            &Squad,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("in group 'g': selector 'drone(role command) hull' needs a domain"),
+            "{err}"
+        );
+        let err = resolve_when("becomes drone(any) state is engaged").unwrap_err();
+        assert!(
+            matches!(err.cause(), CompileError::SelectorNeedsDomain(_)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn selector_errors_name_what_is_wrong_and_where() {
+        for (when, message) in [
+            (
+                "dron(any) state is engaged",
+                "unknown kind 'dron': expected one of drone, presence, beacon",
+            ),
+            (
+                "drone(any) status is engaged",
+                "kind 'drone' has no marker 'status': expected one of state, hull",
+            ),
+            (
+                "drone(any) is engaged",
+                "kind 'drone' has several markers: name one after the selector (state, hull)",
+            ),
+            (
+                "drone(p1) state is engaged",
+                "'p1' is not an entity of kind 'drone': expected one of leader, d1, d2, d3",
+            ),
+            (
+                "drone(d9) state is engaged",
+                "'d9' is not an entity of kind 'drone'",
+            ),
+            (
+                "drone(location kitchen) state is engaged",
+                "no entity of kind 'drone' declares attribute 'location'",
+            ),
+            (
+                "drone(role pilot) state is engaged",
+                "no entity of kind 'drone' has role 'pilot': expected one of command, scout",
+            ),
+            (
+                "drone(any) state is engagd",
+                "unknown value 'engagd' for marker 'drone(any) state': expected one of \
+                 searching, engaged, fleeing, destroyed",
+            ),
+            (
+                "drone(all) state high",
+                "marker 'drone(all) state' is categorical: 'high' compares a magnitude",
+            ),
+            (
+                "presence(any) above 0.5",
+                "marker 'presence(any)' is categorical: 'above 0.5'",
+            ),
+            (
+                "drone(d1) hull is engaged",
+                "marker 'drone(d1) hull' is numeric",
+            ),
+            (
+                "beacon(any) high",
+                "kind 'beacon' has no entity: the selector matches nothing",
+            ),
+            // In the temporal layer too.
+            (
+                "becomes drone(any) state is engagd",
+                "unknown value 'engagd' for marker 'drone(any) state'",
+            ),
+            (
+                "becomes kill-rate high during dron(all) hull high",
+                "unknown kind 'dron'",
+            ),
+        ] {
+            let err = fleet_when(when).unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("in rule 'r': {message}")),
+                "{when}: {err}"
+            );
+        }
+        // A kind's marker alone is still not a slot.
+        assert_eq!(
+            fleet_when("state is engaged").unwrap_err().cause(),
+            &CompileError::UnknownMarker("state".into())
+        );
+        // A selector error in a group names the group.
+        let err = on_fleet("group g = drone(role pilot) hull\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("in group 'g': no entity of kind 'drone' has role"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_group_cannot_take_a_name_of_the_domain() {
+        for (name, what) in [
+            ("drone", "kind"),
+            ("d1", "entity"),
+            ("kill-rate", "slot"),
+            ("d1.state", "slot"),
+        ] {
+            let err = on_fleet(&format!("group {name} = [kill-rate]\n")).unwrap_err();
+            assert_eq!(
+                err.cause(),
+                &CompileError::GroupNameTaken { what },
+                "{name}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("in group '{name}': the name is already a {what} of the domain")
+            );
+        }
+        // Without a domain, nothing to collide with.
+        assert!(resolve(&parse("group drone = [a]\n").unwrap(), &Squad).is_ok());
+    }
+
+    #[test]
+    fn groups_from_selectors() {
+        let src = "\
+group hulls = drone(any) hull
+group states = drone(all) state
+group scouts = drone(role scout) state
+group lead = drone(leader) hull
+group rooms = presence(any)
+rule a:
+  when any of hulls is high
+  then add 1 points
+  because \"x\"
+rule b:
+  when all of states are engaged and none of scouts is destroyed
+  then add 1 points
+  because \"x\"
+rule c:
+  when any of rooms is on or any of lead is high
+  then add 1 points
+  because \"x\"
+";
+        let p = on_fleet(src).unwrap();
+        // The resolved groups list their slots by name, in slot order.
+        let members: Vec<(&str, Vec<&str>)> = p
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.name.as_str(),
+                    g.members.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                (
+                    "hulls",
+                    vec!["leader.hull", "d1.hull", "d2.hull", "d3.hull"]
+                ),
+                (
+                    "states",
+                    vec!["leader.state", "d1.state", "d2.state", "d3.state"]
+                ),
+                ("scouts", vec!["d1.state", "d2.state"]),
+                ("lead", vec!["leader.hull"]),
+                ("rooms", vec!["p1.detected", "p2.detected"]),
+            ]
+        );
+        assert!(matches!(
+            &p.rules[0].when,
+            Trigger::Level(Condition::Pred(Predicate::AnyHigh(m))) if *m == vec![1, 3, 5, 7]
+        ));
+        match &p.rules[1].when {
+            Trigger::Level(Condition::All(items)) => {
+                let Condition::Pred(all) = &items[0] else {
+                    panic!("{items:?}")
+                };
+                let Condition::Pred(none) = &items[1] else {
+                    panic!("{items:?}")
+                };
+                assert_eq!(
+                    quantified(all),
+                    (Quantifier::All, vec![0, 2, 4, 6], "Is(1)".into())
+                );
+                assert_eq!(
+                    quantified(none),
+                    (Quantifier::None, vec![2, 4], "Is(3)".into())
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // A group from a selector refuses `none` at parse time (it would name no slot).
+        assert!(parse("group g = drone(none) hull\n").is_err());
+    }
+
+    #[test]
+    fn group_tests_must_fit_the_group_type() {
+        let rule = |when: &str| {
+            format!(
+                "group hulls = drone(any) hull\ngroup states = drone(any) state\n\
+                 rule r:\n  when {when}\n  then add 1 points\n  because \"x\"\n"
+            )
+        };
+        let err = |when: &str| on_fleet(&rule(when)).unwrap_err();
+        assert_eq!(
+            err("any of hulls is engaged").to_string(),
+            "in rule 'r': group 'hulls' holds numeric markers: 'is engaged' needs categorical \
+             ones (test a numeric group with 'is high')"
+        );
+        assert_eq!(
+            err("all of states are engagd").cause(),
+            &CompileError::UnknownValue {
+                marker: "leader.state".into(),
+                value: "engagd".into(),
+                expected: vec![
+                    "searching".into(),
+                    "engaged".into(),
+                    "fleeing".into(),
+                    "destroyed".into()
+                ],
+            }
+        );
+        assert!(matches!(
+            err("any of states is high").cause(),
+            CompileError::CategoricalInGroup { .. }
+        ));
+        // Markers of different value sets cannot share a group.
+        let e = on_fleet("group g = [d1.state, p1.detected]\n").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "in group 'g': group 'g' holds categorical markers 'd1.state' and 'p1.detected' \
+             with different value sets"
+        );
+        // A group of one categorical kind is fine as a list too.
+        assert!(on_fleet("group g = [d1.state, d3.state]\n").is_ok());
+    }
+
+    /// A categorical value literally called `high` is reachable through a group quantifier: on a
+    /// categorical group `is high` is the value, as on one marker.
+    #[test]
+    fn a_value_named_high_is_a_value_on_a_categorical_group() {
+        let spec = crate::dsl::parse_domain(
+            "kind gauge:\n  marker band is one of [low, high]\nentity g1 is gauge\nentity g2 is gauge\n",
+        )
+        .unwrap();
+        let src = "group bands = gauge(any)\nrule r:\n  when any of bands is high\n  then add 1 points\n  because \"x\"\n";
+        let p = resolve(&parse(src).unwrap(), &spec).unwrap();
+        match &p.rules[0].when {
+            Trigger::Level(Condition::Pred(q)) => {
+                assert_eq!(quantified(q), (Quantifier::Any, vec![0, 1], "Is(1)".into()))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
