@@ -1,0 +1,330 @@
+# Thalweg: analysis and comparison
+
+As of 2026-10-02. Competitor descriptions come from general knowledge, not from vendor pages checked
+on this date.
+
+## Summary
+
+Thalweg is an explainable, deterministic Rust library that detects escalation in a per-subject event
+stream. It is a library a host embeds, not a platform.
+
+It serves two markets from one core:
+
+- **Game direction middleware.** The most exercised use today: three hosts on two engines (Bevy and
+  Unreal) steer enemy groups with it.
+- **Responsible gambling detection.** Aligned with the ANJ by design and validated offline on public
+  data (AUC about 0.85), but not in production.
+
+Its distinctive combination is a declarative temporal rule language, regime-break detection, a
+reason for every decision, and bit-exact determinism, runnable from a server to a browser or a game.
+Its main gaps are calibration, production plumbing (state persistence, streaming integration), pack
+tooling and a GPL-3 licence that blocks closed-source adopters.
+
+## Principles
+
+The design rests on seven principles; the game hosts confirm four more in practice.
+
+| Principle | In practice |
+| --- | --- |
+| One pure core, many domains | `tw-core` knows only a timestamped stream per subject. A domain implements `Domain` (state, `ingest`, `flush`) and composes Page-Hinkley, EMA, `RulePack` and level bands. |
+| Hybrid method | Explainable rules catch the acute (rapid losses, repeated deposits, chasing); Page-Hinkley catches slow escalation no daily threshold sees. |
+| Justifiable score | The 0..100 score is a weighted base plus a capped rule bonus, EMA-smoothed and banded; every contribution is named. |
+| Determinism | Same input, same output, bit for bit, guarded by golden tests. The backtest is the same engine replayed. |
+| Declarative rules | A `.rules` DSL with a level layer and a temporal layer inspired by Allen's interval algebra (`becomes`, `precedes within`, `during`, absence). It also runs in WASM. |
+| Graduated messages | Each level carries a prevention message; none says "all clear". |
+| Mechanism public, numbers private | Real-data connectors, calibrated packs and validation results live in the studies repo, so they cannot leak by construction. |
+
+What the game hosts add:
+
+- **Domain and pack stay separate.** The domain declares series and holds no threshold; the pack
+  holds every threshold and declares no series.
+- **Refuse rather than fake.** A pack or domain that fails to compile switches the director off and
+  logs why, instead of a silent fallback.
+- **Fixed cadence.** The host pushes raw values every tick; the core does the smoothing, which keeps
+  a replay equal to a live run.
+- **Explanation as a feature.** The reason for the last verdict is meant to be shown to designers
+  and players, not just logged.
+
+## Current uses
+
+Game direction is the most advanced use: three hosts, two engines, and designer tooling around it.
+
+| Use | Where | Maturity |
+| --- | --- | --- |
+| Game direction (adaptive difficulty, enemy group tactics) | tw-space and tw-scaphe (Bevy, native Rust); bp-integration (Unreal 5.6 C++, through the C ABI) | Most advanced: a 724-line rule pack in the Unreal host, hot-edited by designers |
+| Responsible gambling | `tw-gambling` and the studies repo | Validated offline on bwin and Mendeley payments; not in production |
+| Payment fraud | `tw-fraud` | Proof of genericity; synthetic data plus Sparkov, PaySim and ULB in the studies repo |
+| Demo and pitch | `tw-demo`; a web dashboard stub | Narrative of three synthetic trajectories |
+
+What each game host does:
+
+- **bp-integration:** one subject per enemy squad (up to 16) plus a sector aggregate, one tick per
+  second. The director returns a 0..100 threat score mapped to gameplay numbers, decision flags
+  (riposte, flee, rally) and the reason for the last verdict.
+- **tw-space:** a patrol hardens its tactics when the player dominates for good (a Page-Hinkley
+  regime break) and eases off when it is winning.
+- **tw-scaphe:** a patrol's vigilance and convergence decisions react to sonar pings.
+
+On gambling, the headline figures (held-out AUC about 0.85, forward test about 0.81, cleaned labels
+0.835) predate the 18 fixes merged on 2026-09-24. Calendar-day windows, cold-start gating and the
+label cutoff can move them, so they need re-measuring.
+
+## Possible uses
+
+The best next domains are those shaped like gambling: one subject drifting slowly, with a
+ground-truth event to measure lead time against.
+
+| Domain | Fit | Note |
+| --- | --- | --- |
+| Insider threat / UEBA (CERT dataset) | Very good | Structural twin of gambling: slow drift of one person's behavior, labelled data exists |
+| Match manipulation (sports integrity) | Good | Relevant to an operator, but labels are sparse |
+| Predictive maintenance | Good technically | Strongest genericity proof, little in-house relevance |
+| On-device player app | Good | The WASM target shows players their own score without sending their data |
+| Game direction in more engines | Good | Already proven; the C ABI makes any engine with C interop a host |
+| Anti-money laundering, affordability | Medium | Deposit signals exist, but AML needs regulated typologies and reporting |
+| Observability / SRE metric drift | Possible | Dedicated tools are far ahead there |
+
+The first three come from [domains.md](domains.md), which also fixes their build order.
+
+## Advantages
+
+Thalweg's strongest assets are explanation and determinism that are built in, not added after the
+fact.
+
+1. **Real explainability.** The score is the sum of its named contributions, which is what the ANJ
+   asks for: criteria that are "explainable, identifiable and contestable". A post-hoc explanation
+   of an opaque model (SHAP) gives no such guarantee.
+2. **Determinism.** An audit, a bug report or a co-op server can replay a decision bit for bit, and
+   the backtest runs the production code.
+3. **Embeddable anywhere.** A Rust service, the browser (WASM), C, C++ and game engines through the
+   C ABI. No JVM, no cluster, no SaaS.
+4. **Performance.** Tens to about a hundred nanoseconds per evaluation of a small pack; millions of
+   events per second for simple rules, tens to hundreds of thousands for temporal rules (laptop,
+   measured before the memoisation added in #23; see [bench-results.md](bench-results.md)).
+5. **Data stays with the operator.** Nothing leaves the host, unlike a SaaS vendor.
+6. **Proven genericity.** Two detection domains and three interactive hosts run on the same core
+   with no change to `tw-core`.
+7. **Recent hardening.** Non-finite values neutralised, DSL nesting bounded, C ABI hardened, CI, 227
+   tests and a determinism gate.
+
+Game-side strengths:
+
+- **Cross-engine.** The same core and DSL run natively in Bevy and in Unreal.
+- **Mature integration tooling.** Libraries committed through Git LFS with a provenance file, so
+  artists build on Windows without Rust; the sync script refuses to vendor mismatched headers;
+  `thalweg_probe.c` checks a pack against its domain in about 30 seconds, without the engine.
+- **Temporal expressiveness in use.** `no becomes kill high during under-fire high for at least 3
+  seconds` (the player is suppressed) cannot be written in a level-only rule system.
+- **The game hosts harden the core.** Page-Hinkley re-calibration, `forget`, directives, provenance
+  and the time axis all came from an interactive host.
+
+## Limitations
+
+The limits are mostly maturity and plumbing, plus a licence question that gates any external
+adoption.
+
+1. **Licence.** Thalweg is GPL-3.0-or-later. A studio linking `libtw_ffi.a` into a closed game, or an
+   operator embedding it in a proprietary service, needs a commercial or dual licence from the
+   copyright holder.
+2. **Uncalibrated weights.** They follow the literature but are not learned; they need a real proxy
+   label from an operator.
+3. **Performance ceiling.** A linear heuristic will likely trail a gradient-boosted model trained on
+   operator data in raw AUC. The trade-off is deliberate but should be priced.
+4. **Exposure false positives.** The chronic-exposure channel sits at a false-positive rate of 0.28
+   on bwin, too high for a whole player base.
+5. **Biased proxy labels.** bwin RG interventions are not addiction; closure reasons bias them, and
+   the data is daily aggregates without session duration.
+6. **Not a platform.** State lives in memory in one process, with no snapshot, no distribution, no
+   Kafka or Flink connector, and history capped at 180 days.
+7. **Narrow drift detection.** Page-Hinkley detects upward shifts only, on one scalar series per
+   domain: no drops, no multivariate breaks.
+8. **Young DSL.** No event counting, channels and alerts validated but not executed, no negative
+   numbers outside `set`, no string escapes.
+9. **Bus factor.** Mostly one person, with no third-party audit or certification and no study of the
+   messages' effect on players.
+
+Game-side limits:
+
+- **Threshold reachability.** The Unreal host notes a threshold that was unreachable at the game's
+  real pace for months; nothing checks this automatically.
+- **No counting in the DSL.** tw-scaphe computes `sweep` (pings in the last 20 s) in its domain
+  because `precedes` cannot pair consecutive events.
+- **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
+  hand-written ABI header and the move to 0.3.0, desync is a real risk.
+- **Large packs without tests.** At 724 lines, a pack needs scenario tests (scripted input, expected
+  flags); the probe is only a first step.
+- **Dual use.** The same mechanism protects a gambler and steers engagement in a game; harmless in a
+  game, worth governance if director logic ever touches retention in a gambling product.
+
+## Compared with gambling and fraud solutions
+
+Thalweg does not compete head-on with these vendors: they sell products with data, clinical teams and
+integrations, while Thalweg is an auditable kernel that keeps data in-house.
+
+**Responsible gambling**
+
+| Solution | Approach | Explainability | Deployment | Main difference from Thalweg |
+| --- | --- | --- | --- | --- |
+| Mindway AI (GameScanner) | AI plus clinical expertise, a "neuroscience" framing | Medium (scores and factors) | SaaS | More mature and widely deployed, but relatively opaque and data leaves the operator |
+| BetBuddy (Playtech, acquired 2018) | Machine learning with an explainability focus | Good, for ML | Within the Playtech ecosystem | Tied to a supplier; Thalweg is independent and deterministic |
+| Neccton (mentor) | Detection plus personalised messages to the player | Good | SaaS | Closest in philosophy (detection plus graduated prevention), but proprietary |
+| Future Anthem | Behavioral AI for safer gambling and engagement | Medium | SaaS | Mixes protection and marketing; Thalweg has one goal |
+| PlayScan (Svenska Spel) | Self-assessment shown to the player (traffic light) | Good | At the operator, player-facing | Comparable to the on-device WASM use Thalweg allows |
+| ANJ algorithm | Heuristic, 23 indicators over six months | Strong, by design | Regulator side | Thalweg aligns with it (`anj()`, see [anj-criteria.md](anj-criteria.md)); per-indicator weights are not published |
+
+**Payment fraud**
+
+| Solution | Approach | Position of Thalweg |
+| --- | --- | --- |
+| Featurespace ARIC (Visa) | Adaptive behavioral analytics, online ML | Far ahead on fraud; Thalweg's fraud domain is only a genericity proof |
+| FICO Falcon, SEON, Sardine | ML, rules and data enrichment (device, email, network) | Thalweg has no enrichment and no consortium data |
+
+## Compared with game AI and direction tools
+
+Thalweg replaces none of these: it is a director layer above behavior trees or utility AI, deciding
+the group's posture and flags while they execute.
+
+| Solution | Pros | Cons | Prefer it over Thalweg when |
+| --- | --- | --- | --- |
+| **Thalweg** | Declarative, designer-editable rules; detects regime breaks over time; a reason for each decision; bit-exact determinism; same core in Bevy and Unreal | No action execution, navigation or perception; no event counting yet; packs grow without scenario tests; GPL-3 | (reference row) |
+| Hand-written director (L4D AI Director style) | Fully tailored to the game; no abstraction cost; proven in shipped games | Logic and thresholds buried in engine code; designers need a programmer; usually no explanation; rewritten per game | One specific pacing model, owned by a programmer for good |
+| Hidden difficulty score (RE4-style rank, rubber-banding) | Trivial to build; cheap at runtime; invisible to the player | Opaque, hard to tune or debug; reacts to a counter, not a regime change; can feel unfair or be exploited | A simple invisible nudge is enough |
+| Utility AI (IAUS) | Rich per-agent decisions with response curves; scales to many agents; well documented | Decides per agent, not per group or phase; curve tuning is an art; little memory of time | Choosing what each enemy does now (complements Thalweg) |
+| Behavior trees, UE StateTree, GOAP | Native engine tooling, visual editors, debuggers; the industry standard for execution | Reactive, no notion of trend or regime, no global score | Always, for execution: one level below Thalweg |
+| Fact/rule matching (Valve dynamic dialogue, Ruskin GDC 2012) | Data-driven, designer-friendly, thousands of rules, very fast | Matches current state only: no time, drift or score | Dialogue or bark selection, where history matters little |
+| AI middleware (e.g. Kythera AI) | Complete package (navigation, perception, behaviors), editor integration, support | Cost and lock-in; does not target pacing or regime detection | Navigation and agent AI matter more than group direction |
+
+The unique combination is temporal reasoning, explanation and determinism declared in data. Its costs
+are the licence, the missing counting operator and the lack of a pack test harness.
+
+## Compared with CEP and stream processing
+
+CEP engines answer "did this pattern of events happen?" at scale; Thalweg answers "how risky is this
+subject, why, and is it getting worse?", per subject and anywhere code runs. They compose rather than
+compete.
+
+| | Thalweg | Esper | Flink CEP | Siddhi | Drools Fusion | Kafka Streams / ksqlDB |
+| --- | --- | --- | --- | --- | --- | --- |
+| Runtime | Rust library; WASM and C ABI | Java (NEsper for .NET) | Java/Scala on a Flink cluster | Java library or server | Java (JVM) | Java library / SQL server |
+| Deployment | In process, anywhere (server, browser, game) | In process, single JVM | Distributed cluster | Embedded or server, K8s | Embedded in the JVM | Embedded with Kafka |
+| Rule language | `.rules` DSL, close to plain English | EPL (SQL-like), patterns, `match_recognize` | Java pattern API; SQL `MATCH_RECOGNIZE` | SiddhiQL (SQL-like) | DRL rules with temporal operators | Windowed aggregations and joins, no pattern matching |
+| Temporal operators | Yes, Allen-inspired (`becomes`, `precedes within`, `during`, absence) | Yes (followed-by, `timer:within`, `not`) | Yes (`next`, `followedBy`, `within`, quantifiers) | Yes (patterns, sequences) | Yes, the 13 Allen operators | Windows only |
+| Counting, quantifiers | Limited (no event count yet) | Yes | Yes (`times`, `oneOrMore`) | Yes | Yes (`accumulate`) | Yes (aggregations) |
+| Built-in score and explanation | **Yes**: 0..100 score, named contributions, rule provenance | No | No | No | Partial (which rule fired) | No |
+| Drift / regime detection | **Yes** (Page-Hinkley, EMA) | No | No | No | No | No |
+| Scale-out | No (one process; partitioning left to the host) | Single node (HA in commercial editions) | **Yes**, keyed parallelism | Partial | No | **Yes**, Kafka partitions |
+| Fault tolerance | No (in-memory state, no snapshot) | Commercial editions | **Yes**: checkpoints, exactly-once | Partial | Session persistence | **Yes**: changelog topics, exactly-once |
+| Event time, late data | Per-subject order required; late events dropped and counted | Configurable | **Yes**: watermarks, allowed lateness | Partial | Pseudo clock or real time | Yes: grace periods |
+| Cross-subject patterns | No (aggregate accounts as a workaround) | Yes | Within a key; joins elsewhere in Flink | Yes | Yes | Yes (joins) |
+| Determinism | **Guaranteed**, bit-exact, golden-tested | Possible with an external clock | Yes under event time and fixed input | Possible | Yes with the pseudo clock | Mostly, with event time |
+| Footprint, latency | Tiny; tens of ns per evaluation | Small; very fast on one node | Cluster overhead; latency typically in ms | Small | Moderate (JVM, rule network) | Depends on Kafka round trips |
+| Connectors | None in this repo (real ones in the studies repo) | Adapters | **Many** (Kafka, files, databases) | Many | Few | Kafka |
+| Licence | GPL-3.0 | GPL v2 plus commercial | Apache 2.0 | Apache 2.0 | Apache 2.0 | Apache 2.0 (ksqlDB: Confluent Community License) |
+
+**Pros and cons against Thalweg**
+
+| Tool | Better than Thalweg at | Worse than Thalweg at |
+| --- | --- | --- |
+| Esper | Pattern expressiveness (EPL, `match_recognize`), cross-stream joins, named windows, years in production | JVM only; no score, explanation or drift; also GPL; harder for non-programmers to read |
+| Flink CEP | Scale, fault tolerance, event time and late data, connectors, huge keyed state (RocksDB) | Heavy to operate; patterns in Java or SQL; no score, explanation or drift; cannot embed in a game or browser |
+| Siddhi | Lighter than Flink yet embeddable on the JVM; SQL-like; many connectors | Same gaps on score, explanation and drift; smaller community |
+| Drools Fusion | Closest temporal model (Allen's algebra), full rule engine (truth maintenance, conflict resolution), pseudo clock for deterministic tests | JVM; rule-network performance; DRL is hard for designers; no score fusion or drift |
+| Kafka Streams / ksqlDB | Transport, partitioning, exactly-once state, joins, interactive queries | No pattern matching or temporal operators; no decision layer |
+
+**How they fit together.** For an operator: Kafka, then Flink keyed by account (state, checkpoints,
+watermarks), with the Thalweg kernel scoring each key as a Rust service, a JNI or FFI call, or a
+sidecar. In games and browsers, Thalweg runs alone, where no JVM engine can go.
+
+**What Thalweg can borrow:**
+
+- **State snapshots and restore** (Flink checkpoints): for production restarts and for game saves.
+- **Watermarks with allowed lateness** (Flink, Kafka Streams): buffer slightly late events instead
+  of dropping them.
+- **Counting quantifiers** (Flink `times`, Esper `match_recognize`): the missing
+  `count of <event> within <span>`.
+- **A test pseudo clock** (Drools Fusion): a replayable scenario harness for packs.
+
+## Positioning and plan
+
+Thalweg is one core with two markets, and the game middleware market is where it is strongest today.
+
+- **Game direction middleware:** proven in use, with a clear differentiator and weak competition,
+  since most directors are hand-written per game.
+- **Responsible gambling detection:** technically aligned with the ANJ and validated offline, but
+  facing established vendors and lacking calibration, persistence and evidence of impact.
+
+The two reinforce each other: the game hosts harden the core faster than the gambling domain would
+alone.
+
+### Plan for the updated priorities
+
+The plan runs in three phases with a gambling track alongside; each phase ends on a gate that can be
+checked, and no dates are set yet.
+
+```mermaid
+flowchart LR
+  subgraph P1["Phase 1: Foundations"]
+    p1a["CI builds tw-ffi libraries"]
+    p1b["Licence decision"]
+    p1c["Re-measure bwin baseline"]
+  end
+  subgraph P2["Phase 2: Authoring tools"]
+    p2a["DSL count operator"]
+    p2b["Pack scenario tests"]
+    p2c["Reachability report"]
+  end
+  subgraph P3["Phase 3: Production plumbing"]
+    p3a["State snapshot and restore"]
+    p3b["Late-event buffer"]
+    p3c["Kafka streaming POC"]
+  end
+  GA{{"Gate A: hosts link CI-built libraries; new bwin baseline recorded"}}
+  GB{{"Gate B: every host pack runs its scenario tests in CI"}}
+  GC{{"Gate C: a restored replay equals the live run"}}
+  P1 --> GA --> P2 --> GB --> P3 --> GC
+  subgraph G["Gambling track, alongside the phases"]
+    g1["Calibrate weights"] ~~~ g2["Boosted challenger"] ~~~ g3["Exposure alert band"] ~~~ g4["Message impact study"]
+  end
+```
+
+**Phase 1: Foundations**
+
+- [ ] CI builds and publishes `tw-ffi` for Linux and Win64; bp-integration pulls those libraries
+  instead of vendoring by hand. Done when a fresh clone gets current libraries with no workstation
+  build.
+- [ ] Decide the licence for external adopters: keep GPL-3, dual licence, or a commercial exception.
+  Done when the decision is written in the README.
+- [ ] Re-measure the bwin baseline after the 18 fixes, in the studies repo. Done when new AUC, recall
+  and FPR sit next to the old ones, with the cause of each shift.
+
+Gate A: every host links libraries built by CI, and the new gambling baseline is recorded.
+
+**Phase 2: Authoring tools**
+
+- [ ] Add `count of <event> within <span>` to the DSL and move tw-scaphe's `sweep` into its pack.
+  Done when the domain no longer computes `sweep`.
+- [ ] Pack scenario tests: scripted input with expected flags and score bands, generalising
+  `thalweg_probe.c`. Done when each host's pack runs its scenarios in CI.
+- [ ] Threshold reachability report: replay recorded sessions and show how often each rule's
+  condition is reached. Done when an unreachable threshold shows up before play-testing.
+
+Gate B: every host's pack has scenario tests running in CI.
+
+**Phase 3: Production plumbing**
+
+- [ ] Snapshot and restore of per-subject state. Done when a run stopped, restored and resumed
+  matches an uninterrupted run bit for bit.
+- [ ] Late-event buffer with allowed lateness. Done when events within the bound are folded in and
+  later ones are still counted.
+- [ ] Streaming proof of concept: Kafka in, a Thalweg service, decisions out. Done when the bwin
+  replay through Kafka matches the in-process replay.
+
+Gate C: a restored replay equals the live run.
+
+**Gambling track, alongside**
+
+- [ ] Calibrate weights on an operator proxy label.
+- [ ] Train a gradient-boosted challenger to price the cost of explainability.
+- [ ] Give the exposure channel its own higher alert band, within the 5% FPR budget the studies
+  already use.
+- [ ] Design a study of the messages' effect on players, and a usage governance policy.
