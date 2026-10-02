@@ -140,11 +140,15 @@ impl core::fmt::Display for CompileWarning {
 /// vocabulary. Bundled rather than passed as two arguments because it is threaded through every
 /// renderer, and because these two are the same kind of thing - compile-time data whose only job is
 /// to keep an internal representation out of the one output meant to be read.
+///
+/// It also carries the context the rule fired against, so a quantified `any` can say WHICH members
+/// matched at the tick being explained (`... (matched d3.state)`), not only which it ranges over.
 #[derive(Clone, Copy)]
 struct Vocab<'a> {
     names: &'a [String],
     values: &'a [Vec<String>],
     timebase: Timebase,
+    ctx: &'a dyn EvalCtx,
 }
 
 /// WHY a rule fired, one level below the rule's `reason`: the matched operand/branch path and the
@@ -315,19 +319,21 @@ impl CompiledPack {
         }
     }
 
-    /// Rebuilds the human-facing provenance of a fired rule ON DEMAND: its id and reason (borrowed
-    /// from the pack, no allocation) and its [`Witness`] (rendered here - the one allocation, paid
-    /// only when a caller wants an explanation). `ctx` must be the context the rule fired against,
-    /// so the witness names the matched branch and tick exactly as an eager render would have.
-    /// The pack's own vocabulary, for the provenance renderers.
-    fn vocab(&self) -> Vocab<'_> {
+    /// The pack's own vocabulary, for the provenance renderers, with the context the rule fired
+    /// against (to name the members of an `any` that matched).
+    fn vocab<'a>(&'a self, ctx: &'a dyn EvalCtx) -> Vocab<'a> {
         Vocab {
             names: &self.marker_names,
             values: &self.marker_values,
             timebase: self.timebase,
+            ctx,
         }
     }
 
+    /// Rebuilds the human-facing provenance of a fired rule ON DEMAND: its id and reason (borrowed
+    /// from the pack, no allocation) and its [`Witness`] (rendered here - the one allocation, paid
+    /// only when a caller wants an explanation). `ctx` must be the context the rule fired against,
+    /// so the witness names the matched branch and tick exactly as an eager render would have.
     pub fn explain(&self, fired: &Fired, ctx: &dyn EvalCtx) -> Explanation<'_> {
         let at = ctx.window().last().map(|s| s.seconds);
         match fired.rule {
@@ -354,7 +360,7 @@ impl CompiledPack {
                     id: &r.id,
                     reason: &r.because,
                     witness: Witness {
-                        detail: explain_trigger(&r.when, ctx, self.vocab()),
+                        detail: explain_trigger(&r.when, ctx, self.vocab(ctx)),
                         at_seconds: at,
                     },
                 }
@@ -400,6 +406,7 @@ fn explain_trigger(t: &Trigger<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> Stri
 fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> String {
     match e {
         EventExpr::Becomes(s) => format!("becomes {}", render_state(s, voc)),
+        EventExpr::BecomesSelected { selector, .. } => match *selector {},
         EventExpr::Occurs { event, state } => {
             format!(
                 "{} occurs while {}",
@@ -447,10 +454,23 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> Stri
             bound_suffix(*bound, voc.timebase),
             render_state(second, voc)
         ),
-        EventExpr::Or(items) => match items.iter().position(|x| eval_event(x, ctx)) {
-            Some(i) => format!("or#{i}({})", explain_event(&items[i], ctx, voc)),
-            None => "or(no branch fired)".to_string(),
-        },
+        // Every branch that fired, not only the first: two entities of a `<kind>(any)` edge on one
+        // tick fire the rule once, and the witness names both (`or#1,2(becomes d1.state is
+        // destroyed; becomes d2.state is destroyed)`).
+        EventExpr::Or(items) => {
+            let fired: Vec<usize> = (0..items.len())
+                .filter(|&i| eval_event(&items[i], ctx))
+                .collect();
+            if fired.is_empty() {
+                return "or(no branch fired)".to_string();
+            }
+            let ids: Vec<String> = fired.iter().map(usize::to_string).collect();
+            let details: Vec<String> = fired
+                .iter()
+                .map(|&i| explain_event(&items[i], ctx, voc))
+                .collect();
+            format!("or#{}({})", ids.join(","), details.join("; "))
+        }
         EventExpr::And(items) => match items.iter().position(|x| eval_event(x, ctx)) {
             Some(i) => format!(
                 "and[completed by #{i}: {}]",
@@ -522,6 +542,43 @@ fn render_pred(p: &Predicate<Resolved>, voc: Vocab) -> String {
         Predicate::AnyHigh(idxs) => format!("any[{}]>=0.35", marker_list(voc.names, idxs)),
         Predicate::AllHigh(idxs) => format!("all[{}]>=0.35", marker_list(voc.names, idxs)),
         Predicate::NoneHigh(idxs) => format!("none[{}]<0.35", marker_list(voc.names, idxs)),
+        Predicate::Quantified {
+            quant,
+            members,
+            test,
+        } => {
+            let q = match quant {
+                Quantifier::Any => "any",
+                Quantifier::All => "all",
+                Quantifier::None => "none",
+            };
+            let test_text = match test {
+                Test::Cmp(cmp) => render_cmp(*cmp),
+                Test::Is(code) => format!(
+                    " is {}",
+                    members
+                        .first()
+                        .map_or(format!("#{code}"), |&m| value_label(voc.values, m, *code))
+                ),
+            };
+            let base = format!("{q}[{}]{test_text}", marker_list(voc.names, members));
+            // For `any`, name the members that hold at the tick explained: the entity that matched.
+            // (`all` holds for every member and `none` for no member, so the list says it all.)
+            if *quant != Quantifier::Any {
+                return base;
+            }
+            let matched: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&i| test_holds(test, voc.ctx.marker(i)))
+                .collect();
+            if matched.is_empty() {
+                base
+            } else {
+                format!("{base} (matched {})", marker_list(voc.names, &matched))
+            }
+        }
+        Predicate::Select { selector, .. } => match *selector {},
         Predicate::DriftRising => "drift-rising".to_string(),
         Predicate::AbovePopQuantile { marker, q } => {
             format!("{}>quantile{q}", marker_label(voc.names, *marker))
@@ -696,6 +753,7 @@ impl<'a> Timeline<'a> {
     fn fires(&self, e: &EventExpr<Resolved>, t: usize) -> bool {
         match e {
             EventExpr::Becomes(state) => eval_becomes(state, self, t),
+            EventExpr::BecomesSelected { selector, .. } => match *selector {},
             EventExpr::Occurs { event, state } => eval_occurs(event, state, self, t),
             EventExpr::OccursState {
                 first,
@@ -939,6 +997,15 @@ fn eval_and(items: &[EventExpr<Resolved>], tl: &Timeline, now: usize) -> bool {
     all_fired_by(now) && (now == 0 || !all_fired_by(now - 1))
 }
 
+/// One member's value under a quantified test: the magnitude comparison of [`Predicate::Marker`]
+/// or the exact code equality of [`Predicate::Is`].
+fn test_holds(test: &Test<Resolved>, value: f64) -> bool {
+    match test {
+        Test::Cmp(cmp) => value >= cmp.threshold(),
+        Test::Is(code) => value == *code as f64,
+    }
+}
+
 fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
     match p {
         Predicate::Marker { marker, cmp } => ctx.marker(*marker) >= cmp.threshold(),
@@ -951,6 +1018,20 @@ fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
         // Defined as the negation of `AnyHigh`, not as "every marker is below 0.35": a NaN marker
         // is not high (NaN >= 0.35 is false), so it must not make `none of` false either.
         Predicate::NoneHigh(idxs) => !idxs.iter().any(|&i| ctx.marker(i) >= 0.35),
+        Predicate::Quantified {
+            quant,
+            members,
+            test,
+        } => {
+            let pass = |&i: &usize| test_holds(test, ctx.marker(i));
+            match quant {
+                Quantifier::Any => members.iter().any(pass),
+                Quantifier::All => !members.is_empty() && members.iter().all(pass),
+                // The negation of `Any`, as `NoneHigh` is of `AnyHigh`.
+                Quantifier::None => !members.iter().any(pass),
+            }
+        }
+        Predicate::Select { selector, .. } => match *selector {},
         Predicate::DriftRising => ctx.drift_rising(),
         Predicate::AbovePopQuantile { marker, q } => {
             ctx.marker(*marker) > ctx.quantile(*marker, *q)
