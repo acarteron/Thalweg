@@ -162,6 +162,6 @@ Where it stands:
    evaluation in `tw-markers` before smoothing of the computed marker, non-finite policy.
 3. Windowed sum: per-subject history bounded by duration, tests on irregular cadences.
 4. Provenance of computed markers in the rendered explanation.
-5. C ABI (next minor): smoke test with a computed marker; template and `watch.domain` updated
+5. C ABI (next tw-ffi minor): smoke test with a computed marker; template and `watch.domain` updated
    (`sweep` becomes `sum of ping over 20 seconds`), and tw-scaphe drops its `Sweep`.
 6. ~~Time-based smoothing~~ and ~~edge bonuses over a duration~~: done (tw-ffi 0.6.0).

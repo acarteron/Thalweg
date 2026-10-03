@@ -411,7 +411,7 @@ The tests are in `crates/tw-core/tests/entity_selectors.rs` (`a_filter_correlate
   hosts that build domains in code).
 - `tw_config_slot_index(cfg, "d3.state")` and `tw_config_value_code(cfg, slot, "engaged")`
   resolve names once at load; the host then pushes codes in the value array like any other value.
-- Header, smoke test and ABI version follow the usual rules (a minor bump in 0.x).
+- Header, smoke test and tw-ffi version follow the usual rules (a minor bump in 0.x).
 
 As built (step 4, tw-ffi 0.4.0):
 

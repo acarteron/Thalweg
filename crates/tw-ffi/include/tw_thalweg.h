@@ -119,7 +119,9 @@ TW_STATIC_ASSERT(offsetof(TwVerdict, flags) == 40, "TwVerdict.flags a bouge");
  */
 double tw_selftest(uint32_t ticks);
 
-/* Version of this ABI (static C string, never freed). Log it at startup. */
+/* Version of this ABI, which is the tw-ffi crate version ("0.6.0"): one number for both, bumped
+ * (minor, in 0.x) whenever the C surface or the .domain / .rules it accepts grows. Static C string,
+ * never freed. Log it at startup. */
 const char *tw_version(void);
 
 /* The core's score-to-level banding, for a host that fuses a score of its own. */
