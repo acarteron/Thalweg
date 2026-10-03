@@ -641,7 +641,8 @@ pub unsafe extern "C" fn tw_engine_create(
         let value_counts = (0..marker_count).map(|i| config.value_count(i)).collect();
         match MarkerDomain::new(config, src) {
             Ok(domain) => {
-                let units_per_second = domain.timebase().units_per_second() as f64;
+                // -1 for an axis that is not time (`timebase units`): no second to convert to.
+                let units_per_second = domain.timebase().units_per_second().map_or(-1.0, f64::from);
                 Box::into_raw(Box::new(TwEngine {
                     engine: Engine::new(domain),
                     marker_count,
@@ -1054,6 +1055,7 @@ unsafe fn clear_cstr(buf: *mut c_char, cap: usize) {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use tw_core::dsl::AxisLength;
 
     thread_local! {
         /// Makes the next `tw_engine_ingest` on this thread panic AFTER the core has updated the
@@ -1350,6 +1352,14 @@ mod tests {
             let ms = c"timebase milliseconds\nrule r:\n  when a high\n  then add 1 points\n  because \"x\"\n";
             let engine = tw_engine_create(cfg, ms.as_ptr(), std::ptr::null_mut(), 0);
             assert_eq!(tw_engine_units_per_second(engine), 1000.0);
+            tw_engine_destroy(engine);
+
+            // An axis that is not time has no second to convert to: -1, apart from the 0 of a
+            // null handle.
+            let units =
+                c"timebase units\nrule r:\n  when a high\n  then add 1 points\n  because \"x\"\n";
+            let engine = tw_engine_create(cfg, units.as_ptr(), std::ptr::null_mut(), 0);
+            assert_eq!(tw_engine_units_per_second(engine), -1.0);
             tw_engine_destroy(engine);
             tw_config_free(cfg);
 
@@ -1917,11 +1927,17 @@ rule wing_lost:
             let inner = &(*cfg).inner;
             assert_eq!(
                 inner.markers[0].smoothing,
-                Smoothing::HalfLife { seconds: 2.0 }
+                Smoothing::HalfLife {
+                    half_life: AxisLength::Seconds(2.0)
+                }
             );
             assert_eq!(
                 (inner.window_span, inner.window_cap, inner.score_half_life),
-                (Some(30.0), tw_markers::SPAN_TICK_CAP, Some(0.5))
+                (
+                    Some(AxisLength::Seconds(30.0)),
+                    tw_markers::SPAN_TICK_CAP,
+                    Some(AxisLength::Seconds(0.5))
+                )
             );
             tw_config_set_window(cfg, 40);
             assert!(tw_config_set_score_alpha(cfg, 0.3));

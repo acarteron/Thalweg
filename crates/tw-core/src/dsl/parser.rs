@@ -57,12 +57,14 @@ struct Parser {
 
 /// A human time unit an author may write a duration in. Parser-only: it is lowered to axis units
 /// as it is read, so nothing downstream ever sees it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum TimeUnit {
     Millisecond,
     Second,
     Minute,
     Hour,
+    /// One unit of a `timebase units` axis: not time, so it has no ratio to seconds.
+    Unit,
 }
 
 impl TimeUnit {
@@ -73,6 +75,7 @@ impl TimeUnit {
             TimeUnit::Second => (1, 1),
             TimeUnit::Minute => (60, 1),
             TimeUnit::Hour => (3600, 1),
+            TimeUnit::Unit => (1, 1),
         }
     }
 
@@ -82,6 +85,7 @@ impl TimeUnit {
             TimeUnit::Second => "seconds",
             TimeUnit::Minute => "minutes",
             TimeUnit::Hour => "hours",
+            TimeUnit::Unit => "units",
         }
     }
 }
@@ -316,12 +320,18 @@ impl Parser {
             Some(Tok::Word(w)) => match w.as_str() {
                 "second" | "seconds" => Ok(Timebase::Seconds),
                 "millisecond" | "milliseconds" => Ok(Timebase::Milliseconds),
+                "unit" | "units" => Ok(Timebase::Units),
                 other => Self::err_at(
                     line,
-                    format!("unknown timebase unit '{other}' (expected seconds / milliseconds)"),
+                    format!(
+                        "unknown timebase unit '{other}' (expected seconds / milliseconds / units)"
+                    ),
                 ),
             },
-            _ => Self::err_at(line, "expected a timebase unit (seconds / milliseconds)"),
+            _ => Self::err_at(
+                line,
+                "expected a timebase unit (seconds / milliseconds / units)",
+            ),
         }
     }
 
@@ -331,10 +341,30 @@ impl Parser {
     /// `timebase milliseconds` is `500`; a result that is not a whole number of axis units (`0.5
     /// seconds` under the default timebase, `500 milliseconds` under seconds), negative, or too
     /// large for the axis is refused rather than truncated or saturated.
+    ///
+    /// On a `timebase units` axis only `units` is accepted, and kept as written; on a time axis
+    /// `units` is refused. Mixing them would give a bound a meaning nobody wrote.
     fn to_units(&self, n: f64, unit: TimeUnit) -> Result<u32, ParseError> {
-        let (per, div) = unit.seconds_ratio();
-        let units =
-            n * f64::from(self.timebase.units_per_second()) * f64::from(per) / f64::from(div);
+        let units = match (self.timebase.units_per_second(), unit == TimeUnit::Unit) {
+            (None, true) => n,
+            (Some(ups), false) => {
+                let (per, div) = unit.seconds_ratio();
+                n * f64::from(ups) * f64::from(per) / f64::from(div)
+            }
+            (None, false) => {
+                return self.err(format!(
+                    "this pack's timebase is `units`, which is not time: write {n} {} as a \
+                     number of units",
+                    unit.plural()
+                ));
+            }
+            (Some(_), true) => {
+                return self.err(format!(
+                    "{n} units: `units` needs `timebase units` at the top of the pack (this axis \
+                     is time, write seconds / milliseconds / minutes / hours)"
+                ));
+            }
+        };
         let whole = units.round();
         // The authored value is a decimal the lexer read into an f64, so `1.1 seconds` scales to
         // 1100.0000000000002: tolerate that representation noise, never a real fraction.
@@ -371,6 +401,7 @@ impl Parser {
             "second" | "seconds" => Some(TimeUnit::Second),
             "minute" | "minutes" => Some(TimeUnit::Minute),
             "hour" | "hours" => Some(TimeUnit::Hour),
+            "unit" | "units" => Some(TimeUnit::Unit),
             _ => None,
         }
     }
@@ -1035,7 +1066,10 @@ impl Parser {
                 Some(unit) => self.to_units(n, unit),
                 None => self.err(format!("unknown duration unit '{w}'")),
             },
-            _ => self.err("expected a duration unit (milliseconds / seconds / minutes / hours)"),
+            _ => self.err(
+                "expected a duration unit (milliseconds / seconds / minutes / hours, or units \
+                 under `timebase units`)",
+            ),
         }
     }
 
@@ -1637,6 +1671,38 @@ mod tests {
         format!(
             "rule r:\n  when a high over the last {span}\n  then add 1 points\n  because \"x\"\n"
         )
+    }
+
+    /// An axis that is not time: lengths are written in units and kept as written, a real unit is
+    /// refused there, and `units` is refused on a time axis. A pack cannot mix the two in silence.
+    #[test]
+    fn a_units_axis_takes_units_only() {
+        let units = |body: &str| format!("timebase units\n{body}");
+        assert_eq!(
+            precedes_bound(&units(&precedes_within("3 units"))),
+            Some(Bound::Within(3))
+        );
+        assert_eq!(
+            window_span(&units(&over_the_last("10 units"))),
+            Span::Units(10)
+        );
+        assert_eq!(
+            precedes_bound(&units(&precedes_within("1 unit"))),
+            Some(Bound::Within(1))
+        );
+        let err = parse(&units(&precedes_within("3 seconds"))).unwrap_err();
+        assert!(err.msg.contains("not time"), "{}", err.msg);
+        let err = parse(&precedes_within("3 units")).unwrap_err();
+        assert!(err.msg.contains("needs `timebase units`"), "{}", err.msg);
+        // Counts of events stay what they are on every axis.
+        assert_eq!(
+            window_span(&units(&over_the_last("5 events"))),
+            Span::Events(5)
+        );
+        assert_eq!(
+            parse(&units(&over_the_last("1 unit"))).unwrap().timebase,
+            Timebase::Units
+        );
     }
 
     /// The example docs/rules-dsl.md gives for `timebase` must itself compile.
