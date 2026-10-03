@@ -28,7 +28,7 @@ The design rests on seven principles; the game hosts confirm four more in practi
 
 | Principle | In practice |
 | --- | --- |
-| One pure core, many domains | `tw-core` knows only a timestamped stream per subject. A domain implements `Domain` (state, `ingest`, `flush`) and composes Page-Hinkley, EMA, `RulePack` and level bands. |
+| One pure core, many domains | `tw-core` knows only a timestamped stream per subject. A domain implements `Domain` (state, `ingest`, `flush`) and composes Page-Hinkley, EMA, `RulePack` and level bands. The languages (`.domain`, `.rules`) live apart, in `tw-lang`, which the core does not depend on. |
 | Hybrid method | Explainable rules catch the acute (rapid losses, repeated deposits, chasing); Page-Hinkley catches slow escalation no daily threshold sees. |
 | Justifiable score | The 0..100 score is a weighted base plus a capped rule bonus, EMA-smoothed and banded; every contribution is named. |
 | Determinism | Same input, same output, bit for bit, guarded by golden tests. The backtest is the same engine replayed. |

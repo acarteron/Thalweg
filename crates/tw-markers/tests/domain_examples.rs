@@ -7,7 +7,7 @@
 mod template;
 
 use template::{Host, Tick};
-use tw_core::dsl::compile_with_domain;
+use tw_lang::compile_with_domain;
 
 const WATCH_DOMAIN: &str = include_str!("../../../examples/domains/watch.domain");
 const WATCH_RULES: &str = include_str!("../../../examples/domains/watch.rules");

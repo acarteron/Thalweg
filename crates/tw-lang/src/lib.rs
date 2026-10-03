@@ -1,3 +1,16 @@
+//! tw-lang: the Thalweg languages, apart from the core. Pure, deterministic, no I/O, no
+//! dependency.
+//!
+//! Two texts, one lexer, and a deliberate split of expressivity:
+//! - `.domain` ([`domain_spec`]) says WHAT EXISTS in a subject: kinds, entities, markers, how each
+//!   is maintained. It holds no threshold and no decision.
+//! - `.rules` (the rest of this crate) says WHAT TO DECIDE: it combines markers, it never
+//!   computes them.
+//!
+//! `tw-core` knows neither: it routes a timestamped stream per subject and owns the numeric
+//! primitives. A domain that wants declared rules depends on this crate (`tw-gambling`,
+//! `tw-fraud`, the generic `tw-markers`).
+//!
 //! The rules DSL (the "Maloya" lineage): a small declarative front end for the COMBINATION
 //! layer. It does not compute over time and it is not a second engine - it references the
 //! per-tick MARKERS a domain's indicators already produce, combines them with booleans, windows
@@ -10,7 +23,7 @@
 //! Pipeline: [`parse`] (text -> [`ast::Program<ast::Parsed>`]) -> [`resolve`](fn@resolve)
 //! (bind names to indices against an [`resolve::IndicatorRegistry`]) -> [`eval::compile`]
 //! ([`eval::CompiledPack`]) -> [`eval::CompiledPack::evaluate`] over an [`eval::EvalCtx`]. No
-//! external crate; std-only, so it ships in WASM with the rest of the core and a rule can be
+//! external crate; std-only, so it ships in WASM and a rule can be
 //! parsed/evaluated in the browser.
 //!
 //! See `docs/rules-dsl.md` for the grammar and the design rationale, and `rules/*.rules` for the

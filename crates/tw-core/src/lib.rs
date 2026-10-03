@@ -6,14 +6,14 @@
 //! drift, [`Ema`] smoothing, [`RulePack`] thresholding, score-to-level banding).
 //!
 //! It does not know about days, indicators, or accumulators: those are a domain's
-//! concern. A domain decides how to fold a timestamped stream into whatever state it
+//! concern. Nor does it know a language: the `.domain` and `.rules` languages live in the
+//! `tw-lang` crate, which a domain uses when it wants declared rules. A domain decides how to fold a timestamped stream into whatever state it
 //! wants and when to emit an assessment. See the `tw-gambling` crate for the reference
 //! implementation.
 
 pub mod config;
 pub mod domain;
 pub mod drift;
-pub mod dsl;
 pub mod ema;
 pub mod engine;
 pub mod fusion;

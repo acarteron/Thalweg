@@ -10,8 +10,8 @@ use crate::features::TxRecord;
 use crate::indicators::{self, Indicator};
 use crate::{messages, rules};
 use std::collections::VecDeque;
-use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
 use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
+use tw_lang::{CompiledPack, EvalCtx, Snapshot};
 
 const WINDOW_CAP: usize = 50;
 
@@ -137,11 +137,8 @@ impl Fraud {
 
     /// Compiles DSL source against the fraud indicator registry and builds a DSL-driven domain.
     /// This is the runtime rule-loading entry point: hand it rule text read at runtime.
-    pub fn from_dsl_str(
-        cfg: FraudConfig,
-        src: &str,
-    ) -> Result<Self, tw_core::dsl::CompileDslError> {
-        let pack = tw_core::dsl::compile_str(src, &rules::FraudRegistry)?;
+    pub fn from_dsl_str(cfg: FraudConfig, src: &str) -> Result<Self, tw_lang::CompileDslError> {
+        let pack = tw_lang::compile_str(src, &rules::FraudRegistry)?;
         Ok(Self::from_dsl(cfg, pack))
     }
 
