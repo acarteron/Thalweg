@@ -536,6 +536,19 @@ never truncates in silence.
   go, none worth naming in a rule) is described by aggregate subject markers: how many, how
   spread out, how close the nearest is. Entities are for members a rule names or selects (the
   leader, a wing, the scouts).
+- **Reuse the slot of a lost member.** Members die and others arrive, so a table sized for the
+  members alive at once fills up with `lost` slots over a long session. Once a member's `lost`
+  state has been pushed (the pack's `becomes ... is lost` has fired), its slot can go to the next
+  newcomer, which the rules read as a fresh `patrolling` member. Reusing a slot is not a loss and
+  not an arrival of anything the rules test, so the pack needs no rule for it; the host's test
+  checks that reclaiming a slot raises no `lost` edge.
+
+What the reporting host did (2026-10-03): all its reinforcements, scheduled waves and squads the
+director calls, land in ONE patrol, and a lost vessel kept its slot, so from the fourth arrival the
+director saw nothing, silently. It now declares five vessels instead of three (its theme's patrols
+have one or two), reuses the slot of a vessel whose loss has been pushed, and logs an overflow once
+per patrol. Its reinforcements were already their own subject (one account after the theme's
+patrols); one subject per squad would need dynamic patrols on the host side and is deferred.
 
 ## Non-goals
 
