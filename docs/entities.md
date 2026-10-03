@@ -35,7 +35,7 @@ port had flattened it into an anonymous vector of markers.
 
 1. **Static entities only.** The entity table is fixed when the pack compiles. Dynamic membership
    (entities appearing at runtime) is a non-goal; a host with a known maximum declares that many
-   entities.
+   entities. See "When the group is larger than the table" below.
 2. **The domain belongs to the Thalweg user.** Thalweg does not ship domain content; it ships the
    **format**, its **parser**, and a **template** to start from.
 3. **No new dependency in `tw-core`.** The domain declaration is a `.domain` text read by the same
@@ -458,7 +458,7 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
 |---|---|
 | The `.domain` grammar, its parser and its compile-time checks | Their domain: kinds, entities, markers |
 | `examples/domains/template.domain`, annotated | The `.rules` pack compiled against it |
-| A native Rust template: `crates/tw-ffi/examples/domain_template.rs` | How the game or service turns observations into values |
+| A native Rust template: `crates/tw-markers/examples/domain_template.rs` | How the game or service turns observations into values |
 | `tw_config_from_domain` for C and C++ hosts | Their facts and derivations (a game host's derivation verbs stay host side) |
 | Host metadata kept verbatim (`with`, `host`) and its C reads | What the metadata means: the core never reads it |
 
@@ -474,14 +474,16 @@ As built (step 5):
   comments, and a pack using every selector form (any, all, none, by name, by attribute, `becomes`
   on any and all, `becomes (... any ...)`, groups from selectors, categorical `is`, and since
   2026-10-03 a `where` filter), one commented rule each.
-- The native Rust template, [crates/tw-ffi/examples/domain_template.rs](../crates/tw-ffi/examples/domain_template.rs)
-  (`cargo run -p tw-ffi --example domain_template`): it embeds the pair with `include_str!`,
+- The native Rust template, [crates/tw-markers/examples/domain_template.rs](../crates/tw-markers/examples/domain_template.rs)
+  (`cargo run -p tw-markers --example domain_template`): it embeds the pair with `include_str!`,
   builds `Config::from_domain` and `MarkerDomain`, resolves slot and value names once, pushes a
-  ten-tick scenario and prints each verdict with its explanation. It lives in `tw-ffi` because the
-  generic marker-driven domain is there (the crate is also an `rlib`): a Rust host needs no
-  `Domain` impl of its own, and runs the same engine a C host reaches through
-  `tw_config_from_domain`. A second, minimal `Domain` in `tw-core/examples` would have duplicated
-  the smoothing, windowing and fusion, and could drift from the ABI.
+  ten-tick scenario and prints each verdict with its explanation. A Rust host needs no `Domain`
+  impl of its own, and runs the same engine a C host reaches through `tw_config_from_domain`.
+- The generic domain itself lives in its own crate, `tw-markers`, next to `tw-gambling` and
+  `tw-fraud`: it is a domain, so it stays out of `tw-core`, and a Rust host depends on it without
+  pulling in the C ABI. It first lived in `tw-ffi`; a Rust game host's integration showed it
+  depending on the C layer only for this domain, so it moved. `tw-ffi` re-exports it as
+  `tw_ffi::domain`, so existing imports keep working.
 - [examples/domains/watch.domain](../examples/domains/watch.domain) and
   [watch.rules](../examples/domains/watch.rules): tw-scaphe's patrol domain (a hand-written
   registry and `Domain` in Rust) converted. The vessels become entities of a kind `vessel` with a
@@ -489,13 +491,34 @@ As built (step 5):
   becomes the edge `becomes vessel(any) state is lost`, the constants become clauses, and `sweep`
   (a count of pings over twenty seconds) stays a subject marker the host computes and pushes,
   since counts stay out of rules.
-- `crates/tw-ffi/tests/domain_examples.rs` compiles both pairs and replays the template scenario
+- `crates/tw-markers/tests/domain_examples.rs` compiles both pairs and replays the template scenario
   and a patrol scenario with asserted flags, so neither can rot.
+
+## When the group is larger than the table
+
+Reported by a game host on 2026-10-03: its patrol domain declares three vessels, so a larger
+reinforcement patrol is only partly visible to the director, and nothing says so. Static entities
+are a decision (see "Decisions"), so the table will not grow at runtime; what matters is that a host
+never truncates in silence.
+
+- **Declare a margin.** Declare a few more entities than the usual group, and push the unused ones
+  in a resting value that rules ignore (an `absent` state). A slot costs one value per tick.
+- **Report the overflow.** When a group has more members than declared entities, the host logs it
+  (once per group, not every tick), and its tests cover the case. Thalweg cannot see members the
+  host does not push, so this check can only live on the host side.
+- **Or make it another subject.** A reinforcement that acts as its own group can be its own subject,
+  with its own entities and verdict.
+- **Many anonymous members are not entities.** A school of fish (dozens of members that come and
+  go, none worth naming in a rule) is described by aggregate subject markers: how many, how
+  spread out, how close the nearest is. Entities are for members a rule names or selects (the
+  leader, a wing, the scouts).
 
 ## Non-goals
 
 - Dynamic entities (runtime membership), cross-subject joins and windowed counts in rules. These
   stay out for the reasons in [rules-dsl.md](rules-dsl.md) (non-goals) and [analysis.md](analysis.md).
+  Counts and arithmetic can be computed in the domain instead: see
+  [computed-markers.md](computed-markers.md).
 
 ## Work items, in order
 

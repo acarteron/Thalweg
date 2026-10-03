@@ -1,6 +1,6 @@
 //! The shipped `.domain` examples cannot rot: the template pair and the watch conversion
 //! (`examples/domains/`) compile, and scripted scenarios replay with the flags they promise. The
-//! template scenario is the one `cargo run -p tw-ffi --example domain_template` prints.
+//! template scenario is the one `cargo run -p tw-markers --example domain_template` prints.
 
 #[allow(dead_code)]
 #[path = "../examples/domain_template.rs"]
@@ -13,7 +13,7 @@ const WATCH_DOMAIN: &str = include_str!("../../../examples/domains/watch.domain"
 const WATCH_RULES: &str = include_str!("../../../examples/domains/watch.rules");
 
 /// The ticks (1-based) on which `flag` was raised.
-fn ticks_of(verdicts: &[tw_ffi::domain::Verdict], flag: &str) -> Vec<usize> {
+fn ticks_of(verdicts: &[tw_markers::Verdict], flag: &str) -> Vec<usize> {
     verdicts
         .iter()
         .enumerate()
@@ -46,9 +46,7 @@ fn the_template_pair_compiles_with_every_selector_form() {
         spec.host_meta("cached-flags").map(|v| v.items().len()),
         Some(3)
     );
-    let drift = tw_ffi::domain::Config::from_domain(spec.clone())
-        .drift
-        .unwrap();
+    let drift = tw_markers::Config::from_domain(spec.clone()).drift.unwrap();
     assert!(drift.restart_on_signal);
     assert_eq!(pack.compiled.len() + pack.simple.len(), 11);
 }

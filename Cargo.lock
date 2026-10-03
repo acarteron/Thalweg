@@ -531,6 +531,7 @@ name = "tw-ffi"
 version = "0.5.0"
 dependencies = [
  "tw-core",
+ "tw-markers",
 ]
 
 [[package]]
@@ -547,6 +548,13 @@ version = "0.1.0"
 dependencies = [
  "tw-core",
  "tw-eval",
+]
+
+[[package]]
+name = "tw-markers"
+version = "0.1.0"
+dependencies = [
+ "tw-core",
 ]
 
 [[package]]

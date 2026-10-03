@@ -1,13 +1,12 @@
 //! The native Rust template: a domain declared in a `.domain` text, a `.rules` pack compiled
 //! against it, and a host loop that pushes values by NAME.
 //!
-//! Run it with `cargo run -p tw-ffi --example domain_template`.
+//! Run it with `cargo run -p tw-markers --example domain_template`.
 //!
-//! It lives in `tw-ffi` because that crate holds the generic marker-driven domain
-//! ([`MarkerDomain`]): the same engine a C or C++ host reaches through `tw_config_from_domain`,
-//! here used directly from Rust (the crate is also an `rlib`). A Rust host needs no `Domain` impl
-//! of its own: `Config::from_domain` turns the declaration into the markers, their smoothing,
-//! weights and drift, the window and the score smoothing.
+//! It uses the generic marker-driven domain ([`MarkerDomain`]) directly: the same engine a C or
+//! C++ host reaches through `tw-ffi`'s `tw_config_from_domain`, without the C ABI. A Rust host
+//! needs no `Domain` impl of its own: `Config::from_domain` turns the declaration into the markers,
+//! their smoothing, weights and drift, the window and the score smoothing.
 //!
 //! What the host does, and what this file shows:
 //! 1. load the two texts (here embedded with `include_str!`; a host may read them from disk to
@@ -22,7 +21,7 @@
 
 use tw_core::Engine;
 use tw_core::dsl::parse_domain;
-use tw_ffi::domain::{Config, MarkerDomain, Sample, Verdict};
+use tw_markers::{Config, MarkerDomain, Sample, Verdict};
 
 /// The declaration and the pack, as a user would copy them.
 pub const DOMAIN: &str = include_str!("../../../examples/domains/template.domain");
