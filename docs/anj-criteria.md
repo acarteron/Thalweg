@@ -3,7 +3,8 @@
 Reference for the French regulator's at-risk-player detection algorithm, and how thalweg's
 `anj()` profile aligns with it. This is the basis for the regulator-alignment profile
 ([GamblingConfig::anj()](../crates/tw-gambling/src/domain.rs)); the as-built indicator/rule
-detail for both profiles lives in [use-cases.md](use-cases.md).
+detail for both profiles, with the validation figures, lives in the private studies repo, not here
+(this repo ships mechanism, not numbers).
 
 Acronyms used here (and across the docs) are defined in the [glossary](glossary.md).
 
@@ -78,8 +79,8 @@ label, so feeding them as inputs would leak the label. Likewise the bwin betting
 effect is that the ANJ financial-led profile is **hamstrung on bwin** (it leans on absent
 signals) and underperforms the behavioural profile; calibration from the ANJ seed pulls financial
 weight back toward ~0.40. The `anj()` profile is kept for **regulator alignment** and for data
-sources that DO carry deposit movements and a moderation stream. See
-[use-cases.md](use-cases.md#weighting-profiles-and-calibration) for the numbers.
+sources that DO carry deposit movements and a moderation stream. The numbers are in the private
+studies repo.
 
 ## How thalweg's stance compares
 

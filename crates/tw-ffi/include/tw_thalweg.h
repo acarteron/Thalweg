@@ -339,6 +339,8 @@ bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double la
  * A `window <duration>` in the .domain text IS checked: tw_engine_create refuses a pack whose
  * longest `over the last <duration>` or `for <duration>` exceeds it (tw-ffi 0.7.0). Default 64,
  * or the `window` of the .domain text (this call overrides it, a `window <duration>` included).
+ * A `ticks` of 0 is ignored: the previous setting stays, since a window that holds nothing would
+ * make every temporal rule false forever.
  */
 void tw_config_set_window(TwConfig *cfg, uint32_t ticks);
 
@@ -382,9 +384,10 @@ void tw_engine_destroy(TwEngine *handle);
  * of them". `values` may be NULL only when `count` is 0, which is only valid for a config that
  * declared no marker.
  *
- * `subject` is any string: one per patrol, per player, per account. The core keeps a separate
- * series and separate state for each, which is what lets one subject escalate while another stays
- * calm.
+ * `subject` is any UTF-8 string: one per patrol, per player, per account. The core keeps a
+ * separate series and separate state for each, which is what lets one subject escalate while
+ * another stays calm. A name that is not valid UTF-8 (an ANSI code-page string on Windows, say)
+ * is REFUSED (false, nothing changes), on every call that takes a subject.
  *
  * `ts` MATTERS. The temporal operators' bounds live on this axis, so a host that always passes 0
  * will find that `precedes within N seconds` never matches. Stamps must not decrease for one
@@ -443,7 +446,12 @@ bool tw_engine_has_flag(const TwEngine *handle, const char *subject, const char 
 bool tw_engine_directive(const TwEngine *handle, const char *subject, const char *name,
                          double *out);
 
-/* The maintained (post-smoothing) value of marker `index`: what the detector thinks it is now. */
+/*
+ * The maintained (post-smoothing) value of marker `index`: what the detector thinks it is now.
+ * Returns 0.0 for an unknown subject or an index outside the declared markers, which a real
+ * value of 0 cannot be told from: check the subject exists (tw_engine_ingest returned true for
+ * it) and the index against tw_config_slot_count before reading, if the difference matters.
+ */
 double tw_engine_marker(const TwEngine *handle, const char *subject, int32_t index);
 
 /*

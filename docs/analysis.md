@@ -1,6 +1,7 @@
 # Thalweg: analysis and comparison
 
-As of 2026-10-03, against commit `d057ac2` plus the uncommitted integration notes of that day.
+As of 2026-10-03, against commit `ad4200d` (the revert of #48) and the fixes of the review that
+followed it the same day.
 Competitor descriptions come from general knowledge, not from vendor pages checked on this date.
 Figures about the hosts (pack sizes, vendored versions, the Unreal migration) come from their
 integration reports and cannot be checked from this repository; they are dated where they appear.
@@ -115,7 +116,17 @@ What a reader can check in this repository, as of 2026-10-03.
   at the horizon, and a pack whose longest rule window or hold exceeds the span is refused when
   the pair compiles. The version moved to 0.7.0 with it, which also covers `for` (#38) and
   `timebase units` (#39), shipped without a bump although #39 changed a C return value.
-- **Docs brought in step on this date.** [improvements.md](improvements.md) keeps only E1 open;
+- **Second review of the same day, over the whole tree** (after the revert of #48). Two
+  evaluator bugs fixed: `overlapping` accepted a state that started on the tick after the other
+  ended, and a bound on the event form of `occurs ... while` was parsed and dropped. The Rust
+  path of `tw-markers` now refuses what the C ABI already refused (out-of-order stamps, a short
+  value array, an invalid configuration), so the Bevy hosts get the same guards. The core closes
+  the NaN paths a Rust caller could reach (a factor product, a NaN rule bonus, an unvalidated
+  window span). Both domains' assessments now carry the steps from the contributions to the score
+  (`base`, `bonus`, `smoothed`, `factor`), and a late intervention label is kept rather than
+  dropped. One finding is recorded, not fixed: `first_flag_day` can be a padded day
+  ([improvements.md](improvements.md), G1).
+- **Docs brought in step on this date.** [improvements.md](improvements.md) keeps E1 and G1 open;
   the README states the licence and the game hosts; the glossary defines the core's terms and
   links only to files that exist; `examples/domains/watch.domain` declares the five vessels its
   host now runs (its per-tick constants are kept on purpose, so the conversion reads against its
