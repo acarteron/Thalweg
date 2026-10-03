@@ -313,11 +313,13 @@ when p1 flies intact while the empty slot p2 reads damaged. The filter reads bot
 entity.
 
 **Grammar.** `<kind>(<pick> where <filter>) [<marker>] <test>`, `<pick>` any of the picks above.
-The filter is `<marker> is <value>` or `<marker> high | strong | above N` on a marker of the kind,
-combined with `not`, `and`, `or` and parentheses. That is the whole of it, on purpose: the filter
-is one entity's test on one tick, so windows, groups, selectors and events have no meaning inside
-it, while the boolean connectives cost nothing (they expand per entity like a single test) and
-cover the cases hosts have (`state is flying or state is docked`, `not state is destroyed`).
+The filter is `<marker> is <value>` or `<marker> high | strong | above N | below N` on a marker of
+the kind, combined with `not`, `and`, `or` and parentheses. That is the whole of it, on purpose:
+the filter is one entity's test on one tick, so windows, groups, selectors and events have no
+meaning inside it, while the boolean connectives cost nothing (they expand per entity like a single
+test) and cover the cases hosts have (`state is flying or state is docked`, `not state is
+destroyed`). `below N` is a strict `<`, read per entity as the test or in the filter:
+`pilot(any where state is flying) hull below 0.35` is "some flying pilot has hull < 0.35".
 
 **How it compiles** (no engine change), with `F_i` the filter on entity `i`'s slots and `T_i` the
 test on its slot, entities in slot order:

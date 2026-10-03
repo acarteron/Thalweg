@@ -538,7 +538,7 @@ impl Parser {
         self.nested(Self::filter_atom)
     }
 
-    /// `( <filter> )` or `<marker> is <value> | high | strong | above N`.
+    /// `( <filter> )` or `<marker> is <value> | high | strong | above N | below N`.
     fn filter_atom(&mut self) -> Result<Filter, ParseError> {
         if self.peek() == Some(&Tok::LParen) {
             self.pos += 1;
@@ -549,7 +549,7 @@ impl Parser {
         if self.peek_word().is_none() {
             return self.err(format!(
                 "expected a filter after 'where' (<marker> is <value> / <marker> high / strong / \
-                 above N), found {}",
+                 above N / below N), found {}",
                 self.describe()
             ));
         }
@@ -572,9 +572,11 @@ impl Parser {
                 ));
             }
             Test::Cmp(Comparator::Above(self.number()?))
+        } else if self.eat_word("below") {
+            Test::Cmp(Comparator::Below(self.number()?))
         } else {
             return self.err(format!(
-                "expected a test (high / strong / above N / is <value>) after '{marker}' in a \
+                "expected a test (high / strong / above N / below N / is <value>) after '{marker}' in a \
                  filter, found {}",
                 self.describe()
             ));
@@ -585,7 +587,10 @@ impl Parser {
     /// The words that start a test after a marker. After a selector they also end the optional
     /// marker name: `drone(any) is engaged` is the one-marker shorthand, not a marker called `is`.
     fn at_test(&self) -> bool {
-        matches!(self.peek_word(), Some("high" | "strong" | "above" | "is"))
+        matches!(
+            self.peek_word(),
+            Some("high" | "strong" | "above" | "below" | "is")
+        )
     }
 
     /// `<kind>(<pick>) [<marker>] <test>`: a selector predicate.
@@ -612,9 +617,11 @@ impl Parser {
                 ));
             }
             Test::Cmp(Comparator::Above(self.number()?))
+        } else if self.eat_word("below") {
+            Test::Cmp(Comparator::Below(self.number()?))
         } else {
             return self.err(format!(
-                "expected a comparator (high / strong / above N / is <value>) after '{selector}', \
+                "expected a comparator (high / strong / above N / below N / is <value>) after '{selector}', \
                  found {}",
                 self.describe()
             ));
@@ -1279,8 +1286,15 @@ impl Parser {
                 cmp: Comparator::Above(n),
             });
         }
+        if self.eat_word("below") {
+            let n = self.number()?;
+            return Ok(Predicate::Marker {
+                marker,
+                cmp: Comparator::Below(n),
+            });
+        }
         self.err(format!(
-            "expected a comparator (high / strong / above N / is <value>) after marker '{marker}', \
+            "expected a comparator (high / strong / above N / below N / is <value>) after marker '{marker}', \
              found {}",
             self.describe()
         ))
@@ -2311,7 +2325,7 @@ mod tests {
             ("drone(role command x) state is engaged", "expected ')'"),
             (
                 "drone(any) state",
-                "expected a comparator (high / strong / above N / is <value>) after 'drone(any) state'",
+                "expected a comparator (high / strong / above N / below N / is <value>) after 'drone(any) state'",
             ),
             (
                 "drone(any) state is 3",
@@ -2422,7 +2436,7 @@ mod tests {
             ),
             (
                 "pilot(any where state) damage high",
-                "expected a test (high / strong / above N / is <value>) after 'state' in a filter",
+                "expected a test (high / strong / above N / below N / is <value>) after 'state' in a filter",
             ),
             (
                 "pilot(any where damage above population quantile 0.9) damage high",
