@@ -398,11 +398,65 @@ impl CompiledPack {
     }
 }
 
-/// The longest `for <duration>` of the pack, in timebase units: a window must cover it (plus the
-/// one tick before an edge) or a held effect is cut short.
 impl CompiledPack {
+    /// The longest `for <duration>` of the pack, in timebase units: a window must cover it (plus
+    /// the one tick before an edge) or a held effect is cut short.
     pub fn max_hold(&self) -> Option<u32> {
         self.compiled.iter().filter_map(|r| r.hold).max()
+    }
+
+    /// The longest duration window (`over the last <duration>`, `at least once over the last
+    /// <duration>`) any rule of the pack reads, in timebase units: the retained history must reach
+    /// that far back (plus the one tick at or before the cutoff) or the condition can never hold.
+    /// `None` when every window is counted in ticks or days. The pack's channels are not counted:
+    /// they are not evaluated.
+    pub fn max_units_span(&self) -> Option<u32> {
+        self.compiled
+            .iter()
+            .filter_map(|r| match &r.when {
+                Trigger::Level(c) => cond_units_span(c),
+                Trigger::Event(e) => event_units_span(e),
+            })
+            .max()
+    }
+}
+
+fn cond_units_span(c: &Condition<Resolved>) -> Option<u32> {
+    match c {
+        Condition::All(v) | Condition::Any(v) => v.iter().filter_map(cond_units_span).max(),
+        Condition::Not(inner) => cond_units_span(inner),
+        Condition::Windowed { inner, span, .. } => {
+            let own = match span {
+                Span::Units(u) => Some(*u),
+                Span::Events(_) | Span::Days(_) => None,
+            };
+            own.max(cond_units_span(inner))
+        }
+        Condition::Pred(_) => None,
+    }
+}
+
+fn state_units_span(s: &StateExpr<Resolved>) -> Option<u32> {
+    cond_units_span(&s.cond)
+}
+
+fn event_units_span(e: &EventExpr<Resolved>) -> Option<u32> {
+    match e {
+        EventExpr::Becomes(s) => state_units_span(s),
+        EventExpr::BecomesSelected { .. } => None,
+        EventExpr::Occurs { event, state }
+        | EventExpr::During { event, state }
+        | EventExpr::Absent { event, state } => {
+            event_units_span(event).max(state_units_span(state))
+        }
+        EventExpr::OccursState { first, second, .. }
+        | EventExpr::Overlapping { first, second, .. } => {
+            state_units_span(first).max(state_units_span(second))
+        }
+        EventExpr::Precedes { first, then, .. } => {
+            event_units_span(first).max(event_units_span(then))
+        }
+        EventExpr::Or(v) | EventExpr::And(v) => v.iter().filter_map(event_units_span).max(),
     }
 }
 
@@ -411,14 +465,15 @@ impl CompiledPack {
 ///
 /// The OLDEST tick of the window is never taken for a past firing: its predecessor has been trimmed
 /// away, so an edge there cannot be told from a state that was already on (`becomes` would read it
-/// as an edge). A window should therefore cover the hold plus one tick.
+/// as an edge). A window must therefore cover the hold plus one tick; `tw-markers` keeps that tick
+/// when its window is a duration, and refuses a span shorter than the hold.
 fn held_since(e: &EventExpr<Resolved>, hold: u32, ctx: &dyn EvalCtx) -> Option<usize> {
     let w = ctx.window();
     let now = w.len().checked_sub(1)?;
     let now_s = w[now].seconds;
     let tl = Timeline::new(w, ctx);
     for t in (0..=now).rev() {
-        if now_s - w[t].seconds >= i64::from(hold) || (t == 0 && t < now) {
+        if now_s.saturating_sub(w[t].seconds) >= i64::from(hold) || (t == 0 && t < now) {
             break;
         }
         if tl.event_at(e, t) {
@@ -908,7 +963,9 @@ impl<'a> Timeline<'a> {
     /// The length in seconds of the contiguous run of `cond` (the raw level, ignoring any duration
     /// filter) ending at tick `t`: `seconds[t] - seconds[run_start]`. Assumes `cond` holds at `t`.
     fn cond_run_secs(&self, cond: &Condition<Resolved>, t: usize) -> i64 {
-        self.w[t].seconds - self.w[self.cond_run_start(cond, t)].seconds
+        self.w[t]
+            .seconds
+            .saturating_sub(self.w[self.cond_run_start(cond, t)].seconds)
     }
 
     /// The start index of the contiguous run of state `s` (with its filter) ending at `t`. Assumes
@@ -1021,7 +1078,7 @@ fn eval_occurs_state(
     while start > 0 && both(start - 1) {
         start -= 1;
     }
-    let ok_at = |i: usize| bound_ok(bound, w[i].seconds - w[start].seconds);
+    let ok_at = |i: usize| bound_ok(bound, w[i].seconds.saturating_sub(w[start].seconds));
     // First tick of the run at which the bound holds.
     ok_at(now) && !(now > start && (start..now).any(ok_at))
 }
@@ -1051,7 +1108,7 @@ fn eval_overlapping(
         return false;
     }
     // Overlap = [t2, now-1]; its length in seconds.
-    bound_ok(bound, w[now - 1].seconds - w[t2].seconds)
+    bound_ok(bound, w[now - 1].seconds.saturating_sub(w[t2].seconds))
 }
 
 /// `first precedes then` (`Precedes`): `then` fires now and the most recent earlier firing of
@@ -1074,7 +1131,7 @@ fn eval_precedes(
         let f2 = tl.event_at(then, i);
         if f1 || f2 {
             // Most recent earlier firing: it must be `first` for immediate precedence.
-            return f1 && bound_ok(bound, w[now].seconds - w[i].seconds);
+            return f1 && bound_ok(bound, w[now].seconds.saturating_sub(w[i].seconds));
         }
     }
     false // no earlier event: nothing preceded
@@ -1179,7 +1236,7 @@ fn eval_windowed(
             }
         }
         Span::Units(s) => {
-            let cutoff = ctx.now_seconds() - s as i64;
+            let cutoff = ctx.now_seconds().saturating_sub(i64::from(s));
             let mut covered = (0..w.len()).filter(|&t| w[t].seconds >= cutoff).peekable();
             match quantifier {
                 WindowQuantifier::Each => {
@@ -1457,6 +1514,22 @@ mod tests {
         assert_eq!(edge.max_hold(), None);
         assert_eq!(add_ticks(&edge, 1), [2000]);
         assert_eq!(add_ticks(&edge, 4), [2000]);
+    }
+
+    /// The longest duration window a pack reads, wherever it sits: a level rule, a state under an
+    /// event operator, a branch of `{ or }`. A window in ticks or days does not count, and a pack
+    /// with none reports `None`.
+    #[test]
+    fn the_longest_duration_window_of_a_pack_is_known() {
+        let src = "timebase milliseconds\n\
+            rule lvl:\n when a high over the last 2 seconds\n then add 1 points\n because \"x\"\n\
+            rule ev:\n when becomes (b high at least once over the last 3 seconds) \
+            occurs while c high over the last 500 milliseconds\n then add 1 points\n because \"x\"\n\
+            rule ticks:\n when a high over the last 10 events\n then add 1 points\n because \"x\"\n";
+        assert_eq!(pack(src).max_units_span(), Some(3000));
+        let ticks_only = "rule t:\n when a high over the last 10 events\n then add 1 points\n \
+            because \"x\"\n";
+        assert_eq!(pack(ticks_only).max_units_span(), None);
     }
 
     /// The oldest tick of a window has lost its predecessor: a state already on there is not an

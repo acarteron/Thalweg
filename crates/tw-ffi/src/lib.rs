@@ -51,7 +51,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use tw_core::Engine;
 
-use domain::{Config, DriftSpec, MarkerDomain, MarkerSpec, Sample, Smoothing, Verdict};
+use domain::{Config, DriftSpec, MarkerDomain, MarkerSpec, Sample, Smoothing, State, Verdict};
 use tw_lang::{MetaValue, parse_domain};
 
 /// A domain under construction. Built up call by call, consumed by [`tw_engine_create`].
@@ -689,7 +689,10 @@ pub unsafe extern "C" fn tw_engine_destroy(handle: *mut TwEngine) {
 /// "none of them". A refused call changes nothing.
 ///
 /// `ts` matters: the temporal operators' bounds are expressed on this axis, so a host that always
-/// passes 0 will find that `precedes within N seconds` never matches.
+/// passes 0 will find that `precedes within N seconds` never matches. It is refused (false,
+/// nothing changes) when it is older than the subject's previous stamp, since the engine requires
+/// non-decreasing timestamps per subject and an out-of-order tick would corrupt the window, or
+/// when it lies outside `[-2^62, 2^62]`, beyond which a time delta can overflow.
 ///
 /// # Safety
 /// `handle` must be valid, `subject` a valid C string, `values` readable for `count` doubles (or
@@ -722,6 +725,18 @@ pub unsafe extern "C" fn tw_engine_ingest(
         if !admissible(raw, &unsafe { &*handle }.value_counts) {
             return false;
         }
+        // The axis is bounded and ordered: a stamp beyond +-2^62 would wrap the next time delta,
+        // and one older than the subject's last would land in the window out of order, where the
+        // trim and every temporal operator assume sorted stamps. Both are refused, not repaired.
+        if !(-TS_BOUND..=TS_BOUND).contains(&ts)
+            || unsafe { &*handle }
+                .engine
+                .state(subject)
+                .and_then(State::last_ts)
+                .is_some_and(|prev| ts < prev)
+        {
+            return false;
+        }
         let raw = raw.to_vec();
         let handle = unsafe { &mut *handle };
         let verdict = handle.engine.ingest(Sample {
@@ -746,6 +761,10 @@ pub unsafe extern "C" fn tw_engine_ingest(
 
 /// Whether one tick's values can be ingested: every value finite, and every categorical slot (a
 /// `Some(n)` in `value_counts`) holding an integral code in `0..n`.
+/// The largest timestamp magnitude `tw_engine_ingest` accepts: with every stamp within it, no
+/// difference of two stamps can overflow an `i64`.
+const TS_BOUND: i64 = 1 << 62;
+
 fn admissible(raw: &[f64], value_counts: &[Option<usize>]) -> bool {
     raw.iter().zip(value_counts).all(|(&x, n)| {
         x.is_finite() && n.is_none_or(|n| x >= 0.0 && x.fract() == 0.0 && x < n as f64)
@@ -1431,6 +1450,37 @@ mod tests {
                 !tw_engine_verdict(engine, c"s".as_ptr(), &mut verdict),
                 "un ingest refuse ne cree pas le sujet"
             );
+            tw_engine_destroy(engine);
+        }
+    }
+
+    /// A stamp older than the subject's last, or beyond the bound, is refused and changes nothing:
+    /// the window assumes sorted stamps, and a delta between two extreme stamps would overflow.
+    /// Another subject is not affected, and an equal stamp is accepted.
+    #[test]
+    fn an_out_of_order_or_extreme_timestamp_is_refused() {
+        unsafe {
+            let engine = two_marker_engine(HOT);
+            let values = [0.0, 0.0];
+            let push = |subject: &CStr, ts: i64| {
+                tw_engine_ingest(
+                    engine,
+                    subject.as_ptr(),
+                    ts,
+                    values.as_ptr(),
+                    2,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(push(c"s", 10));
+            assert!(!push(c"s", 9), "un pas en arriere est refuse");
+            assert!(push(c"s", 10), "le meme instant est accepte");
+            assert!(push(c"t", 0), "un autre sujet a son propre axe");
+            assert!(!push(c"u", i64::MIN), "hors borne");
+            assert!(!push(c"u", i64::MAX), "hors borne");
+            assert!(push(c"u", TS_BOUND), "la borne est incluse");
+            let mut verdict = TwVerdict::default();
+            assert!(tw_engine_verdict(engine, c"s".as_ptr(), &mut verdict));
             tw_engine_destroy(engine);
         }
     }
