@@ -17,6 +17,8 @@ It serves two markets from one core:
 
 Its distinctive combination is a declarative temporal rule language, regime-break detection, a
 reason for every decision, and bit-exact determinism, runnable from a server to a browser or a game.
+Since October 2026 a subject can also hold typed entities with status values, declared in a `.domain`
+file (`hellblade(any) state is engaged`), which restores the entity model of Maloya.
 Its main gaps are calibration, production plumbing (state persistence, streaming integration), pack
 tooling and a GPL-3 licence that blocks closed-source adopters.
 
@@ -31,6 +33,7 @@ The design rests on seven principles; the game hosts confirm four more in practi
 | Justifiable score | The 0..100 score is a weighted base plus a capped rule bonus, EMA-smoothed and banded; every contribution is named. |
 | Determinism | Same input, same output, bit for bit, guarded by golden tests. The backtest is the same engine replayed. |
 | Declarative rules | A `.rules` DSL with a level layer and a temporal layer inspired by Allen's interval algebra (`becomes`, `precedes within`, `during`, absence). It also runs in WASM. |
+| Declared domain | A `.domain` file states what exists in a subject: markers, status values, kinds and static entities. Rules address entities with selectors (`any`, `all`, `none`, by name, by attribute), expanded at compile time, so the engine is unchanged ([entities.md](entities.md)). |
 | Graduated messages | Each level carries a prevention message; none says "all clear". |
 | Mechanism public, numbers private | Real-data connectors, calibrated packs and validation results live in the studies repo, so they cannot leak by construction. |
 
@@ -55,6 +58,7 @@ Game direction is the most advanced use: three hosts, two engines, and designer 
 | Responsible gambling | `tw-gambling` and the studies repo | Validated offline on bwin and Mendeley payments; not in production |
 | Payment fraud | `tw-fraud` | Proof of genericity; synthetic data plus Sparkov, PaySim and ULB in the studies repo |
 | Demo and pitch | `tw-demo`; a web dashboard stub | Narrative of three synthetic trajectories |
+| Domain template | `examples/domains/` (annotated template, the tw-scaphe watch domain converted) and `cargo run -p tw-ffi --example domain_template` | New: tested, not yet adopted by a host |
 
 What each game host does:
 
@@ -104,8 +108,12 @@ fact.
 5. **Data stays with the operator.** Nothing leaves the host, unlike a SaaS vendor.
 6. **Proven genericity.** Two detection domains and three interactive hosts run on the same core
    with no change to `tw-core`.
-7. **Recent hardening.** Non-finite values neutralised, DSL nesting bounded, C ABI hardened, CI, 227
+7. **Recent hardening.** Non-finite values neutralised, DSL nesting bounded, C ABI hardened, CI, 298
    tests and a determinism gate.
+8. **Domains declared, not coded.** A `.domain` file, parsed by the core with no added dependency,
+   replaces the per-host registries and parsers; `tw_config_from_domain` gives C and C++ hosts the
+   same path. Status values are type-checked when the pack compiles (`is engagd` lists the valid
+   values).
 
 Game-side strengths:
 
@@ -140,7 +148,8 @@ adoption.
 7. **Narrow drift detection.** Page-Hinkley detects upward shifts only, on one scalar series per
    domain: no drops, no multivariate breaks.
 8. **Young DSL.** Channels and alerts validated but not executed, no negative numbers outside `set`,
-   no string escapes. Counting is absent by design (see below), not missing.
+   no string escapes. Counting is absent by design (see below), not missing. Entities are static: a
+   domain declares its maximum set, and membership cannot change at runtime.
 9. **Bus factor.** Mostly one person, with no third-party audit or certification and no study of the
    messages' effect on players.
 
@@ -152,7 +161,10 @@ Game-side limits:
   the domain indicators", [rules-dsl.md](rules-dsl.md)), so tw-scaphe computes `sweep` (pings in the
   last 20 s) in Rust. A host using the C ABI has no way to declare such a count.
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
-  hand-written ABI header and the move to 0.3.0, desync is a real risk.
+  hand-written ABI header, desync is a real risk. The ABI is at 0.4.1 while bp-integration still
+  vendors 0.3.0.
+- **Hosts not migrated yet.** tw-space and tw-scaphe still write their registries by hand, and
+  bp-integration still parses its own RON domain file; none uses `.domain` yet.
 - **Large packs without tests.** At 724 lines, a pack needs scenario tests (scripted input, expected
   flags); the probe is only a first step.
 - **Dual use.** The same mechanism protects a gambler and steers engagement in a game; harmless in a
@@ -188,7 +200,7 @@ the group's posture and flags while they execute.
 
 | Solution | Pros | Cons | Prefer it over Thalweg when |
 | --- | --- | --- | --- |
-| **Thalweg** | Declarative, designer-editable rules; detects regime breaks over time; a reason for each decision; bit-exact determinism; same core in Bevy and Unreal | No action execution, navigation or perception; counts need domain code; packs grow without scenario tests; GPL-3 | (reference row) |
+| **Thalweg** | Declarative, designer-editable rules; typed entities and status values (`hellblade(any) state is engaged`); detects regime breaks over time; a reason for each decision, naming the entity; bit-exact determinism; same core in Bevy and Unreal | No action execution, navigation or perception; counts need domain code; packs grow without scenario tests; GPL-3 | (reference row) |
 | Hand-written director (L4D AI Director style) | Fully tailored to the game; no abstraction cost; proven in shipped games | Logic and thresholds buried in engine code; designers need a programmer; usually no explanation; rewritten per game | One specific pacing model, owned by a programmer for good |
 | Hidden difficulty score (RE4-style rank, rubber-banding) | Trivial to build; cheap at runtime; invisible to the player | Opaque, hard to tune or debug; reacts to a counter, not a regime change; can feel unfair or be exploited | A simple invisible nudge is enough |
 | Utility AI (IAUS) | Rich per-agent decisions with response curves; scales to many agents; well documented | Decides per agent, not per group or phase; curve tuning is an art; little memory of time | Choosing what each enemy does now (complements Thalweg) |
@@ -209,7 +221,7 @@ compete.
 | --- | --- | --- | --- | --- | --- | --- |
 | Runtime | Rust library; WASM and C ABI | Java (NEsper for .NET) | Java/Scala on a Flink cluster | Java library or server | Java (JVM) | Java library / SQL server |
 | Deployment | In process, anywhere (server, browser, game) | In process, single JVM | Distributed cluster | Embedded or server, K8s | Embedded in the JVM | Embedded with Kafka |
-| Rule language | `.rules` DSL, close to plain English | EPL (SQL-like), patterns, `match_recognize` | Java pattern API; SQL `MATCH_RECOGNIZE` | SiddhiQL (SQL-like) | DRL rules with temporal operators | Windowed aggregations and joins, no pattern matching |
+| Rule language | `.rules` DSL, close to plain English, over a `.domain` declaration (static entities, status values) | EPL (SQL-like), patterns, `match_recognize` | Java pattern API; SQL `MATCH_RECOGNIZE` | SiddhiQL (SQL-like) | DRL rules with temporal operators | Windowed aggregations and joins, no pattern matching |
 | Temporal operators | Yes, Allen-inspired (`becomes`, `precedes within`, `during`, absence) | Yes (followed-by, `timer:within`, `not`) | Yes (`next`, `followedBy`, `within`, quantifiers) | Yes (patterns, sequences) | Yes, the 13 Allen operators | Windows only |
 | Counting, quantifiers | Not in rules, by design: counts are domain indicators | Yes | Yes (`times`, `oneOrMore`) | Yes | Yes (`accumulate`) | Yes (aggregations) |
 | Built-in score and explanation | **Yes**: 0..100 score, named contributions, rule provenance | No | No | No | Partial (which rule fired) | No |
@@ -294,7 +306,8 @@ flowchart LR
     s2b["Count marker kind in tw-ffi"]
     s2c["Header signature check"]
     s2d["Reachability report"]
-    s2e["Entities and status values"]
+    s2e["Entities and status values (done)"]
+    s2f["Hosts migrated to .domain"]
   end
   subgraph S3["Stage 3: When a gambling pilot exists"]
     s3a["State snapshot and restore"]
@@ -339,7 +352,11 @@ Gate A: licence decided, bwin baseline and challenger recorded, libraries vendor
   unreachable threshold shows up before play-testing.
 - [x] Static entities and categorical values, declared in a `.domain` file the Thalweg user writes,
   from a template Thalweg ships ([entities.md](entities.md)). Done when a host's pack can say
-  `drone(any) state is engaged` and the explanation names the entity that matched.
+  `drone(any) state is engaged` and the explanation names the entity that matched. Done in #25 to #29
+  (ABI 0.4.1).
+- [ ] Migrate the hosts to `.domain` files: tw-space and tw-scaphe's hand-written registries,
+  bp-integration's own RON parser (after vendoring ABI 0.4.1). Done when no host matches marker
+  names or parses a domain file itself.
 
 Gate B: every host's pack runs its scenario tests in CI.
 
