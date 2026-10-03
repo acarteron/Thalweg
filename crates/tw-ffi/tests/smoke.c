@@ -58,37 +58,37 @@ static const char *RULES =
 	"  because \"une impulsion recente: on laisse retomber\"\n";
 
 /*
- * The same kind of host, with its domain DECLARED in a `.domain` text: three hellblades (a
+ * The same kind of host, with its domain DECLARED in a `.domain` text: three drones (a
  * categorical state, a smoothed hull), the first one leading, and a subject-level threat watched
  * by the drift detector. Slots: 0 alpha.state, 1 alpha.hull, 2 bravo.state, 3 bravo.hull,
  * 4 charlie.state, 5 charlie.hull, 6 threat.
  */
 static const char *SQUAD_DOMAIN =
-	"kind hellblade:\n"
+	"kind drone:\n"
 	"  marker state is one of [patrolling, engaged, destroyed]\n"
 	"  marker hull smoothed by 0.5 weight 0.25\n"
 	"\n"
-	"entity alpha is hellblade with role command\n"
-	"entity bravo is hellblade\n"
-	"entity charlie is hellblade\n"
+	"entity alpha is drone with role command\n"
+	"entity bravo is drone\n"
+	"entity charlie is drone\n"
 	"\n"
 	"marker threat smoothed by 0.3 weight 0.25, drift 0.01 0.15\n";
 
 static const char *SQUAD_RULES =
 	"rule contact:\n"
-	"  when hellblade(any) state is engaged\n"
+	"  when drone(any) state is engaged\n"
 	"  then add 10 points\n"
-	"  because \"un hellblade est au contact\"\n"
+	"  because \"un drone est au contact\"\n"
 	"\n"
 	"rule leader_down:\n"
-	"  when becomes hellblade(role command) state is destroyed\n"
+	"  when becomes drone(role command) state is destroyed\n"
 	"  then flag on regroup\n"
 	"  because \"le chef est tombe\"\n"
 	"\n"
 	"rule wing_lost:\n"
-	"  when becomes hellblade(any) state is destroyed\n"
+	"  when becomes drone(any) state is destroyed\n"
 	"  then flag on wing_lost\n"
-	"  because \"un hellblade est perdu\"\n";
+	"  because \"un drone est perdu\"\n";
 
 /*
  * A domain annotated for its host: `with` clauses carry the host's own derivations, `host` lines
@@ -96,11 +96,11 @@ static const char *SQUAD_RULES =
  * 3 p2.hull.
  */
 static const char *HOSTED_DOMAIN =
-	"host cached-flags [scramble, converge, feint]\n"
+	"host cached-flags [regroup, withdraw, flank]\n"
 	"host cached-directives []\n"
 	"\n"
-	"marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,\n"
-	"                 window 4, full hits_per_second_full\n"
+	"marker kill-rate smoothed by 0.10 weight 0.75 with from damage_per_player, as rate,\n"
+	"                 window 4, full max_hits_per_second\n"
 	"marker assault smoothed by 0.5, drift 0.02 1.0 no restart with from [kills, damage_dealt], as impulse\n"
 	"\n"
 	"kind pilot:\n"
@@ -111,7 +111,7 @@ static const char *HOSTED_DOMAIN =
 static const char *HOSTED_RULES =
 	"rule pressing:\n"
 	"  when kill-rate high and pilot(any) hull above 0.5\n"
-	"  then flag on scramble\n"
+	"  then flag on regroup\n"
 	"  because \"le joueur presse l'essaim\"\n";
 
 int main(void)
@@ -274,7 +274,7 @@ int main(void)
 
 	/*
 	 * 13. Le domaine DECLARE en texte: types, entites, valeurs categorielles. Un seul appel remplace
-	 * la suite de tw_config_add_*, et le pack peut alors parler d'entites (`hellblade(any)`).
+	 * la suite de tw_config_add_*, et le pack peut alors parler d'entites (`drone(any)`).
 	 */
 	printf("\n[13] configuration depuis un .domain\n");
 	TwConfig *squad = tw_config_from_domain(SQUAD_DOMAIN, err, sizeof err);
@@ -323,7 +323,7 @@ int main(void)
 
 	squad_values[bravo_state] = (double)engaged;
 	tw_engine_ingest(director, "escouade", 1, squad_values, 7, &sv);
-	check(sv.fired == 1 && sv.bonus == 10.0, "un hellblade engage: `contact` tire");
+	check(sv.fired == 1 && sv.bonus == 10.0, "un drone engage: `contact` tire");
 	char squad_why[512] = { 0 };
 	tw_engine_why(director, "escouade", squad_why, sizeof squad_why);
 	printf("      provenance: %s\n", squad_why);
@@ -385,7 +385,7 @@ int main(void)
 	tw_config_slot_meta(hosted, kill_rate, "window", meta, sizeof meta);
 	check(strcmp(meta, "4") == 0, "un nombre se lit sous sa forme courte");
 	tw_config_slot_meta(hosted, kill_rate, "full", meta, sizeof meta);
-	check(strcmp(meta, "hits_per_second_full") == 0, "`full` aussi");
+	check(strcmp(meta, "max_hits_per_second") == 0, "`full` aussi");
 	printf("      kill-rate: as=rate window=4 full=%s\n", meta);
 	check(tw_config_slot_meta(hosted, kill_rate, "smooth", meta, sizeof meta) == -1 && meta[0] == '\0',
 	      "une cle absente: -1 et une chaine vide");
@@ -418,15 +418,15 @@ int main(void)
 		printf(" %s", meta);
 	}
 	printf("\n");
-	check(strcmp(meta, "feint") == 0, "le dernier flag est `feint`");
+	check(strcmp(meta, "flank") == 0, "le dernier flag est `flank`");
 	check(tw_config_host_meta_count(hosted, "cached-directives") == 0, "une liste vide compte 0");
 
 	char cut_meta[8];
 	memset(cut_meta, 'x', sizeof cut_meta);
 	int32_t whole = tw_config_slot_meta(hosted, kill_rate, "from", cut_meta, sizeof cut_meta);
-	check(whole == (int32_t)strlen("damage_dealt_per_pilot") && cut_meta[sizeof cut_meta - 1] == '\0',
+	check(whole == (int32_t)strlen("damage_per_player") && cut_meta[sizeof cut_meta - 1] == '\0',
 	      "petit tampon: tronque, termine, et le retour donne la longueur entiere");
-	check(tw_config_host_meta(hosted, "cached-flags", NULL, 0) == (int32_t)strlen("scramble,converge,feint"),
+	check(tw_config_host_meta(hosted, "cached-flags", NULL, 0) == (int32_t)strlen("regroup,withdraw,flank"),
 	      "tampon NULL: on mesure");
 	check(tw_config_slot_meta(NULL, 0, "as", meta, sizeof meta) == -1, "config NULL: -1");
 	check(tw_config_host_meta_count(hosted, NULL) == -1, "cle NULL: -1");

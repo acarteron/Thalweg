@@ -28,7 +28,7 @@ port had flattened it into an anonymous vector of markers.
   `engaged`). Today a host encodes a state as a numeric marker and a threshold, and a set of drones
   as hand-maintained aggregates.
 - **Each host reinvents the domain declaration.** tw-space writes `IndicatorRegistry` by hand with a
-  `match` on names; bp-integration wrote its own RON format and C++ parser and turns it into
+  `match` on names; a game host wrote its own RON format and C++ parser and turns it into
   `tw_config_add_marker` calls. A canonical declaration, parsed by the core, removes that duplication.
 
 ## Decisions
@@ -156,18 +156,18 @@ value: a host pushes every slot, every tick.
 
 ### Host metadata
 
-A host often keeps data next to each marker that only it understands: bp-integration derives each
-marker from its facts (`from: [damage_dealt_per_pilot], as: rate, window: 4, full:
-hits_per_second_full`) and lists the flags its read cache refreshes. Rather than a second file
+A host often keeps data next to each marker that only it understands: a game host derives each
+marker from its facts (`from: [damage_per_player], as: rate, window: 4, full:
+max_hits_per_second`) and lists the flags its read cache refreshes. Rather than a second file
 with its own parser, the `.domain` carries it, and the core keeps it **verbatim and never
 interprets it**:
 
 ```
-host cached-flags [scramble, converge, feint]
-host cached-directives [retry_scale, part_gap_scale]
+host cached-flags [regroup, withdraw, flank]
+host cached-directives [spawn_scale, gap_scale]
 
-marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
-                 window 4, full hits_per_second_full
+marker kill-rate smoothed by 0.10 weight 0.75 with from damage_per_player, as rate,
+                 window 4, full max_hits_per_second
 marker assault smoothed by 0.5 with from [kills, damage_dealt], as impulse
 marker regime smoothed by 0.15, drift 0.02 1.0 restart with as rate, window 4
 ```
@@ -245,7 +245,7 @@ drone was engaged on every one, not necessarily the same drone. The pack above i
 - **Only against a domain.** A selector compiles with `compile_with_domain` (or against a
   `DomainSpec`); against a registry written in code it is an error saying a domain is required.
 - **Kind names come from the domain.** Thalweg knows no kind: `drone` is the template's
-  placeholder, and a host declares its own (`kind hellblade:` in a game, `kind card:` in fraud,
+  placeholder, and a host declares its own (`kind interceptor:` in a game, `kind card:` in fraud,
   `kind presence:` in a home). A kind name follows the identifier rule (`[A-Za-z][A-Za-z0-9_-]*`,
   lowercase with hyphens recommended, like `kill-rate`) and must not collide with a marker, a group
   or a keyword of the language (`any`, `all`, `none`); a collision is a compile error. (The
@@ -459,7 +459,7 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
 | The `.domain` grammar, its parser and its compile-time checks | Their domain: kinds, entities, markers |
 | `examples/domains/template.domain`, annotated | The `.rules` pack compiled against it |
 | A native Rust template: `crates/tw-ffi/examples/domain_template.rs` | How the game or service turns observations into values |
-| `tw_config_from_domain` for C and C++ hosts | Their facts and derivations (bp-integration's five verbs stay host side) |
+| `tw_config_from_domain` for C and C++ hosts | Their facts and derivations (a game host's derivation verbs stay host side) |
 | Host metadata kept verbatim (`with`, `host`) and its C reads | What the metadata means: the core never reads it |
 
 ## The template and the worked example
