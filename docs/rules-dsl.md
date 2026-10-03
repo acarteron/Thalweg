@@ -117,7 +117,8 @@ predicate  = marker comparator
            | marker "above population quantile" number
            | "score" ">=" number                     (* channel score, not a marker *)
            | "score above population quantile" number ;
-comparator = "high" | "strong" | "above" number ;   (* numeric marker only *)
+comparator = "high" | "strong" | "above" number      (* numeric marker only *)
+           | "below" number ;
 value      = ident ;                                 (* one of the marker's declared values *)
 selector   = ident "(" pick [ "where" filter ] ")" ; (* a kind of the domain *)
 pick       = "any" | "all" | "none"
@@ -176,8 +177,13 @@ timeunit   = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]" ;   (* one
   line numbers are right whatever editor wrote the pack. Non-ASCII text is fine in strings and
   comments; anywhere else it is an error naming the actual character.
 
-`high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70. A NaN marker is
-never high (every comparison against it is false), and `none of g is high` is defined as the
+`high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70; `above N`
+means >= N; `below N` means < N, strictly (a value equal to N is not below it), and its provenance reads
+`hull<0.35`. A NaN marker is never high, above or below (every comparison against it is false),
+which is why `below N` is its own comparator and not sugar for `not ... above N` (that negation
+would call a NaN below; the C ABI refuses non-finite values anyway, so only an in-process host can
+push one). Under a selector it is per entity like any test: `pilot(any where state is flying) hull
+below 0.35` is "some flying pilot has hull < 0.35". `none of g is high` is defined as the
 negation of `any of g is high`, so a NaN member makes neither of them lie. The two
 window forms parse to the same node; `sustained over N days` is gambling-friendly sugar for
 `over the last N days`.
@@ -220,9 +226,9 @@ functions of the window the host maintains.
 
 ### Categorical markers: `<marker> is <value>`
 
-A marker is either NUMERIC (a magnitude, tested with `high` / `strong` / `above N` / `above
-population quantile Q`) or CATEGORICAL, with an ordered value set the domain declares through its
-registry (`IndicatorRegistry::marker_values`). A categorical marker is tested with `is`:
+A marker is either NUMERIC (a magnitude, tested with `high` / `strong` / `above N` / `below N` /
+`above population quantile Q`) or CATEGORICAL, with an ordered value set the domain declares
+through its registry (`IndicatorRegistry::marker_values`). A categorical marker is tested with `is`:
 
 ```
 rule leader_engaged:
@@ -286,7 +292,7 @@ rule leader_down:
   the slots, and `becomes <kind>(any) ...` an `{ or }` of per-entity edges. The engine is
   unchanged.
 - **The marker** is the kind's marker; a kind with exactly one marker may omit it (`presence(location
-  kitchen) is on`). After a selector, `high`, `strong`, `above` and `is` start the test, so a kind
+  kitchen) is on`). After a selector, `high`, `strong`, `above`, `below` and `is` start the test, so a kind
   marker named after one of them is reachable only by its slot name (`d1.high high`).
 - **`becomes` and parentheses.** The per-entity reading of `any` applies when the selector is the
   WHOLE state of the `becomes`: `becomes drone(any) state is destroyed` fires each time one drone is
@@ -323,8 +329,8 @@ damage above 0.7", not "some pilot flies and some pilot is damaged". It is how a
 slots a host declares but does not use (a solo game in a three-pilot domain pushes `absent` for the
 two empty slots; it cannot push a NaN, which the C ABI refuses).
 
-- **The filter** is `<marker> is <value>` or `<marker> high | strong | above N` on a marker of the
-  kind, combined with `not`, `and`, `or` and parentheses (`and` binds tighter than `or`, `not`
+- **The filter** is `<marker> is <value>` or `<marker> high | strong | above N | below N` on a
+  marker of the kind, combined with `not`, `and`, `or` and parentheses (`and` binds tighter than `or`, `not`
   tighter than both). Nothing else of the condition language belongs here: no window, group,
   selector or event, since the filter is one entity's test on one tick. The marker is always named.
 - **Expansion**, per matched entity `i` in slot order, with `F_i` the filter on its slots and `T_i`
@@ -628,7 +634,7 @@ just `rule R fired`.
 - A test must fit the marker's type. On a categorical marker, a value outside its declared set is
   an error listing the valid ones (`unknown value 'engagd' for marker 'state': expected one of
   searching, engaged, fleeing, destroyed`), and a magnitude test (`high`, `strong`, `above N`,
-  `above population quantile Q`) is an error. On a numeric marker, `is <value>` is an error.
+  `below N`, `above population quantile Q`) is an error. On a numeric marker, `is <value>` is an error.
 - A group holds markers of one type. Declaring a group that mixes numeric and categorical
   markers, or categorical markers of different value sets, is an error naming both members. A
   categorical group cannot be tested with `is high` / `are high` (unless `high` is one of its
@@ -650,8 +656,8 @@ just `rule R fired`.
 
 ## Compilation target
 
-- A rule whose `when` is `Trigger::Level(Pred(Marker { cmp }))` (any comparator - its numeric
-  threshold is `cmp.threshold()`) with an `Add(n)` effect IS an entry in the existing `RulePack<K>`
+- A rule whose `when` is `Trigger::Level(Pred(Marker { cmp }))` (any comparator but `below` -
+  its numeric threshold is `cmp.threshold()`, tested with `>=`) with an `Add(n)` effect IS an entry in the existing `RulePack<K>`
   (`{id, indicator, threshold, bonus, reason}`). These compile onto the current fast path unchanged.
 - Everything else (booleans, `Not`, `Windowed`, group aggregators, `AbovePopQuantile`, score
   predicates, ANY event trigger, `Dampen`, `Flag`) compiles to a `CompiledRule { when, then, because }`

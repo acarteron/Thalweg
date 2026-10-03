@@ -221,7 +221,7 @@ impl core::fmt::Display for CompileError {
             CompileError::NotCategorical { marker, value } => write!(
                 f,
                 "marker '{marker}' is numeric: '{marker} is {value}' needs a categorical marker \
-                 (test a numeric one with high / strong / above N)"
+                 (test a numeric one with high / strong / above N / below N)"
             ),
             CompileError::UnknownValue {
                 marker,
@@ -1011,6 +1011,7 @@ fn comparator_text(cmp: Comparator) -> String {
         Comparator::High => "high".to_string(),
         Comparator::Strong => "strong".to_string(),
         Comparator::Above(t) => format!("above {t}"),
+        Comparator::Below(t) => format!("below {t}"),
     }
 }
 

@@ -233,10 +233,11 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
     let mut compiled = Vec::new();
     for r in &prog.rules {
         match (&r.when, &r.then) {
+            // The fast path is a `>=` threshold; `below` takes the tree-walked path.
             (
                 Trigger::Level(Condition::Pred(Predicate::Marker { marker, cmp })),
                 Effect::Add(bonus),
-            ) => {
+            ) if !matches!(cmp, Comparator::Below(_)) => {
                 simple.push(SimpleRule {
                     id: r.id.clone(),
                     marker: *marker,
@@ -653,6 +654,7 @@ fn render_cmp(c: Comparator) -> String {
         Comparator::High => ">=0.35".to_string(),
         Comparator::Strong => ">=0.70".to_string(),
         Comparator::Above(t) => format!(">={t}"),
+        Comparator::Below(t) => format!("<{t}"),
     }
 }
 
@@ -1031,14 +1033,14 @@ fn eval_and(items: &[EventExpr<Resolved>], tl: &Timeline, now: usize) -> bool {
 /// or the exact code equality of [`Predicate::Is`].
 fn test_holds(test: &Test<Resolved>, value: f64) -> bool {
     match test {
-        Test::Cmp(cmp) => value >= cmp.threshold(),
+        Test::Cmp(cmp) => cmp.holds(value),
         Test::Is(code) => value == *code as f64,
     }
 }
 
 fn eval_predicate(p: &Predicate<Resolved>, ctx: &dyn EvalCtx) -> bool {
     match p {
-        Predicate::Marker { marker, cmp } => ctx.marker(*marker) >= cmp.threshold(),
+        Predicate::Marker { marker, cmp } => cmp.holds(ctx.marker(*marker)),
         // Exact equality on the code. NaN equals nothing and a non-integral value equals no
         // integer, so a slot the host left undefined or filled with a stray magnitude matches no
         // value at all, rather than the nearest one.
