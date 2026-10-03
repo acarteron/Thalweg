@@ -50,7 +50,7 @@ fn the_template_pair_compiles_with_every_selector_form() {
         .drift
         .unwrap();
     assert!(drift.restart_on_signal);
-    assert_eq!(pack.compiled.len() + pack.simple.len(), 10);
+    assert_eq!(pack.compiled.len() + pack.simple.len(), 11);
 }
 
 #[test]
@@ -62,6 +62,17 @@ fn the_template_scenario_replays() {
     assert_eq!(ticks_of(&verdicts, "drone-lost"), [7, 8, 9]);
     assert_eq!(ticks_of(&verdicts, "regroup"), [8]);
     assert_eq!(ticks_of(&verdicts, "wiped"), [9]);
+    // The smoothed damage of every drone turns high at 4, but only d1 and d2 are engaged: one
+    // firing, two edges, the leader and d3 left out.
+    assert_eq!(ticks_of(&verdicts, "engaged-hit"), [4]);
+    assert!(
+        verdicts[3].why.contains(
+            "or#1,2(becomes (d1.state is engaged and d1.damage>=0.35); becomes (d2.state is \
+             engaged and d2.damage>=0.35))"
+        ),
+        "{}",
+        verdicts[3].why
+    );
     // Every rule of the pack fires at least once over the scenario.
     for id in [
         "squad_engaged",
@@ -69,6 +80,7 @@ fn the_template_scenario_replays() {
         "leader_down",
         "rear_breaks",
         "drone_lost",
+        "engaged_and_hit",
         "first_loss",
         "squad_wiped",
         "all_fleeing",

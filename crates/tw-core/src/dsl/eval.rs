@@ -492,6 +492,36 @@ fn render_state(s: &StateExpr<Resolved>, voc: Vocab) -> String {
 }
 
 fn render_condition(c: &Condition<Resolved>, voc: Vocab) -> String {
+    // The level `any` of a filtered selector: its branches, then the entities whose branch holds
+    // at the tick explained, named by the slot the selector tests (as a quantified `any` does).
+    if let Some(branches) = c.as_per_entity_any() {
+        let base = format!(
+            "({})",
+            branches
+                .iter()
+                .map(|c| render_condition(c, voc))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        );
+        let matched: Vec<String> = branches
+            .iter()
+            .filter(|b| eval_condition(b, voc.ctx))
+            .map(|b| match b {
+                // A branch is `F_i and T_i`: name T_i's slot.
+                Condition::All(items) => match items.last() {
+                    Some(Condition::Pred(
+                        Predicate::Marker { marker, .. } | Predicate::Is { marker, .. },
+                    )) => marker_label(voc.names, *marker),
+                    _ => render_condition(b, voc),
+                },
+                _ => render_condition(b, voc),
+            })
+            .collect();
+        if matched.is_empty() {
+            return base;
+        }
+        return format!("{base} (matched {})", matched.join(", "));
+    }
     match c {
         Condition::All(items) => format!(
             "({})",

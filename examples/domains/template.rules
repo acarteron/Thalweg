@@ -2,7 +2,8 @@
 #
 # Every selector form of the rules surface, one rule each. A selector names a kind of the domain
 # and picks entities in it: `drone(any)`, `drone(all)`, `drone(none)`, by entity name
-# (`drone(d3)`), by attribute (`drone(role scout)`). It expands at compile time into the matching
+# (`drone(d3)`), by attribute (`drone(role scout)`), optionally narrowed per entity by a filter
+# (`drone(any where state is engaged)`). It expands at compile time into the matching
 # slots, in slot order; the explanation of a fired rule names the entity that matched. See
 # docs/rules-dsl.md ("Entity selectors") and docs/entities.md.
 #
@@ -48,6 +49,16 @@ rule drone_lost:
   when becomes drone(any) state is destroyed
   then flag on drone-lost
   because "A drone was destroyed."
+
+# A FILTER, `where`: only the drones passing it count, and the filter and the test are read on the
+# SAME drone. "An engaged drone is damaged", not "a drone is engaged and a drone is
+# damaged". Under `becomes` it is one edge per drone, so it fires when an engaged drone takes the
+# damage or a damaged drone engages. This is how a rule skips the entities a host declares but
+# does not fill (push them in a resting state and filter on the others).
+rule engaged_and_hit:
+  when becomes drone(any where state is engaged) damage high
+  then flag on engaged-hit
+  because "An engaged drone is damaged."
 
 # Parenthesised `becomes (... any ...)`: the edge of the quantified STATE "some drone is
 # destroyed", so it fires once, on the first loss.

@@ -383,6 +383,17 @@ impl Parser {
             // `group fleet = drone(any) hull`: the members are the slots the selector matches.
             let line = self.line();
             let mut selector = self.selector()?;
+            if let Some(filter) = &selector.filter {
+                return Self::err_at(
+                    line,
+                    format!(
+                        "group '{name}': 'where {filter}' changes from tick to tick, and a group \
+                         names a fixed slot set: declare the group without the filter, or put the \
+                         filter in the rule ('{}(any where {filter}) ...')",
+                        selector.kind
+                    ),
+                );
+            }
             if selector.pick == Pick::None {
                 return Self::err_at(
                     line,
@@ -439,8 +450,9 @@ impl Parser {
             && self.toks.get(self.pos + 1).map(|t| &t.tok) == Some(&Tok::LParen)
     }
 
-    /// `<kind> ( any | all | none | <entity> | <attribute> <value> )`, without the marker (the
-    /// caller reads it, since what may follow differs between a predicate and a group).
+    /// `<kind> ( any | all | none | <entity> | <attribute> <value> [ where <filter> ] )`, without
+    /// the marker (the caller reads it, since what may follow differs between a predicate and a
+    /// group).
     fn selector(&mut self) -> Result<Selector, ParseError> {
         let kind = self.ident()?;
         self.expect_tok(Tok::LParen, "(")?;
@@ -461,6 +473,9 @@ impl Parser {
             "any" => Pick::Any,
             "all" => Pick::All,
             "none" => Pick::None,
+            // `where` after an entity name opens the filter, unless it closes the parenthesis:
+            // then it is the value of an attribute (`drone(role where)`).
+            _ if self.at_filter() => Pick::Entity(first),
             _ => match self.peek_word() {
                 Some(_) => Pick::Attribute {
                     name: first,
@@ -469,12 +484,102 @@ impl Parser {
                 None => Pick::Entity(first),
             },
         };
+        let filter = if self.eat_word("where") {
+            Some(self.filter()?)
+        } else {
+            None
+        };
         self.expect_tok(Tok::RParen, ")")?;
         Ok(Selector {
             kind,
             pick,
             marker: None,
+            filter,
         })
+    }
+
+    /// Is `where <filter>` next inside a selector's parentheses?
+    fn at_filter(&self) -> bool {
+        self.at_word("where") && self.toks.get(self.pos + 1).map(|t| &t.tok) != Some(&Tok::RParen)
+    }
+
+    /// `<filter> { or <filter> }`: the `where` clause of a selector, a boolean test on the markers
+    /// of one entity. `and` binds tighter than `or`, `not` tighter than both, and parentheses
+    /// group, as in a level condition; nothing else of the condition language (windows, groups,
+    /// selectors, events) belongs here, since the filter is evaluated per entity on one tick.
+    fn filter(&mut self) -> Result<Filter, ParseError> {
+        let mut items = vec![self.filter_conjunction()?];
+        while self.eat_word("or") {
+            items.push(self.filter_conjunction()?);
+        }
+        Ok(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            Filter::Any(items)
+        })
+    }
+
+    fn filter_conjunction(&mut self) -> Result<Filter, ParseError> {
+        let mut items = vec![self.filter_term()?];
+        while self.eat_word("and") {
+            items.push(self.filter_term()?);
+        }
+        Ok(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            Filter::All(items)
+        })
+    }
+
+    fn filter_term(&mut self) -> Result<Filter, ParseError> {
+        if self.eat_word("not") {
+            return Ok(Filter::Not(Box::new(self.nested(Self::filter_term)?)));
+        }
+        self.nested(Self::filter_atom)
+    }
+
+    /// `( <filter> )` or `<marker> is <value> | high | strong | above N`.
+    fn filter_atom(&mut self) -> Result<Filter, ParseError> {
+        if self.peek() == Some(&Tok::LParen) {
+            self.pos += 1;
+            let f = self.filter()?;
+            self.expect_tok(Tok::RParen, ")")?;
+            return Ok(f);
+        }
+        if self.peek_word().is_none() {
+            return self.err(format!(
+                "expected a filter after 'where' (<marker> is <value> / <marker> high / strong / \
+                 above N), found {}",
+                self.describe()
+            ));
+        }
+        let marker = self.ident()?;
+        let test = if self.eat_word("high") {
+            Test::Cmp(Comparator::High)
+        } else if self.eat_word("strong") {
+            Test::Cmp(Comparator::Strong)
+        } else if self.eat_word("is") {
+            let line = self.line();
+            match self.bump() {
+                Some(Tok::Word(value)) => Test::Is(value),
+                _ => return Self::err_at(line, format!("expected a value after '{marker} is'")),
+            }
+        } else if self.eat_word("above") {
+            if self.at_word("population") {
+                return self.err(format!(
+                    "'above population quantile' does not apply to a filter ('{marker}'): a \
+                     filter tests one entity's own value"
+                ));
+            }
+            Test::Cmp(Comparator::Above(self.number()?))
+        } else {
+            return self.err(format!(
+                "expected a test (high / strong / above N / is <value>) after '{marker}' in a \
+                 filter, found {}",
+                self.describe()
+            ));
+        };
+        Ok(Filter::Test { marker, test })
     }
 
     /// The words that start a test after a marker. After a selector they also end the optional
@@ -1984,6 +2089,7 @@ mod tests {
             kind: kind.into(),
             pick,
             marker: marker.map(str::to_string),
+            filter: None,
         }
     }
 
@@ -2227,6 +2333,120 @@ mod tests {
         assert_eq!(e.line, 2);
         assert!(
             e.msg.contains("group 'g': 'drone(none)' selects no entity"),
+            "{}",
+            e.msg
+        );
+    }
+
+    /// `where` inside the parentheses: `and` binds tighter than `or`, `not` tighter than both,
+    /// parentheses group, and the selector renders back as written.
+    #[test]
+    fn parses_selector_filters() {
+        let is = |m: &str, v: &str| Filter::Test {
+            marker: m.into(),
+            test: Test::Is(v.into()),
+        };
+        let (s, test) = selected("pilot(any where state is flying) damage above 0.7");
+        assert_eq!(s.pick, Pick::Any);
+        assert_eq!(s.marker.as_deref(), Some("damage"));
+        assert_eq!(s.filter, Some(is("state", "flying")));
+        assert_eq!(test, "Cmp(Above(0.7))");
+
+        let (s, _) = selected(
+            "pilot(all where state is flying or state is docked and not damage high) damage high",
+        );
+        assert_eq!(
+            s.filter,
+            Some(Filter::Any(vec![
+                is("state", "flying"),
+                Filter::All(vec![
+                    is("state", "docked"),
+                    Filter::Not(Box::new(Filter::Test {
+                        marker: "damage".into(),
+                        test: Test::Cmp(Comparator::High),
+                    })),
+                ]),
+            ]))
+        );
+        assert_eq!(
+            s.to_string(),
+            "pilot(all where state is flying or (state is docked and not damage high)) damage"
+        );
+        let (s, _) =
+            selected("pilot(none where not (state is absent or damage above 0.5)) is flying");
+        assert_eq!(
+            s.to_string(),
+            "pilot(none where not (state is absent or damage above 0.5))"
+        );
+
+        // After an entity name or an attribute value; `where` closing the parenthesis is a value.
+        let (s, _) = selected("pilot(p1 where damage strong) state is flying");
+        assert_eq!(s.pick, Pick::Entity("p1".into()));
+        let (s, _) = selected("pilot(role wing where state is flying) damage high");
+        assert_eq!(
+            (s.pick, s.filter.is_some()),
+            (
+                Pick::Attribute {
+                    name: "role".into(),
+                    value: "wing".into()
+                },
+                true
+            )
+        );
+        let (s, _) = selected("pilot(role where) damage high");
+        assert_eq!(
+            (s.pick, s.filter),
+            (
+                Pick::Attribute {
+                    name: "role".into(),
+                    value: "where".into()
+                },
+                None
+            )
+        );
+
+        // Under `becomes`, the filtered selector is still the per-entity event.
+        assert!(matches!(
+            when("becomes pilot(any where state is flying) damage high").unwrap(),
+            Trigger::Event(EventExpr::BecomesSelected { selector, .. }) if selector.filter.is_some()
+        ));
+
+        for (src, needle) in [
+            (
+                "pilot(any where) damage high",
+                "expected a filter after 'where'",
+            ),
+            (
+                "pilot(any where 3) damage high",
+                "expected a filter after 'where'",
+            ),
+            (
+                "pilot(any where state) damage high",
+                "expected a test (high / strong / above N / is <value>) after 'state' in a filter",
+            ),
+            (
+                "pilot(any where damage above population quantile 0.9) damage high",
+                "'above population quantile' does not apply to a filter",
+            ),
+            (
+                "pilot(any where state is flying damage high",
+                "expected ')'",
+            ),
+            (
+                "pilot(any where (state is flying) damage high",
+                "expected ')'",
+            ),
+        ] {
+            let e = when(src).unwrap_err();
+            assert!(e.msg.contains(needle), "{src}: {}", e.msg);
+        }
+        let e = parse("group g = pilot(any where state is flying) damage\n").unwrap_err();
+        assert_eq!(e.line, 1);
+        assert!(
+            e.msg.starts_with(
+                "group 'g': 'where state is flying' changes from tick to tick, and a group names \
+                 a fixed slot set"
+            ),
             "{}",
             e.msg
         );
