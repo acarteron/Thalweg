@@ -119,7 +119,7 @@ TW_STATIC_ASSERT(offsetof(TwVerdict, flags) == 40, "TwVerdict.flags a bouge");
  */
 double tw_selftest(uint32_t ticks);
 
-/* Version of this ABI, which is the tw-ffi crate version ("0.6.0"): one number for both, bumped
+/* Version of this ABI, which is the tw-ffi crate version ("0.7.0"): one number for both, bumped
  * (minor, in 0.x) whenever the C surface or the .domain / .rules it accepts grows. Static C string,
  * never freed. Log it at startup. */
 const char *tw_version(void);
@@ -292,8 +292,11 @@ bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double la
 
 /*
  * How many ticks of history the windowed and temporal operators can see. MUST cover the widest
- * window any rule asks for, or those rules can never match. Default 64, or the `window` of the
- * .domain text (this call overrides it, a `window <duration>` included).
+ * window any rule asks for, and the longest `for`, or those rules can never match or are cut
+ * short; a count of ticks cannot be checked without knowing the cadence, so this is on the host.
+ * A `window <duration>` in the .domain text IS checked: tw_engine_create refuses a pack whose
+ * longest `over the last <duration>` or `for <duration>` exceeds it (tw-ffi 0.7.0). Default 64,
+ * or the `window` of the .domain text (this call overrides it, a `window <duration>` included).
  */
 void tw_config_set_window(TwConfig *cfg, uint32_t ticks);
 
@@ -342,7 +345,10 @@ void tw_engine_destroy(TwEngine *handle);
  * calm.
  *
  * `ts` MATTERS. The temporal operators' bounds live on this axis, so a host that always passes 0
- * will find that `precedes within N seconds` never matches.
+ * will find that `precedes within N seconds` never matches. Stamps must not decrease for one
+ * subject: a tick older than the subject's previous one is REFUSED (false, nothing changes), since
+ * it would land in the history out of order. So is a stamp outside [-2^62, 2^62], beyond which a
+ * time delta can overflow. (tw-ffi 0.7.0; earlier versions accepted both and read garbage.)
  */
 bool tw_engine_ingest(TwEngine *handle, const char *subject, int64_t ts, const double *values,
                       size_t count, TwVerdict *out);
