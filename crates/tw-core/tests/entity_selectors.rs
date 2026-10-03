@@ -362,3 +362,271 @@ fn expansion_and_explanations_are_deterministic() {
     );
     assert_eq!(runs[0][1][0].1, "or#1(becomes d2.state is destroyed)");
 }
+
+// ---- filters: `<kind>(<pick> where <filter>)` ---------------------------------------------------
+
+/// Three pilot SLOTS, of which a host fills what it has: a solo game pushes `absent` (the first
+/// value, so also an unpushed slot) for the two it does not use. `damage` is 0 intact, 1 wrecked.
+const PILOTS: &str = "\
+kind pilot:
+  marker state is one of [absent, docked, flying, destroyed]
+  marker damage
+
+entity p1 is pilot with role lead
+entity p2 is pilot with role wing
+entity p3 is pilot with role wing
+
+marker threat
+";
+
+/// The filter and the test are read on the SAME entity: a flying pilot that is intact and an
+/// absent slot that reads damaged do not make "a flying pilot is damaged". The unfiltered pair of
+/// selectors does make it, which is the mistake the filter exists to avoid.
+#[test]
+fn a_filter_correlates_with_the_test_on_the_same_entity() {
+    let pack_src = [
+        rule(
+            "flying_damaged",
+            "pilot(any where state is flying) damage above 0.7",
+        ),
+        rule(
+            "uncorrelated",
+            "pilot(any) state is flying and pilot(any) damage above 0.7",
+        ),
+    ]
+    .concat();
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+
+    // p1 flies intact; p2 is absent and its slot reads damaged.
+    let fired = run.tick(
+        &[("p1.state", "flying")],
+        &[("p1.damage", 0.2), ("p2.damage", 0.9)],
+    );
+    assert_eq!(ids(&fired), ["uncorrelated"]);
+
+    // p2 takes off, still damaged: now a flying pilot is damaged, and the explanation names it.
+    let fired = run.tick(
+        &[("p1.state", "flying"), ("p2.state", "flying")],
+        &[("p1.damage", 0.2), ("p2.damage", 0.9)],
+    );
+    assert_eq!(ids(&fired), ["flying_damaged", "uncorrelated"]);
+    assert_eq!(
+        fired[0].1,
+        "((p1.state is flying and p1.damage>=0.7) or (p2.state is flying and p2.damage>=0.7) or \
+         (p3.state is flying and p3.damage>=0.7)) (matched p2.damage)"
+    );
+}
+
+/// `all where F` holds when every entity passing F passes the test AND at least one passes F: an
+/// empty filter does not make it hold (as `all` over a set needs a member). `none where F` holds
+/// when no entity passes both, so it holds on an empty filter. The vacuous reading of `all` is
+/// written with an explicit `or`.
+#[test]
+fn all_and_none_with_a_filter_and_the_empty_filter() {
+    let pack_src = [
+        rule("all", "pilot(all where state is flying) damage above 0.7"),
+        rule("none", "pilot(none where state is flying) damage above 0.7"),
+        rule(
+            "all_or_empty",
+            "pilot(all where state is flying) damage above 0.7 or pilot(none) state is flying",
+        ),
+    ]
+    .concat();
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+
+    // Nobody flies (every slot absent, p2 reads damaged): `all` does not hold, `none` does.
+    let fired = run.tick(&[], &[("p2.damage", 0.9)]);
+    assert_eq!(ids(&fired), ["none", "all_or_empty"]);
+
+    // The only flier is damaged: `all` holds, whatever the absent slots read.
+    let fired = run.tick(
+        &[("p1.state", "flying")],
+        &[("p1.damage", 0.9), ("p2.damage", 0.1)],
+    );
+    assert_eq!(ids(&fired), ["all", "all_or_empty"]);
+    assert_eq!(
+        fired[0].1,
+        "((p1.state is flying or p2.state is flying or p3.state is flying) and (not p1.state is \
+         flying or p1.damage>=0.7) and (not p2.state is flying or p2.damage>=0.7) and (not \
+         p3.state is flying or p3.damage>=0.7))"
+    );
+
+    // Two fliers, one damaged: neither.
+    let fired = run.tick(
+        &[("p1.state", "flying"), ("p2.state", "flying")],
+        &[("p1.damage", 0.9), ("p2.damage", 0.1)],
+    );
+    assert!(fired.is_empty(), "{fired:?}");
+
+    // Two fliers, both intact, a docked pilot damaged: `none` holds.
+    let fired = run.tick(
+        &[
+            ("p1.state", "flying"),
+            ("p2.state", "flying"),
+            ("p3.state", "docked"),
+        ],
+        &[("p1.damage", 0.1), ("p2.damage", 0.1), ("p3.damage", 0.9)],
+    );
+    assert_eq!(ids(&fired), ["none"]);
+    assert_eq!(
+        fired[0].1,
+        "not ((p1.state is flying and p1.damage>=0.7) or (p2.state is flying and \
+         p2.damage>=0.7) or (p3.state is flying and p3.damage>=0.7))"
+    );
+}
+
+/// Under `becomes`, `any where F` is each entity's own edge of `F and T`: a pilot that takes off
+/// already damaged fires (the filter changed last), a pilot whose damage crosses while it flies
+/// fires (the test changed last), and another pilot taking off intact makes no edge for anyone.
+/// `all` and `none` take the edge of the quantified filtered state.
+#[test]
+fn filtered_events_take_per_entity_edges() {
+    let pack_src = [
+        rule(
+            "any",
+            "becomes pilot(any where state is flying) damage above 0.7",
+        ),
+        rule(
+            "all",
+            "becomes pilot(all where state is flying) damage above 0.7",
+        ),
+        rule(
+            "none",
+            "becomes pilot(none where state is flying) damage above 0.7",
+        ),
+    ]
+    .concat();
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+    let (d, f) = ("docked", "flying");
+    // (p1 state, p1 damage, p2 state, p2 damage), per tick.
+    let timeline = [
+        (d, 0.9, d, 0.1), // 1: p1 damaged on the deck.
+        (f, 0.9, d, 0.1), // 2: p1 takes off damaged.
+        (f, 0.9, f, 0.1), // 3: p2 takes off intact.
+        (f, 0.9, f, 0.8), // 4: p2 is hit in flight.
+        (d, 0.9, f, 0.8), // 5: p1 lands.
+        (d, 0.9, f, 0.8), // 6: nothing changes.
+    ];
+    let mut fired_at: Vec<Fired> = Vec::new();
+    for (s1, d1, s2, d2) in timeline {
+        fired_at.push(run.tick(
+            &[("p1.state", s1), ("p2.state", s2)],
+            &[("p1.damage", d1), ("p2.damage", d2)],
+        ));
+    }
+    let ticks_of = |id: &str| -> Vec<usize> {
+        (0..fired_at.len())
+            .filter(|&t| ids(&fired_at[t]).contains(&id))
+            .map(|t| t + 1)
+            .collect()
+    };
+    assert_eq!(ticks_of("any"), [2, 4]);
+    // Every flier damaged at 2 (p1 alone) and at 4 (both); p2 intact breaks it at 3.
+    assert_eq!(ticks_of("all"), [2, 4]);
+    // No flier damaged at 1 only (the first tick holding counts as an edge).
+    assert_eq!(ticks_of("none"), [1]);
+    // The edge names the entity it belongs to.
+    assert_eq!(
+        fired_at[1][0].1,
+        "or#0(becomes (p1.state is flying and p1.damage>=0.7))"
+    );
+    assert_eq!(
+        fired_at[3][0].1,
+        "or#1(becomes (p2.state is flying and p2.damage>=0.7))"
+    );
+}
+
+/// The filter composes with every pick: an entity by name (its own `F and T`), an attribute (the
+/// entities that have it, read as `any`), and `not` / `and` / `or` inside the filter.
+#[test]
+fn filters_compose_with_picks_and_booleans() {
+    let pack_src = [
+        rule("named", "pilot(p2 where state is flying) damage high"),
+        rule(
+            "wing",
+            "pilot(role wing where state is flying or state is docked) damage high",
+        ),
+        rule(
+            "alive",
+            "pilot(all where not (state is absent or state is destroyed)) damage strong",
+        ),
+        rule(
+            "hit_and_flying",
+            "pilot(any where state is flying and damage above 0.1) state is flying",
+        ),
+    ]
+    .concat();
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+    let fired = run.tick(
+        &[("p2.state", "flying"), ("p3.state", "destroyed")],
+        &[("p2.damage", 0.8), ("p3.damage", 0.1)],
+    );
+    assert_eq!(ids(&fired), ["named", "wing", "alive", "hit_and_flying"]);
+    assert_eq!(fired[0].1, "(p2.state is flying and p2.damage>=0.35)");
+    assert_eq!(
+        fired[1].1,
+        "(((p2.state is flying or p2.state is docked) and p2.damage>=0.35) or ((p3.state is \
+         flying or p3.state is docked) and p3.damage>=0.35)) (matched p2.damage)"
+    );
+    assert!(
+        fired[3].1.ends_with(" (matched p2.state)"),
+        "{}",
+        fired[3].1
+    );
+    // p3 docked and intact: the wing still matches p2 only; p2 is not strong enough for `alive`.
+    let fired = run.tick(
+        &[("p2.state", "flying"), ("p3.state", "docked")],
+        &[("p2.damage", 0.5), ("p3.damage", 0.1)],
+    );
+    assert_eq!(ids(&fired), ["named", "wing", "hit_and_flying"]);
+}
+
+/// A filter is checked like a test, and its errors name the rule.
+#[test]
+fn filter_errors_name_the_rule_and_the_mistake() {
+    let err = |when: &str| match compile_with_domain(&rule("r", when), PILOTS) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("{when}: compiled"),
+    };
+    assert_eq!(
+        err("pilot(any where fuel high) damage high"),
+        "in rule 'r': kind 'pilot' has no marker 'fuel': expected one of state, damage"
+    );
+    assert_eq!(
+        err("pilot(any where damage is flying) damage high"),
+        "in rule 'r': marker 'pilot(any) damage' is numeric: 'pilot(any) damage is flying' needs \
+         a categorical marker (test a numeric one with high / strong / above N)"
+    );
+    assert_eq!(
+        err("pilot(any where state high) damage high"),
+        "in rule 'r': marker 'pilot(any) state' is categorical: 'high' compares a magnitude (test \
+         a value with 'pilot(any) state is <value>')"
+    );
+    assert_eq!(
+        err("becomes pilot(all where state is flyin) damage high"),
+        "in rule 'r': unknown value 'flyin' for marker 'pilot(all) state': expected one of \
+         absent, docked, flying, destroyed"
+    );
+    // The selector's own test is checked as before, and named with its filter.
+    assert_eq!(
+        err("pilot(any where state is flying) damage is flying"),
+        "in rule 'r': marker 'pilot(any where state is flying) damage' is numeric: 'pilot(any \
+         where state is flying) damage is flying' needs a categorical marker (test a numeric one \
+         with high / strong / above N)"
+    );
+    // A group is a fixed slot set: a filter is refused where the group is declared.
+    let e = compile_with_domain(
+        "group fliers = pilot(any where state is flying) damage\n",
+        PILOTS,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("group 'fliers': 'where state is flying' changes from tick to tick"),
+        "{e}"
+    );
+}

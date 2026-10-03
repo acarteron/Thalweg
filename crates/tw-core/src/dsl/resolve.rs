@@ -7,7 +7,7 @@
 //! without further lookups.
 
 use super::ast::*;
-use super::domain_spec::DomainSpec;
+use super::domain_spec::{DomainSpec, KindDecl};
 use std::collections::HashMap;
 
 /// The domain's contract for the resolver: map a marker NAME (kebab, as written in the DSL) to
@@ -165,6 +165,9 @@ pub enum CompileError {
     },
     /// A selector over a kind that has no entity.
     NoEntity(String),
+    /// A group declared from a selector with a `where` filter (the selector, as written): the
+    /// filter changes from tick to tick, a group is a fixed slot set.
+    FilteredGroup(String),
     /// `error` happened while resolving rule `rule`.
     InRule {
         rule: String,
@@ -322,6 +325,11 @@ impl core::fmt::Display for CompileError {
                     "kind '{kind}' has no entity: the selector matches nothing"
                 )
             }
+            CompileError::FilteredGroup(s) => write!(
+                f,
+                "selector '{s}' has a filter, which changes from tick to tick: a group names a \
+                 fixed slot set (put the filter in the rule instead)"
+            ),
             CompileError::InRule { rule, error } => write!(f, "in rule '{rule}': {error}"),
             CompileError::InChannel { channel, error } => {
                 write!(f, "in channel '{channel}': {error}")
@@ -393,6 +401,8 @@ struct Selection {
     slots: Vec<usize>,
     /// The slot names (`d1.state`), parallel to `slots`.
     names: Vec<String>,
+    /// The entity names (`d1`), parallel to `slots`.
+    entities: Vec<String>,
     quant: Option<Quantifier>,
 }
 
@@ -491,8 +501,130 @@ fn select(reg: &dyn IndicatorRegistry, sel: &Selector) -> Result<Selection, Comp
     Ok(Selection {
         slots,
         names,
+        entities: chosen.iter().map(|e| e.name.clone()).collect(),
         quant,
     })
+}
+
+/// A selector with a `where` filter, expanded per entity: for each matched entity `i`, in slot
+/// order, its filter `F_i` (the filter's tests on that entity's slots) and its test `T_i` (the
+/// selector's test on its slot). `quant` is the selection's: `None` for one entity.
+struct Filtered {
+    quant: Option<Quantifier>,
+    branches: Vec<(Condition<Resolved>, Predicate<Resolved>)>,
+}
+
+/// Expands a filtered selector and its test (see [`Filtered`]). The filter is checked like the
+/// test: its markers must belong to the kind, `is` needs a categorical marker and a declared
+/// value, `high` / `above` a numeric one.
+fn filtered(
+    reg: &dyn IndicatorRegistry,
+    sel: &Selector,
+    filter: &Filter,
+    test: &Test<Parsed>,
+) -> Result<Filtered, CompileError> {
+    let s = select(reg, sel)?;
+    let test = resolve_test(reg, s.slots[0], &sel.to_string(), test)?;
+    // `select` succeeded, so the domain declares the kind.
+    let kind = reg
+        .domain()
+        .and_then(|spec| spec.kind_index(&sel.kind).map(|k| &spec.kinds[k]))
+        .ok_or_else(|| CompileError::SelectorNeedsDomain(sel.to_string()))?;
+    let branches = s
+        .entities
+        .iter()
+        .zip(&s.slots)
+        .map(|(entity, &slot)| {
+            let f = filter_condition(reg, kind, sel, entity, filter)?;
+            Ok((f, slot_predicate(slot, &test)))
+        })
+        .collect::<Result<Vec<_>, CompileError>>()?;
+    Ok(Filtered {
+        quant: s.quant,
+        branches,
+    })
+}
+
+/// The filter `f` on ONE entity: each test on `<entity>.<marker>`. An error names the filter's
+/// marker as a selector would (`pilot(any) state`), the way a selector's own test does.
+fn filter_condition(
+    reg: &dyn IndicatorRegistry,
+    kind: &KindDecl,
+    sel: &Selector,
+    entity: &str,
+    f: &Filter,
+) -> Result<Condition<Resolved>, CompileError> {
+    let each = |items: &[Filter]| {
+        items
+            .iter()
+            .map(|x| filter_condition(reg, kind, sel, entity, x))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(match f {
+        Filter::Test { marker: m, test } => {
+            if !kind.markers.iter().any(|k| k.name == *m) {
+                return Err(CompileError::UnknownKindMarker {
+                    kind: kind.name.clone(),
+                    marker: m.clone(),
+                    expected: kind.markers.iter().map(|k| k.name.clone()).collect(),
+                });
+            }
+            let slot = marker(reg, &format!("{entity}.{m}"))?;
+            let label = Selector {
+                kind: sel.kind.clone(),
+                pick: sel.pick.clone(),
+                marker: Some(m.clone()),
+                filter: None,
+            };
+            let test = resolve_test(reg, slot, &label.to_string(), test)?;
+            Condition::Pred(slot_predicate(slot, &test))
+        }
+        Filter::Not(inner) => {
+            Condition::Not(Box::new(filter_condition(reg, kind, sel, entity, inner)?))
+        }
+        Filter::All(items) => Condition::All(each(items)?),
+        Filter::Any(items) => Condition::Any(each(items)?),
+    })
+}
+
+/// `F_i and T_i`: entity `i` passes the filter and the test.
+fn branch((f, t): (Condition<Resolved>, Predicate<Resolved>)) -> Condition<Resolved> {
+    Condition::All(vec![f, Condition::Pred(t)])
+}
+
+/// The STATE a filtered selector and its test hold as:
+///
+/// - one entity: `F and T`;
+/// - `any`: `OR_i (F_i and T_i)`, marked for provenance ([`Condition::per_entity_any`]);
+/// - `all`: `(OR_i F_i) and AND_i (not F_i or T_i)`: every entity passing the filter passes the
+///   test, AND at least one entity passes the filter. Not vacuous: like `all` over a set (which
+///   needs a member), `pilot(all where state is flying) ...` does not hold while nobody flies
+///   (see docs/entities.md, "Filters");
+/// - `none`: `not OR_i (F_i and T_i)`, which holds while no entity passes the filter.
+fn filtered_state(f: Filtered) -> Condition<Resolved> {
+    let Filtered { quant, branches } = f;
+    match quant {
+        None => branches.into_iter().map(branch).next().unwrap(),
+        Some(Quantifier::Any) => {
+            Condition::per_entity_any(branches.into_iter().map(branch).collect())
+        }
+        Some(Quantifier::All) => {
+            let mut passes: Vec<_> = branches.iter().map(|(f, _)| f.clone()).collect();
+            let some_passes = if passes.len() == 1 {
+                passes.remove(0)
+            } else {
+                Condition::Any(passes)
+            };
+            let mut items = vec![some_passes];
+            items.extend(branches.into_iter().map(|(f, t)| {
+                Condition::Any(vec![Condition::Not(Box::new(f)), Condition::Pred(t)])
+            }));
+            Condition::All(items)
+        }
+        Some(Quantifier::None) => Condition::Not(Box::new(Condition::Any(
+            branches.into_iter().map(branch).collect(),
+        ))),
+    }
 }
 
 /// The test of a selector, checked against the type of its kind's marker (`idx` is any of the
@@ -630,6 +762,9 @@ pub fn resolve(
             return Err(in_group(CompileError::GroupNameTaken { what }));
         }
         let (names, members) = match &g.selector {
+            Some(sel) if sel.filter.is_some() => {
+                return Err(in_group(CompileError::FilteredGroup(sel.to_string())));
+            }
             Some(sel) => {
                 let s = select(reg, sel).map_err(in_group)?;
                 (s.names, s.slots)
@@ -910,6 +1045,15 @@ fn resolve_condition(
             span: *span,
             quantifier: *quantifier,
         },
+        // A filtered selector is a condition over its entities, not one predicate.
+        Condition::Pred(Predicate::Select {
+            selector:
+                selector @ Selector {
+                    filter: Some(filter),
+                    ..
+                },
+            test,
+        }) => filtered_state(filtered(reg, selector, filter, test)?),
         Condition::Pred(p) => Condition::Pred(resolve_predicate(p, reg, groups, score_ok)?),
     })
 }
@@ -937,6 +1081,39 @@ fn resolve_event(
     let st = |s: &StateExpr<Parsed>| resolve_state(s, reg, groups, score_ok);
     Ok(match e {
         EventExpr::Becomes(s) => EventExpr::Becomes(st(s)?),
+        EventExpr::BecomesSelected {
+            selector:
+                selector @ Selector {
+                    filter: Some(filter),
+                    ..
+                },
+            test,
+            duration,
+        } => {
+            let f = filtered(reg, selector, filter, test)?;
+            let edge = |cond: Condition<Resolved>| {
+                EventExpr::Becomes(StateExpr {
+                    cond,
+                    duration: *duration,
+                })
+            };
+            match f.quant {
+                // `any` quantifies the EVENT: the edge of each entity's own `F_i and T_i`, so an
+                // entity fires when it starts passing both, whichever of the two changed last,
+                // and another entity's change never makes an edge for it.
+                Some(Quantifier::Any) => {
+                    let mut edges: Vec<_> =
+                        f.branches.into_iter().map(|b| edge(branch(b))).collect();
+                    if edges.len() == 1 {
+                        edges.remove(0)
+                    } else {
+                        EventExpr::Or(edges)
+                    }
+                }
+                // One entity: its own edge. `all` / `none`: the edge of the quantified state.
+                _ => edge(filtered_state(f)),
+            }
+        }
         EventExpr::BecomesSelected {
             selector,
             test,
@@ -1057,7 +1234,12 @@ fn resolve_predicate(
                 test,
             }
         }
+        // A filtered selector is expanded by `resolve_condition`, this function's only caller.
         Predicate::Select { selector, test } => {
+            debug_assert!(
+                selector.filter.is_none(),
+                "a filtered selector is a condition"
+            );
             let sel = select(reg, selector)?;
             let test = resolve_test(reg, sel.slots[0], &selector.to_string(), test)?;
             match sel.quant {

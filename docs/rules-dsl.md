@@ -85,8 +85,8 @@ adoption of a general CEP runtime.
 program    = [ timebase ] { "bonus" "cap" number | group | rule | channel | alert } ;
 timebase   = "timebase" ( "seconds" | "milliseconds" ) ;   (* default: seconds *)
 group      = "group" ident "=" "[" ident { "," ident } "]"
-           | "group" ident "=" selector [ ident ] ;   (* domain only; not "none"; marker optional
-                                                         for a one-marker kind *)
+           | "group" ident "=" selector [ ident ] ;   (* domain only; not "none", no "where";
+                                                         marker optional for a one-marker kind *)
 rule       = "rule" ident ":" "when" trigger "then" effect "because" string ;
 channel    = "channel" ident ":" "weights" "{" weight { "," weight } "}"
                                  "actionable" "when" condition ;
@@ -119,11 +119,15 @@ predicate  = marker comparator
            | "score above population quantile" number ;
 comparator = "high" | "strong" | "above" number ;   (* numeric marker only *)
 value      = ident ;                                 (* one of the marker's declared values *)
-selector   = ident "(" pick ")" ;                    (* a kind of the domain *)
+selector   = ident "(" pick [ "where" filter ] ")" ; (* a kind of the domain *)
 pick       = "any" | "all" | "none"
            | ident                                   (* an entity of the kind *)
            | ident ident ;                           (* an attribute and its value *)
 test       = comparator | "is" value ;
+filter     = fconj { "or" fconj } ;                  (* per entity, on its own markers; see
+                                                        "Filters" *)
+fconj      = fterm { "and" fterm } ;
+fterm      = "not" fterm | "(" filter ")" | ident test ;  (* ident: a marker of the kind *)
 effect     = "add" number "points" | "dampen by" number | "flag on" ident
            | "set" ident "to" [ "-" ] number ;      (* a named number for the host *)
 
@@ -311,6 +315,41 @@ rule leader_down:
   engaged`, and a level `any` adds the members that hold on the tick explained: `any[d1.state,
   d2.state, d3.state] is engaged (matched d2.state)`.
 
+#### Filters: `<kind>(<pick> where <filter>) <marker> <test>`
+
+A filter narrows the pick, per entity and per tick, with a test on other markers of the SAME
+entity: `pilot(any where state is flying) damage above 0.7` is "some pilot that is flying has
+damage above 0.7", not "some pilot flies and some pilot is damaged". It is how a rule skips the
+slots a host declares but does not use (a solo game in a three-pilot domain pushes `absent` for the
+two empty slots; it cannot push a NaN, which the C ABI refuses).
+
+- **The filter** is `<marker> is <value>` or `<marker> high | strong | above N` on a marker of the
+  kind, combined with `not`, `and`, `or` and parentheses (`and` binds tighter than `or`, `not`
+  tighter than both). Nothing else of the condition language belongs here: no window, group,
+  selector or event, since the filter is one entity's test on one tick. The marker is always named.
+- **Expansion**, per matched entity `i` in slot order, with `F_i` the filter on its slots and `T_i`
+  the test on its slot (the evaluator is unchanged):
+
+| Selector | As a state | Under `becomes` (selector alone) |
+|---|---|---|
+| `any where F` | `OR_i (F_i and T_i)` | `{ becomes (F_1 and T_1) or ... }`, one edge per entity |
+| `all where F` | `(OR_i F_i) and AND_i (not F_i or T_i)` | the edge of that state |
+| `none where F` | `not OR_i (F_i and T_i)` | the edge of that state |
+| `<entity> where F` | `F and T` on its slots | the edge of `F and T` |
+| `<attribute> <value> where F` | one match: as an entity; several: as `any` | the same |
+
+- **`all` is not vacuous.** `all where F` also needs one entity to pass `F`: `pilot(all where state
+  is flying) damage high` does not hold while nobody flies, as `all` over a set needs a member.
+  The vacuous reading is written out: `pilot(all where state is flying) damage high or pilot(none)
+  state is flying`. `none where F` does hold when nobody passes `F`.
+- **Groups** refuse a filter (a parse error): a group is a fixed slot set, a filter changes every
+  tick.
+- **Checks** as for a test: a filter marker the kind does not declare, `is` on a numeric marker,
+  a comparator on a categorical one, an undeclared value; each names the rule.
+- **Provenance.** A level `any` lists each entity's branch and names the slot tested on the ones
+  that hold: `((p1.state is flying and p1.damage>=0.7) or (p2.state is flying and p2.damage>=0.7))
+  (matched p2.damage)`; an edge reads `or#1(becomes (p2.state is flying and p2.damage>=0.7))`.
+
 ### `timebase`: what the host's timestamps are counted in
 
 Every temporal bound above is compared against the timestamps the HOST stamps its events with, and
@@ -392,7 +431,11 @@ pub struct Program {
 pub enum Timebase { Seconds, Milliseconds }           // unit of the HOST's timestamp axis
 pub struct Group   { pub name: String, pub members: Vec<String>, pub selector: Option<Selector> }
 // `drone(any) state`: parsed stage only (Resolved::Selector is uninhabited), expanded to slots.
-pub struct Selector { pub kind: String, pub pick: Pick, pub marker: Option<String> }
+pub struct Selector { pub kind: String, pub pick: Pick, pub marker: Option<String>,
+                      pub filter: Option<Filter> }
+// `where state is flying`: per entity, on its own markers, expanded per entity like the pick.
+pub enum Filter { Test { marker: String, test: Test }, Not(Box<Filter>), All(Vec<Filter>),
+                  Any(Vec<Filter>) }
 pub enum Pick { Any, All, None, Entity(String), Attribute { name: String, value: String } }
 pub enum Quantifier { Any, All, None }
 pub enum Test { Cmp(Comparator), Is(String) }          // resolved, Is carries the code

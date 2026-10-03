@@ -41,9 +41,11 @@ impl Names for Resolved {
     type Selector = core::convert::Infallible;
 }
 
-/// `<kind>(<pick>) [<marker>]`: the markers of the entities of a domain kind that `pick` chooses
-/// (`drone(any) state`, `drone(role command) hull`, `drone(d1) state`). Only meaningful against
-/// a domain declaration (`.domain`): the resolver expands it into slot indices.
+/// `<kind>(<pick> [where <filter>]) [<marker>]`: the markers of the entities of a domain kind that
+/// `pick` chooses (`drone(any) state`, `drone(role command) hull`, `drone(d1) state`), optionally
+/// narrowed per entity by a filter on the same entity's markers (`pilot(any where state is flying)
+/// damage`). Only meaningful against a domain declaration (`.domain`): the resolver expands it into
+/// slot indices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Selector {
     /// The kind, as the domain declares it.
@@ -52,6 +54,9 @@ pub struct Selector {
     pub pick: Pick,
     /// The kind's marker. `None` when omitted, which a kind with exactly one marker allows.
     pub marker: Option<String>,
+    /// `where <filter>`: a test on other markers of the SAME entity, evaluated per entity and
+    /// tick. Only the entities passing it count for the pick (see [`Filter`]).
+    pub filter: Option<Filter>,
 }
 
 impl core::fmt::Display for Selector {
@@ -64,11 +69,70 @@ impl core::fmt::Display for Selector {
             Pick::Entity(e) => write!(f, "{e}")?,
             Pick::Attribute { name, value } => write!(f, "{name} {value}")?,
         }
+        if let Some(filter) = &self.filter {
+            write!(f, " where {filter}")?;
+        }
         write!(f, ")")?;
         if let Some(m) = &self.marker {
             write!(f, " {m}")?;
         }
         Ok(())
+    }
+}
+
+/// The `where` clause of a [`Selector`]: a boolean test on the markers of ONE entity of the
+/// selector's kind, evaluated for each entity on each tick (`state is flying`, `damage high`,
+/// `not state is destroyed`, `state is flying and damage above 0.2`). It is what lets a rule skip
+/// the entities a host declares but does not use (a pilot slot nobody holds): they fail the
+/// filter, and the pick quantifies over the others.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Filter {
+    /// `<marker> is <value>` or `<marker> high|strong|above N`, on the entity's own marker.
+    Test { marker: String, test: Test<Parsed> },
+    /// `not <filter>`.
+    Not(Box<Filter>),
+    /// `<filter> and <filter> ...`.
+    All(Vec<Filter>),
+    /// `<filter> or <filter> ...`.
+    Any(Vec<Filter>),
+}
+
+impl core::fmt::Display for Filter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // A compound inside a compound or under `not` is parenthesised, so the text reads back
+        // with the structure it was parsed with.
+        fn operand(f: &mut core::fmt::Formatter<'_>, x: &Filter) -> core::fmt::Result {
+            match x {
+                Filter::All(_) | Filter::Any(_) => write!(f, "({x})"),
+                _ => write!(f, "{x}"),
+            }
+        }
+        match self {
+            Filter::Test { marker, test } => match test {
+                Test::Cmp(Comparator::High) => write!(f, "{marker} high"),
+                Test::Cmp(Comparator::Strong) => write!(f, "{marker} strong"),
+                Test::Cmp(Comparator::Above(n)) => write!(f, "{marker} above {n}"),
+                Test::Is(value) => write!(f, "{marker} is {value}"),
+            },
+            Filter::Not(inner) => {
+                write!(f, "not ")?;
+                operand(f, inner)
+            }
+            Filter::All(items) | Filter::Any(items) => {
+                let sep = if matches!(self, Filter::All(_)) {
+                    " and "
+                } else {
+                    " or "
+                };
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, "{sep}")?;
+                    }
+                    operand(f, x)?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -109,6 +173,17 @@ pub enum Test<N: Names> {
     Is(N::Value),
 }
 
+/// Written by hand: a derive would bound the stage type, not its value type.
+impl PartialEq for Test<Parsed> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Test::Cmp(a), Test::Cmp(b)) => a == b,
+            (Test::Is(a), Test::Is(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// A whole rule pack: groups, rules, optional channels and alert wiring, and the bonus cap.
 #[derive(Clone, Debug)]
 pub struct Program<N: Names> {
@@ -147,7 +222,8 @@ pub struct Group {
     /// fills it with the slot names the selector matched, in slot order.
     pub members: Vec<String>,
     /// `group <name> = <kind>(<pick>) [<marker>]`: the members are the slots the selector matches
-    /// (`any` and `all` both mean every matching slot; `none` is refused by the parser).
+    /// (`any` and `all` both mean every matching slot; `none` and a `where` filter are refused by
+    /// the parser).
     pub selector: Option<Selector>,
 }
 
@@ -191,6 +267,31 @@ pub enum Condition<N: Names> {
         quantifier: WindowQuantifier,
     },
     Pred(Predicate<N>),
+}
+
+impl<N: Names> Condition<N> {
+    /// The level `any` of a filtered selector (`pilot(any where state is flying) damage high`):
+    /// one branch per entity, `F_i and T_i`, any of which holding makes the condition hold.
+    ///
+    /// It evaluates as the plain `or` of the branches; the extra one-item [`Condition::Any`]
+    /// around them only marks the node for provenance, which then names the entity whose branch
+    /// held (`... (matched p2.damage)`) as a quantified `any` does. The parser never builds a
+    /// one-item `or` (a lone operand is returned as itself), so a written pack cannot produce
+    /// this shape, and the evaluator needs no new node.
+    pub fn per_entity_any(branches: Vec<Condition<N>>) -> Self {
+        Condition::Any(vec![Condition::Any(branches)])
+    }
+
+    /// The branches of a [`Condition::per_entity_any`], or `None` for any other condition.
+    pub fn as_per_entity_any(&self) -> Option<&[Condition<N>]> {
+        match self {
+            Condition::Any(outer) if outer.len() == 1 => match &outer[0] {
+                Condition::Any(branches) => Some(branches),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// A duration filter on a STATE (`is v for at least t` / `is v less than t`): the state is only
