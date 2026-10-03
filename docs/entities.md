@@ -7,7 +7,8 @@ entities and selectors in rules (step 3 implemented: see "The rules surface" and
 [rules-dsl.md](rules-dsl.md#entity-selectors-kindpick-marker-test) for the grammar), and the C ABI
 (step 4, tw-ffi 0.4.0: see "The C ABI"), and the template with a worked conversion (step 5: see
 "The template and the worked example"). Host metadata (`with` on a marker, `host` lines) and the
-drift restart policy followed on 2026-10-03 (tw-ffi 0.5.0: see "Host metadata").
+drift restart policy followed on 2026-10-03 (tw-ffi 0.5.0: see "Host metadata"). Since 2026-10-03 a selector also takes a per-entity filter
+(`pilot(any where state is flying)`; see "Filters").
 
 A rule can name several **entities inside one subject** (the drones of a squad, the sensors of a
 home, the cards of a customer) and test **categorical values** (`is engaged`, `becomes destroyed`).
@@ -230,6 +231,9 @@ drone was engaged on every one, not necessarily the same drone. The pack above i
   of breaking the build. The alternative, an error, would make a domain edit break packs that
   compiled; a pack that means "every scout" writes it once `all` combines with an attribute (not
   in this step).
+- **Filters:** `kind(<pick> where <filter>)` narrows the pick per entity with a test on the same
+  entity's other markers: `pilot(any where state is flying) damage above 0.7` is "some flying
+  pilot is damaged" (see "Filters" below).
 - **Categorical tests:** `<marker> is <value>` and `becomes <marker> is <value>`. The existing
   numeric comparators (`high`, `above N`) stay for numeric markers.
 - **A kind with one marker** can omit its name: `drone(any) is engaged`.
@@ -263,6 +267,9 @@ Everything resolves at compile time; the evaluator and the engine are unchanged.
 | `becomes drone(none) state is destroyed` (an event) | the rising edge of the state "none is destroyed" |
 | `drone(role command)` | the slots of the entities whose attribute matches |
 | `group fleet = drone(any) hull` | a group whose members are the matching slots |
+| `pilot(any where state is flying) damage high` (a state) | `OR_i (F_i and T_i)` over the pilots, `F_i` the filter and `T_i` the test on pilot `i` |
+| `becomes pilot(any where state is flying) damage high` (an event) | `{ becomes (F_1 and T_1) or ... }`, one edge per pilot |
+| `pilot(all where ...)` / `pilot(none where ...)` | `(OR_i F_i) and AND_i (not F_i or T_i)` / `not OR_i (F_i and T_i)`; under `becomes`, the edge of that state |
 
 **Quantifiers on events.** `any` quantifies the event; `all` and `none` quantify the state, and
 `becomes` takes its edge. With three drones whose states run:
@@ -286,6 +293,75 @@ when the selector is the whole state of the `becomes`; a parenthesis or a compou
 `becomes drone(any) state is destroyed and kill-rate high`, takes the edge of the state as
 written. The timeline above is the `the_three_drone_timeline` test.) A cumulative "each has become engaged at some
 point" would need a new keyword (`each`), left out until a host needs it.
+
+### Filters
+
+```
+rule flying_and_hit:
+  when pilot(any where state is flying) damage above 0.7
+  then flag on cover-me
+  because "A flying pilot is badly damaged."
+```
+
+**Why.** A host's entity set is rarely full: a solo game has one pilot in a domain that declares
+three slots, a squad loses members. Entities are static, so the empty slots still exist and still
+hold a value every tick; a host cannot push NaN for them (the C ABI refuses non-finite values), so
+it pushes a resting state (`absent`, listed first so an unpushed slot reads it) and whatever number
+it has. A rule then needs to say "among the pilots that are flying", and the obvious spelling, two
+selectors, says something else: `pilot(any) state is flying and pilot(any) damage above 0.7` fires
+when p1 flies intact while the empty slot p2 reads damaged. The filter reads both tests on the SAME
+entity.
+
+**Grammar.** `<kind>(<pick> where <filter>) [<marker>] <test>`, `<pick>` any of the picks above.
+The filter is `<marker> is <value>` or `<marker> high | strong | above N` on a marker of the kind,
+combined with `not`, `and`, `or` and parentheses. That is the whole of it, on purpose: the filter
+is one entity's test on one tick, so windows, groups, selectors and events have no meaning inside
+it, while the boolean connectives cost nothing (they expand per entity like a single test) and
+cover the cases hosts have (`state is flying or state is docked`, `not state is destroyed`).
+
+**How it compiles** (no engine change), with `F_i` the filter on entity `i`'s slots and `T_i` the
+test on its slot, entities in slot order:
+
+| Selector | As a state | Under `becomes` (selector alone) |
+|---|---|---|
+| `any where F` | `OR_i (F_i and T_i)` | `{ becomes (F_1 and T_1) or ... }`: one edge per entity |
+| `all where F` | `(OR_i F_i) and AND_i (not F_i or T_i)` | the edge of that state |
+| `none where F` | `not OR_i (F_i and T_i)` | the edge of that state |
+| `<entity> where F` | `F and T` | the edge of `F and T` |
+| `<attribute> <value> where F` | one match: as an entity; several: as `any` | the same |
+
+The events follow "Quantifiers on events": `any` quantifies the event, so each entity has its own
+edge of `F_i and T_i`. A pilot that takes off already damaged fires (the filter changed last), a
+flying pilot whose damage crosses fires (the test changed last), and another pilot taking off
+intact makes no edge for anyone. `all` and `none` take the edge of the filtered state.
+
+**`all` with nobody passing the filter.** Logic says `all where F` is vacuously true when no entity
+passes `F`. In a game that reads badly: `pilot(all where state is flying) damage high` would hold,
+and its `becomes` would fire, at the moment the last pilot lands. So `all where F` also requires one
+entity to pass `F`, which is what `all` over a set already does (it needs a member). A pack that
+wants the vacuous reading writes it: `pilot(all where state is flying) damage high or pilot(none)
+state is flying`. `none where F` keeps its plain reading and holds when nobody passes `F` ("no
+flying pilot is damaged" is true with nobody flying).
+
+**Groups refuse a filter** (a parse error, and a compile error for a group built in code): a group
+is a fixed slot set named once, a filter changes every tick, and a group's quantifier comes later
+(`any of g`), so no single slot set would mean the filter. The filter goes in the rule.
+
+**Checks**, each naming the rule: a filter marker the kind does not declare (listing its markers),
+`is` on a numeric marker, a comparator on a categorical one, a value the marker does not declare
+(listing them). A filter error names the marker as a selector would (`pilot(any) state`).
+
+**Provenance.** A level `any` lists each entity's branch and names the tested slot of the ones that
+hold: `((p1.state is flying and p1.damage>=0.7) or (p2.state is flying and p2.damage>=0.7) or
+(p3.state is flying and p3.damage>=0.7)) (matched p2.damage)`. An edge names its entity like any
+per-entity edge: `or#1(becomes (p2.state is flying and p2.damage>=0.7))`. `all` and `none` render
+their expansion. (The `any` expansion carries a marker the evaluator ignores, a one-item `or`
+around the branches, which no written pack can produce; `Condition::per_entity_any`.)
+
+The tests are in `crates/tw-core/tests/entity_selectors.rs` (`a_filter_correlates_...`,
+`all_and_none_with_a_filter_...`, `filtered_events_take_per_entity_edges`).
+
+### Encoding and checks
 
 - **Codes:** a categorical value is stored as its index in the value set. `Snapshot.markers` stays
   a `Vec<f64>`, so the layout does not change.
@@ -394,8 +470,8 @@ As built (step 5):
   markers, one with drift and an explicit `restart`, `window` and `score smoothed by`, a `with`
   clause on a kind marker and on a subject marker, a `host` line), every construct explained in
   comments, and a pack using every selector form (any, all, none, by name, by attribute, `becomes`
-  on any and all, `becomes (... any ...)`, groups from selectors, categorical `is`), one commented
-  rule each.
+  on any and all, `becomes (... any ...)`, groups from selectors, categorical `is`, and since
+  2026-10-03 a `where` filter), one commented rule each.
 - The native Rust template, [crates/tw-ffi/examples/domain_template.rs](../crates/tw-ffi/examples/domain_template.rs)
   (`cargo run -p tw-ffi --example domain_template`): it embeds the pair with `include_str!`,
   builds `Config::from_domain` and `MarkerDomain`, resolves slot and value names once, pushes a
@@ -436,3 +512,9 @@ As built (step 5):
   state (see "How it compiles").
 - (Step 3) An attribute selector matching several entities reads as `any` (see "The rules
   surface").
+
+## Decisions taken on 2026-10-03
+
+- Selectors take a per-entity filter, `kind(<pick> where <filter>)`, so a rule can skip the slots
+  a host does not fill (see "Filters"). `all where F` needs one entity passing `F`; a group refuses
+  a filter.
