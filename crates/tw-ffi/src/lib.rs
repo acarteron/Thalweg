@@ -807,12 +807,15 @@ pub unsafe extern "C" fn tw_engine_ingest(
     })
 }
 
-/// Whether one tick's values can be ingested: every value finite, and every categorical slot (a
-/// `Some(n)` in `value_counts`) holding an integral code in `0..n`.
-/// The largest timestamp magnitude `tw_engine_ingest` accepts: with every stamp within it, no
-/// difference of two stamps can overflow an `i64`.
+/// The largest timestamp magnitude `tw_engine_ingest` accepts. With every stamp within it, the
+/// difference of two stamps exceeds `i64::MAX` in exactly one case (`2^62 - (-2^62)`), by one, and
+/// every consumer subtracts with saturation (the window trim, `WindowSum`, the evaluator), so a
+/// delta can saturate but never wrap. Without the bound a host stamping in nanoseconds since an
+/// arbitrary epoch could wrap a delta into the past.
 const TS_BOUND: i64 = 1 << 62;
 
+/// Whether one tick's values can be ingested: every value finite, and every categorical slot (a
+/// `Some(n)` in `value_counts`) holding an integral code in `0..n`.
 fn admissible(raw: &[f64], value_counts: &[Option<usize>]) -> bool {
     raw.iter().zip(value_counts).all(|(&x, n)| {
         x.is_finite() && n.is_none_or(|n| x >= 0.0 && x.fract() == 0.0 && x < n as f64)
@@ -1044,14 +1047,17 @@ pub unsafe extern "C" fn tw_engine_why(
 // --- utilitaires -------------------------------------------------------------------------------
 
 /// The core's score-to-level banding, exposed so a host that fuses its own score can band it the
-/// same way rather than inventing thresholds.
+/// same way rather than inventing thresholds. Wrapped like every other entry point, although the
+/// banding cannot panic today (a NaN is level 0): the rule is "no panic crosses", not "no panic
+/// crosses from the functions we think can panic".
 #[unsafe(no_mangle)]
 pub extern "C" fn tw_level_of(score: f64) -> u8 {
-    tw_core::level_of(score)
+    catch_unwind(|| tw_core::level_of(score)).unwrap_or(0)
 }
 
 /// Version of this ABI, as a static C string (never freed). Log it at host startup so it is obvious
-/// which binary is actually loaded.
+/// which binary is actually loaded. The only entry point without a `catch_unwind`: it returns the
+/// address of a string baked into the binary and runs no code that can panic.
 #[unsafe(no_mangle)]
 pub extern "C" fn tw_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char

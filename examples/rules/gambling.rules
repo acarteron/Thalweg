@@ -75,7 +75,8 @@ rule level_only:
 
 # --- channels: a forward-looking design surface (NOT yet wired to the runtime) ---------------
 # The drift channel's weights are the live behavioural() drift vector and its actionable rule is
-# the live drift band (level 2 ~= score 45, sustained 3 days). The exposure channel is a SKETCH:
+# the live drift band (level 2 ~= score 45, on the day it is reached: the "3 consecutive active
+# days" sustain applies to the EXPOSURE alert, not to drift). The exposure channel is a SKETCH:
 # the runtime computes absolute terms (avg stake vs a money reference) that are not yet exposed
 # as registry markers, so this approximates them with relative markers. Channels parse + resolve
 # (weights sum to 1.0); they are not claimed equal to the runtime two-channel split.
