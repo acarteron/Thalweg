@@ -1382,10 +1382,17 @@ mod tests {
             "timebase milliseconds\nrule d:\n when a high\n then dampen with half-life 4 seconds\n because \"x\"\n",
         );
         let on = |ms: i64| snap_s(ms, 0.9, 0.0, 0.0);
+        // A level rule reads the current tick's markers, so the context carries them too.
+        let win = |window: Vec<Snapshot>| Toy {
+            markers: vec![0.9, 0.0, 0.0],
+            window,
+            ..Default::default()
+        };
+        let first = p.evaluate(&win(vec![on(0)]));
+        assert_eq!(first.fired.len(), 1, "the rule fires");
         assert_eq!(
-            p.evaluate(&win(vec![on(0)])).dampen,
-            1.0,
-            "no previous tick"
+            first.dampen, 1.0,
+            "no previous tick: nothing to dampen over"
         );
         let per_second = p.evaluate(&win(vec![on(0), on(1000)])).dampen;
         assert!(
