@@ -489,9 +489,17 @@ struct Ctx<'a> {
     values: &'a [f64],
     drift_rising: bool,
     window: &'a [Snapshot],
+    /// Whether `window` still holds every tick of the subject's history. Once the cap or the
+    /// span has trimmed it, the oldest tick has a predecessor the evaluator cannot see, so a
+    /// state holding there is not an edge (see `EvalCtx::window_is_complete`): without this a
+    /// marker high since before the window "rose" again at the oldest tick on every tick.
+    complete: bool,
 }
 
 impl EvalCtx for Ctx<'_> {
+    fn window_is_complete(&self) -> bool {
+        self.complete
+    }
     fn marker(&self, idx: usize) -> f64 {
         self.values.get(idx).copied().unwrap_or(0.0)
     }
@@ -719,6 +727,7 @@ impl Domain for MarkerDomain {
                 values: &st.values,
                 drift_rising: drift,
                 window: &st.window,
+                complete: st.window.len() as i64 == st.tick,
             };
             let outcome = self.pack.evaluate(&ctx);
 

@@ -244,7 +244,8 @@ rule leader_engaged:
 level rule, under `not`, `and` / `or`, a window (`over the last N events`, `at least once`), a
 duration filter (`for at least t`), as an operand of the temporal operators, and under `becomes`,
 whose rising edge is then "the marker took that value" (with no earlier tick, a value that holds
-counts as an edge, as for every state).
+counts as an edge, as for every state, provided the window holds the whole history: see
+"`becomes` at the window's edge").
 
 - **Codes.** The snapshot carries a categorical marker as a CODE: the index of its current value in
   the declared set, as an `f64` (`0.0` for the first value, `1.0` for the second, ...).
@@ -410,6 +411,9 @@ The temporal operators are SORT-CONSTRAINED: `precedes` takes (event, event), `d
 state) - the state-left form is the two-state superposition, the event-left form is
 "event within a run". A mismatch (e.g. `a high precedes becomes b high`, feeding `precedes` a
 state) is a parse error, not a silent miss. `becomes <state>` is the one state -> event lift.
+`overlapping` needs the two states to co-hold for at least one tick: `second` must start while
+`first` still holds, so a state that starts on the tick the other ends (Allen "meets") does not
+overlap it, and the overlap a bound measures is the ticks they share.
 The lower-bound keyword differs per operator (`by` for `precedes`, `for` for `overlapping` /
 `occurs`); `within` is always the upper bound. A bound on `occurs` belongs to the two-state form
 only, where it measures the overlap: an event is an instant with no length, so `<event> occurs
@@ -425,6 +429,20 @@ a marker staying low is absence of MAGNITUDE, not of occurrence. It still combin
 already-computed scalars and their history - it never inspects a raw domain event - so the
 no-CEP-over-raw-events principle holds. The `no` keyword stays unreserved (a marker named `no`
 parses as a predicate): it is read as the operator only when an event follows (`no becomes ...`).
+
+### `becomes` at the window's edge
+
+An edge needs a tick before it. The oldest tick of the window has one only when the window holds
+the subject's whole history: there it is the first observation, and a state on at it is an edge
+(undefined -> true). A host that caps or trims its window says so through
+`EvalCtx::window_is_complete` (default `true`: the whole history), and an oldest tick whose
+predecessor was trimmed is then NO edge, since a state on there cannot be told from one that was
+already on before the window. Every operator takes its edges from this one rule, `for <duration>`
+holds included. Without it a plateau older than the window "rose" again at the oldest tick on
+every tick: `becomes a high precedes within 1 second becomes b high` fired with a 1 s gap when the
+true gap was 10 s, and `no becomes b high during a high` broke the moment b's old plateau slid to
+the window's edge. The cost is that a trimmed window must keep one tick before any edge a rule
+needs; `tw-markers` keeps the newest tick at or before its horizon for that reason.
 
 Nesting is bounded: an expression may nest at most 64 levels deep (`tw_lang::parser::
 MAX_NESTING`), counting each `(` or `{`, each `no` prefix, each temporal operator of an infix chain
@@ -545,6 +563,7 @@ pub trait EvalCtx {
     fn quantile(&self, idx: usize, q: f64) -> f64 { INF }   // calibrated table (unlabelled data)
     fn window(&self) -> &[Snapshot] { &[] }                 // recent ticks, most recent LAST
     fn now_seconds(&self) -> i64 { 0 }                      // current tick, in timebase units
+    fn window_is_complete(&self) -> bool { true }           // window() is the whole history (nothing trimmed)
     fn score(&self) -> f64 { 0.0 }                          // a channel's banded score
     fn score_quantile(&self, q: f64) -> f64 { INF }         // population quantile of the score
 }
@@ -620,10 +639,9 @@ rule loss_alarm:
   its effect is a parse error. The duration is above 0, in the units of the pack's `timebase` (a
   whole number of them, like every temporal bound).
 - It is evaluated statelessly, like the rest of the language: each tick, the evaluator looks back
-  over the window for the event (`CompiledPack::max_hold` gives the longest hold). The OLDEST tick
-  of the window is never taken as a past firing, since its predecessor is gone and an edge there
-  cannot be told from a state that was already on. A window must therefore cover the hold plus a
-  tick. `tw-markers` keeps that tick when its window is a duration (the newest tick at or before
+  over the window for the event (`CompiledPack::max_hold` gives the longest hold). An edge at the
+  oldest tick of a trimmed window is not one (see "`becomes` at the window's edge"), so a window
+  must cover the hold plus a tick. `tw-markers` keeps that tick when its window is a duration (the newest tick at or before
   the horizon stays), and refuses a `window <duration>` shorter than the longest hold, or than
   the furthest back any rule of the pack reaches (`CompiledPack::max_units_span`): its longest
   `over the last <duration>`, run-length filter (`for at least t`, `less than t`) or lower bound

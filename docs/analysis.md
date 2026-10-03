@@ -99,7 +99,7 @@ What a reader can check in this repository, as of 2026-10-03.
   declared in the hand-written header and exercised by the C smoke test), `tw-gambling`,
   `tw-fraud`, `tw-eval`, `tw-connectors` (synthetic sources only), `tw-wasm` and `tw-demo`. Only
   `tw-ffi` carries a version.
-- **Tests.** 348 pass, 0 fail, run on this date, plus the C smoke test; clippy is clean with
+- **Tests.** 383 pass, 0 fail, run on this date, plus the C smoke test; clippy is clean with
   warnings as errors. Golden digests guard the evaluator (60 cases) and the engine path;
   `TW_BLESS=1` rewrites them.
 - **CI.** Format, clippy, tests, docs, the C smoke test against `libtw_ffi.a`, and a wasm32 build.
