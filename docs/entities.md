@@ -626,8 +626,9 @@ written to every recording, and buy no verdict.
   entity.
 - **What the C++ keeps.** The migration removed the host's domain parser (about 530 lines), not its
   business logic: `crew-size`, the `full` constants and the derived values are still computed and
-  pushed by the host. Counts stay out of rules by design, and derivations are the subject of
-  [computed-markers.md](computed-markers.md), not yet shipped.
+  pushed by the host. Counts stay out of rules by design; derivations now have their place in the
+  `.domain` (computed markers, tw-ffi 0.8.0, "Computed markers" above), which the host's next
+  step can adopt.
 
 ## Non-goals
 
