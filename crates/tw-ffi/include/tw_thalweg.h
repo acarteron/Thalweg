@@ -122,9 +122,17 @@ TW_STATIC_ASSERT(offsetof(TwVerdict, flags) == 40, "TwVerdict.flags a bouge");
  */
 double tw_selftest(uint32_t ticks);
 
-/* Version of this ABI, which is the tw-ffi crate version ("0.8.0"): one number for both, bumped
- * (minor, in 0.x) whenever the C surface or the .domain / .rules it accepts grows. Static C string,
- * never freed. Log it at startup. */
+/* Version of this ABI, which is the tw-ffi crate version ("0.8.1"): one number for both, bumped
+ * (minor, in 0.x) whenever the C surface or the .domain / .rules it accepts grows, and (patch)
+ * when only what a pack fires changes. Static C string, never freed. Log it at startup.
+ *
+ * 0.8.1 adds no entry point. Two evaluator fixes make packs fire LESS, never more: a state already
+ * on at the oldest tick the window still holds is no longer read as a `becomes` (it rose before
+ * the window, and re-read as an edge it fired `precedes`, `occurs` and `no ... during` again on
+ * every tick once the real edge had slid out), and `overlapping` requires the two states to hold
+ * together for at least one tick (a state starting on the tick the other ends is Allen "meets",
+ * and it passed). A pack whose behaviour changes between 0.8.0 and 0.8.1 was firing on one of
+ * those two artefacts. */
 const char *tw_version(void);
 
 /* The core's score-to-level banding, for a host that fuses a score of its own. */
