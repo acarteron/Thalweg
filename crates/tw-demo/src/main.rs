@@ -24,8 +24,9 @@ fn narrate(profile: Profile) {
 
     let mut assessments: Vec<Assessment> = Vec::new();
     for ev in events {
+        // One assessment per calendar day: a day without events comes as a gap day.
         if let Some(a) = engine.ingest(ev) {
-            assessments.push(a);
+            assessments.extend(a.into_days());
         }
     }
     if let Some(a) = engine.flush("demo") {

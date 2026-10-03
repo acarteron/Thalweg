@@ -176,13 +176,11 @@ pub struct GamblingState {
     /// First day the account reached an actionable DRIFT level (unchanged meaning: the drift
     /// channel only). The exposure channel and the combined alert are tracked separately below.
     ///
-    /// It can be a PADDED day: a day without any event, closed as a zero-activity day when the
-    /// next event arrived (see `close_missing_days`). Such a day is scored exactly like an
-    /// explicit empty day would be, so a sparse feed and its densified twin agree, but no
-    /// assessment is emitted for it. A reader that joins this day to the emitted assessments
-    /// (a case file, `tw_eval`'s score series) must expect to find none for it; the shape that
-    /// produces it is a single acute day followed by absence, with the smoothing still catching
-    /// up (pinned by `the_first_flag_day_may_be_a_padded_day_the_stream_did_not_emit`).
+    /// It can be a day without any event, closed as a zero-activity day when the next event
+    /// arrived (see `close_missing_days`), scored exactly like an explicit empty day so a sparse
+    /// feed and its densified twin agree. Such a day is reported in the `gap_days` of the
+    /// assessment emitted in the same call, so the day named here is always a day the output
+    /// shows (pinned by `a_first_flag_on_an_empty_day_is_a_day_the_output_shows`).
     pub first_flag_day: Option<i64>,
     /// First day the chronic-exposure channel raised a SUSTAINED actionable alert (the exposure
     /// band held for `EXPOSURE_SUSTAIN` (3) consecutive active days - see `close_and_assess`).
@@ -359,15 +357,19 @@ impl Gambling {
     /// days`) is taken by position over one entry per closed day, so the days strictly between
     /// `last` (the last closed day) and `day` that had NO event are closed here as zero-activity
     /// days: the history, EMA, drift detector and DSL snapshots then advance exactly as if the feed
-    /// had emitted an explicit empty day. Their assessments are not emitted (none was before).
+    /// had emitted an explicit empty day. Their assessments are returned, in day order, for the
+    /// caller to report ([`Assessment::gap_days`]): they used to be dropped, and then a first-flag
+    /// day could be a day no output showed.
     /// Bounded by HISTORY_CAP: an absence that long has already zeroed every window, so padding
     /// further would only burn time on untrusted timestamps.
-    fn close_missing_days(&self, st: &mut GamblingState, last: i64, day: i64) {
+    fn close_missing_days(&self, st: &mut GamblingState, last: i64, day: i64) -> Vec<Assessment> {
         let gap = (day - last - 1).min(HISTORY_CAP as i64);
-        for missing in last + 1..=last + gap {
-            self.start_day(st, missing);
-            self.close_and_assess(st);
-        }
+        (last + 1..=last + gap)
+            .map(|missing| {
+                self.start_day(st, missing);
+                self.close_and_assess(st)
+            })
+            .collect()
     }
 
     fn start_day(&self, st: &mut GamblingState, day: i64) {
@@ -624,6 +626,8 @@ impl Gambling {
             } else {
                 messages::exposure_message_for(exposure_level)
             },
+
+            gap_days: Vec::new(),
         }
     }
 }
@@ -670,15 +674,21 @@ impl Domain for Gambling {
         let mut out = None;
         match st.cur_day {
             Some(d) if day > d => {
-                out = Some(self.close_and_assess(st));
-                self.close_missing_days(st, d, day);
+                let mut closed = self.close_and_assess(st);
+                closed.gap_days = self.close_missing_days(st, d, day);
+                out = Some(closed);
                 self.start_day(st, day);
             }
             None => {
                 // After a flush or a watermark close the open day is gone, but the days between the
-                // last closed one and this event are just as missing.
+                // last closed one and this event are just as missing. No day with activity closes
+                // in this call, so the first padded day carries the others.
                 if let Some(c) = st.closed_through {
-                    self.close_missing_days(st, c, day);
+                    let mut gap = self.close_missing_days(st, c, day).into_iter();
+                    out = gap.next().map(|mut first| {
+                        first.gap_days = gap.collect();
+                        first
+                    });
                 }
                 self.start_day(st, day);
             }
@@ -981,11 +991,17 @@ mod tests {
     /// Feeds `events` through a fresh state, returning every emitted assessment and the state.
     fn run(dom: &Gambling, events: &[PlayerEvent]) -> (Vec<Assessment>, GamblingState) {
         let mut st = GamblingState::default();
+        // One assessment per calendar day: each emitted day followed by its gap.
         let mut out: Vec<Assessment> = events
             .iter()
             .filter_map(|e| dom.ingest(&mut st, e))
+            .flat_map(Assessment::into_days)
             .collect();
-        out.extend(dom.flush(&mut st));
+        out.extend(
+            dom.flush(&mut st)
+                .into_iter()
+                .flat_map(Assessment::into_days),
+        );
         (out, st)
     }
 
@@ -1075,8 +1091,15 @@ mod tests {
 
         let mut st_b = GamblingState::default();
         let mut by_watermark = Vec::new();
+        // Both runs read one assessment per calendar day, gap days included: the watermark run
+        // emits its gaps from the first padded day, the event run from the day the gap follows,
+        // and the two series must still match day for day.
         for e in &events {
-            by_watermark.extend(dom.ingest(&mut st_b, e));
+            by_watermark.extend(
+                dom.ingest(&mut st_b, e)
+                    .into_iter()
+                    .flat_map(Assessment::into_days),
+            );
             let next_midnight = (e.day() + 1) * SECONDS_PER_DAY;
             by_watermark.extend(dom.advance_to(&mut st_b, next_midnight));
         }

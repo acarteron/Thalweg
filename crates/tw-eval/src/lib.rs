@@ -31,6 +31,17 @@ pub trait Outcome {
     fn exposure(&self) -> f64 {
         0.0
     }
+    /// Further assessments the same emission carries, later in time than this one: what a
+    /// bucketing domain closed in the same call without an event of their own (gambling's empty
+    /// days). The harness records them after this one, so the score series has a point for every
+    /// time the domain scored. Empty by default, which is right for a domain that emits once per
+    /// scored event (fraud, the marker domain).
+    fn followed_by(&self) -> &[Self]
+    where
+        Self: Sized,
+    {
+        &[]
+    }
 }
 
 /// What the harness reads from a subject's final state: the ground-truth incident/fraud
@@ -428,10 +439,10 @@ pub fn best_operating_point(points: &[(f64, bool)], fpr_budget: f64) -> Option<(
 /// (account, timestamp), and the subjects are reported sorted by account.
 ///
 /// Two sources feed a [`Subject`]: the flag times come from the domain's STATE (`Labeled`) and
-/// the score series from the EMITTED assessments (`Outcome`). A domain that scores days it
-/// never emits (the gambling domain pads the days between two events) can therefore name a
-/// first-flag time that `series` has no point for; `default_confusion` and the leads then see a
-/// flag that `first_cross` and `operating_point` cannot (docs/improvements.md, G1).
+/// the score series from the EMITTED assessments (`Outcome`, with what each carries in
+/// [`Outcome::followed_by`]). A domain must report every time it scores, or the state could
+/// name a flag time the series has no point for, and `default_confusion` would count a flag
+/// that `first_cross` and `operating_point` cannot find (docs/improvements.md, G1).
 pub fn evaluate<D>(domain: D, events: Vec<D::Event>) -> Report
 where
     D: Domain,
@@ -451,9 +462,13 @@ where
     let mut engine = Engine::new(domain);
     let mut series: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
     let mut exposure: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
-    let record = |a: &D::Assessment,
-                  series: &mut HashMap<String, Vec<(i64, f64)>>,
-                  exposure: &mut HashMap<String, Vec<(i64, f64)>>| {
+    // An emitted assessment, then whatever it carries after it (`Outcome::followed_by`), so the
+    // series holds every point the domain scored, in time order.
+    fn record<A: Outcome>(
+        a: &A,
+        series: &mut HashMap<String, Vec<(i64, f64)>>,
+        exposure: &mut HashMap<String, Vec<(i64, f64)>>,
+    ) {
         series
             .entry(a.subject().to_string())
             .or_default()
@@ -462,7 +477,10 @@ where
             .entry(a.subject().to_string())
             .or_default()
             .push((a.time(), a.exposure()));
-    };
+        for f in a.followed_by() {
+            record(f, series, exposure);
+        }
+    }
     for ev in events {
         if let Some(a) = engine.ingest(ev) {
             record(&a, &mut series, &mut exposure);

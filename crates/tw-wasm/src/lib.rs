@@ -76,7 +76,8 @@ const ACCOUNT: &str = "scope";
 /// Run one trajectory through the real gambling engine and return one assessment per closed day.
 ///
 /// Input: a JSON array of `InEvent`, one entry per day, days strictly increasing. Output: a JSON
-/// array of `OutAssessment` in day order. Throws (returns `Err`) on a JSON parse error, on a day
+/// array of `OutAssessment` in day order, one per calendar day from the first to the last: a day
+/// missing from the input comes back scored as a zero-activity day. Throws (returns `Err`) on a JSON parse error, on a day
 /// that is not after the previous one, and on a day too large to express in epoch seconds.
 #[wasm_bindgen]
 pub fn run_trajectory(events_json: &str) -> Result<String, JsValue> {
@@ -126,8 +127,10 @@ fn trajectory(events_json: &str) -> Result<String, String> {
                 products: ev.products,
             },
         };
+        // A gap in the input days comes back as the closed day's `gap_days`: flattened, so the
+        // output keeps one assessment per calendar day.
         if let Some(a) = engine.ingest(player_event) {
-            assessments.push(a);
+            assessments.extend(a.into_days());
         }
     }
     if let Some(a) = engine.flush(ACCOUNT) {
@@ -185,8 +188,10 @@ mod tests {
         format!("[{}]", items.join(","))
     }
 
+    /// Every calendar day comes back, the days missing from the input included: they are scored
+    /// as zero-activity days, as the domain closes them, and the page can draw them.
     #[test]
-    fn increasing_days_give_one_assessment_each() {
+    fn increasing_days_give_one_assessment_per_calendar_day() {
         let out = trajectory(&days(&[1, 2, 5])).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let got: Vec<i64> = v
@@ -195,7 +200,7 @@ mod tests {
             .iter()
             .map(|a| a["day"].as_i64().unwrap())
             .collect();
-        assert_eq!(got, vec![1, 2, 5]);
+        assert_eq!(got, vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
