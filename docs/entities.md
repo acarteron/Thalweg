@@ -85,7 +85,14 @@ domain      = { kind | entity | marker | setting | host } ;
 kind        = "kind" name ":" marker { marker } ;      (* markers indented deeper than "kind" *)
 entity      = "entity" name "is" name [ "with" attribute { "," attribute } ] ;
 attribute   = name name ;                              (* attribute name, then its value *)
-marker      = "marker" name { [ "," ] clause } [ [ "," ] metadata ] ;
+marker      = "marker" name [ "=" formula ] { [ "," ] clause } [ [ "," ] metadata ] ;
+formula     = comparison | "sum" "of" operand "over" duration ;   (* computed marker *)
+comparison  = expr [ ">" expr ] ;                      (* 1.0 when it holds, else 0.0 *)
+expr        = term { ( "+" | "-" ) term } ;
+term        = factor { ( "*" | "/" ) factor } ;
+factor      = number | operand | "(" comparison ")"
+            | ( "min" | "max" ) "(" comparison "," comparison ")" ;
+operand     = name | name "." name ;                   (* a marker declared above *)
 clause      = "is" "one" "of" "[" name { "," name } "]"   (* categorical *)
             | "smoothed" smoothing                        (* per tick, or on the time axis *)
             | "weight" number                             (* share of the base score *)
@@ -133,6 +140,51 @@ name        = ident without "." ;
 - **What stays per tick.** The drift detector (Page-Hinkley) still counts ticks; see
   [computed-markers.md](computed-markers.md), last section. The bonus of an edge rule, one tick by
   default, is held for a duration with `for` ([rules-dsl.md](rules-dsl.md)).
+
+### Computed markers
+
+A marker with `= <formula>` is COMPUTED (tw-ffi 0.8.0): the host does not push it, the domain
+derives it each tick from markers declared above it. The host then pushes its raw observations
+(states, counters) and the whole derivation lives in the reviewed text:
+
+```
+marker pings                                              # pushed: pings heard this tick
+marker ping = pings > 0                                   # an impulse: 1 or 0
+marker exposure = pings > 0, smoothed with half-life 2.4 seconds weight 0.6
+marker sweep = sum of pings over 20 seconds               # a count over a duration
+marker regime = sweep, drift 0.02 1.0                     # the same value, maintained again
+```
+
+- **Operations.** `+ - * /`, `min(a, b)`, `max(a, b)`, one comparison `a > b` (`1.0` or `0.0`,
+  never holding when a side is NaN), parentheses and numbers; and `sum of <marker> over
+  <duration>`, the sum of the operand's maintained values over a half-open span of the host's axis
+  ending now (a subject younger than the span sums what it has). Nothing else: no conditional, no
+  function of the user's, no other subject. A marker may simply name another (`regime = sweep`) to
+  maintain the same value a second way. The grammar lives in `tw_lang::formula`, read by the
+  `.domain` parser only: the `.rules` parser never sees a formula, so rules combine markers and
+  never compute them.
+- **Operands** are markers declared ABOVE the computed one (so there is no cycle and the evaluation
+  order is the file order), numeric (a categorical code is not a magnitude), of the same subject:
+  a subject marker or an `entity.marker` slot at subject level, the kind's own markers inside a
+  `kind` (each entity then computes its own). A name declared below, unknown, or categorical is an
+  error with its line. An operand is read as MAINTAINED this tick (after its own smoothing).
+- **Not a slot.** Computed markers take the indices after every pushed slot, in file order
+  (`DomainSpec::computed`, `DomainSpec::pushed_count`, `DomainSpec::index_count`): the value array
+  a host pushes stays the pushed slots, the pushed indices do not move, and the pack,
+  `slot_index` and the debug reads find a computed marker by name. A computed marker is numeric
+  and takes every clause (`smoothed`, `weight`, `drift`, `with`).
+- **Maintained like a push.** `tw-markers` evaluates the formula, then applies the marker's own
+  smoothing. A non-finite result (a division by zero) is no evidence, like a non-finite push: a
+  smoothed marker keeps its value, a raw one holds nothing a rule can match. A `sum` keeps its own
+  history per subject (`tw_core::WindowSum`), bounded by the duration, summed in a fixed order so
+  the same ticks give the same sum bit for bit; its duration follows the pack's axis like a
+  half-life, and a mismatch is refused when the pair compiles.
+- **Explained.** When a rule that read a computed marker fires, the verdict's `why` prints the
+  derivation after the witness: `sonar_sweep[sweep >= 1.5 @ 42s; sweep = sum of pings over 20
+  seconds = 3]`. Built only for fired rules, like the rest of provenance.
+- **C ABI.** `tw_engine_ingest` takes the pushed values only (`tw_config_slot_count`);
+  `tw_config_slot_name` names every index, pushed then computed; `tw_engine_marker` reads a computed
+  value. See `tw_thalweg.h`, "COMPUTED MARKERS".
 
 - **Where a kind ends.** The lexer is not indentation-sensitive, but it records each token's column,
   and the parser uses it at one place only: a `marker` belongs to the `kind` above it when the
@@ -581,8 +633,8 @@ written to every recording, and buy no verdict.
 
 - Dynamic entities (runtime membership), cross-subject joins and windowed counts in rules. These
   stay out for the reasons in [rules-dsl.md](rules-dsl.md) (non-goals) and [analysis.md](analysis.md).
-  Counts and arithmetic can be computed in the domain instead: see
-  [computed-markers.md](computed-markers.md).
+  Counts and arithmetic are computed in the domain instead ("Computed markers" above,
+  [computed-markers.md](computed-markers.md)).
 
 ## Work items, in order
 

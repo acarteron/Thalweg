@@ -7,7 +7,7 @@
 mod template;
 
 use template::{Host, Tick};
-use tw_lang::compile_with_domain;
+use tw_lang::{AxisLength, compile_with_domain};
 
 const WATCH_DOMAIN: &str = include_str!("../../../examples/domains/watch.domain");
 const WATCH_RULES: &str = include_str!("../../../examples/domains/watch.rules");
@@ -119,6 +119,7 @@ fn a_bad_name_in_the_script_is_reported() {
 #[test]
 fn the_watch_conversion_compiles() {
     let (spec, pack) = compile_with_domain(WATCH_RULES, WATCH_DOMAIN).unwrap();
+    // The host pushes the vessel states and three counters; the rest is computed and follows.
     let slots: Vec<&str> = spec.slots().iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
         slots,
@@ -128,24 +129,36 @@ fn the_watch_conversion_compiles() {
             "wing-2.state",
             "wing-3.state",
             "wing-4.state",
-            "ping",
-            "exposure",
-            "strain",
-            "hit",
-            "sweep"
+            "pings",
+            "losses",
+            "hits"
         ]
     );
-    assert_eq!((spec.window, spec.score_alpha), (Some(96), Some(0.5)));
+    let computed: Vec<&str> = spec.computed().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(computed, ["ping", "exposure", "strain", "hit", "sweep"]);
+    assert_eq!(spec.slot_index("sweep"), Some(12));
+    assert_eq!(
+        spec.formula_text(12).as_deref(),
+        Some("sum of pings over 20 seconds")
+    );
+    assert_eq!(
+        (spec.window_span, spec.score_half_life),
+        (
+            Some(AxisLength::Seconds(96.0)),
+            Some(AxisLength::Seconds(1.0))
+        )
+    );
     assert_eq!(pack.compiled.len() + pack.simple.len(), 8);
 }
 
-/// Two pings ten seconds apart make the patrol converge (the host counts `sweep`); a lost vessel
-/// calls reinforcements, and the lead's loss regroups the wings.
+/// Two pings two seconds apart make the patrol converge (the domain counts `sweep` from the pushed
+/// `pings`); a lost vessel calls reinforcements, and the lead's loss regroups the wings. The host
+/// pushes counters only: `ping`, `exposure`, `strain` and `sweep` are derived.
 #[test]
 fn the_watch_conversion_replays() {
     let quiet = Tick {
         states: &[],
-        numbers: &[("ping", 0.0)],
+        numbers: &[("pings", 0.0)],
     };
     let script = [
         // 1: on patrol; the last three slots are empty for a patrol of two.
@@ -160,30 +173,30 @@ fn the_watch_conversion_replays() {
         // 2: a ping heard.
         Tick {
             states: &[("lead.state", "searching")],
-            numbers: &[("ping", 1.0), ("exposure", 1.0), ("sweep", 1.0)],
+            numbers: &[("pings", 1.0)],
         },
         Tick {
             states: &[],
-            numbers: &[("ping", 0.0), ("exposure", 0.0)],
+            numbers: &[("pings", 0.0)],
         },
         // 4: a second ping within twenty seconds: converge.
         Tick {
             states: &[],
-            numbers: &[("ping", 1.0), ("exposure", 1.0), ("sweep", 2.0)],
+            numbers: &[("pings", 1.0)],
         },
         // 5: the wing is lost.
         Tick {
             states: &[("wing-1.state", "lost")],
-            numbers: &[("ping", 0.0), ("exposure", 0.0), ("strain", 1.0)],
+            numbers: &[("pings", 0.0), ("losses", 1.0)],
         },
         // 6: the lead is lost.
         Tick {
             states: &[("lead.state", "lost")],
-            numbers: &[("strain", 1.0)],
+            numbers: &[],
         },
         Tick {
             states: &[],
-            numbers: &[("strain", 0.0)],
+            numbers: &[("losses", 0.0)],
         },
         quiet,
     ];
@@ -198,7 +211,20 @@ fn the_watch_conversion_replays() {
         "{}",
         verdicts[4].why
     );
-    assert!(verdicts[1].why.contains("ping_heard["));
+    assert!(
+        verdicts[1]
+            .why
+            .contains("ping_heard[ping >= 0.5 @ 2s; ping = pings > 0 = 1]"),
+        "{}",
+        verdicts[1].why
+    );
+    assert!(
+        verdicts[3]
+            .why
+            .contains("sweep = sum of pings over 20 seconds = 2"),
+        "{}",
+        verdicts[3].why
+    );
     assert!(
         verdicts[3].score > verdicts[1].score,
         "pings raise vigilance"

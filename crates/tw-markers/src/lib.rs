@@ -20,17 +20,21 @@
 //! host that pushed pre-smoothed values would be reimplementing the core in C++, badly, and the
 //! determinism guarantee would leave with it.
 //!
-//! What the host gives up versus a hand-written domain: arithmetic between markers. A domain in
-//! Rust can compute `momentum = fast - slow`; here the host computes that itself and pushes it as
-//! its own marker. That is the honest boundary of a declarative surface.
+//! Arithmetic between markers is declared, not pushed: a `.domain` may compute a marker from the
+//! ones declared above it (`marker ping = pings > 0`, `marker sweep = sum of pings over 20
+//! seconds`, see `tw_lang::formula`). The host pushes its raw observations, the pushed slots; the
+//! computed markers take the indices after them and this crate evaluates them each tick, in file
+//! order, before their own smoothing, so the whole derivation lives in the reviewed text and the
+//! explanation can print it.
 
 use std::collections::HashMap;
 
-use tw_core::{Domain, Ema, Event, PageHinkley, fuse_parts, half_life_alpha};
+use tw_core::{Domain, Ema, Event, PageHinkley, WindowSum, fuse_parts, half_life_alpha};
 use tw_lang::{
     AxisLength, CompiledPack, DomainSpec, EvalCtx, IndicatorRegistry, MarkerType, Snapshot,
     Timebase,
 };
+use tw_lang::{Formula, RuleRef, eval_expr, trigger_markers};
 
 /// How the core maintains one marker across the stream.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,14 +167,14 @@ impl Config {
     /// ticks, 0.25). The parser has already checked them, with the bounds the C setters apply, and the
     /// setters still override them.
     pub fn from_domain(spec: DomainSpec) -> Self {
-        let mut markers = Vec::with_capacity(spec.slots().len());
+        let mut markers = Vec::with_capacity(spec.index_count());
         let mut drift = None;
-        for (i, slot) in spec.slots().iter().enumerate() {
-            let decl = spec
-                .slot_marker(i)
-                .expect("chaque emplacement a sa declaration");
+        // The pushed slots, then the computed markers: one `MarkerSpec` per index.
+        for i in 0..spec.index_count() {
+            let decl = spec.slot_marker(i).expect("chaque indice a sa declaration");
+            let name = spec.marker_name(i).expect("chaque indice a son nom");
             markers.push(match &decl.ty {
-                MarkerType::Categorical(_) => MarkerSpec::raw(slot.name.clone()),
+                MarkerType::Categorical(_) => MarkerSpec::raw(name),
                 MarkerType::Numeric(n) => {
                     if let Some(d) = n.drift {
                         drift = Some(DriftSpec {
@@ -186,7 +190,7 @@ impl Config {
                         (None, None) => Smoothing::Raw,
                     };
                     MarkerSpec {
-                        name: slot.name.clone(),
+                        name: name.to_string(),
                         smoothing,
                         weight: n.weight,
                     }
@@ -208,6 +212,15 @@ impl Config {
             window_span: spec.window_span,
             domain: Some(spec),
         }
+    }
+
+    /// How many values a host pushes each tick: the pushed slots of the `.domain`, or every marker
+    /// of a config declared marker by marker. The computed markers of a `.domain` are the indices
+    /// from here to `markers.len()`.
+    pub fn pushed_count(&self) -> usize {
+        self.domain
+            .as_ref()
+            .map_or(self.markers.len(), DomainSpec::pushed_count)
     }
 
     /// The size of the value set of marker `idx` if it is categorical, `None` if it is numeric or
@@ -265,12 +278,12 @@ impl Config {
             }
         }
         if let Some(spec) = &self.domain {
-            let slots = spec.slots();
-            let mirrors = slots.len() == self.markers.len()
-                && slots
+            let mirrors = spec.index_count() == self.markers.len()
+                && self
+                    .markers
                     .iter()
-                    .zip(&self.markers)
-                    .all(|(s, m)| s.name == m.name);
+                    .enumerate()
+                    .all(|(i, m)| spec.marker_name(i) == Some(m.name.as_str()));
             if !mirrors {
                 return Err(
                     "les marqueurs ne correspondent plus aux emplacements du domaine".to_string(),
@@ -333,7 +346,8 @@ impl IndicatorRegistry for Registry<'_> {
     }
 }
 
-/// One tick pushed by the host: the raw value of every declared marker, for one subject.
+/// One tick pushed by the host: the raw value of every PUSHED marker, for one subject
+/// ([`Config::pushed_count`] values, in slot order; the computed markers are not pushed).
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub subject: String,
@@ -388,6 +402,8 @@ pub struct Verdict {
 pub struct State {
     /// One [`Ema`] per marker (unused entries stay idle for raw markers).
     emas: Vec<Ema>,
+    /// One [`WindowSum`] per marker (idle for every marker that is not a `sum ... over`).
+    sums: Vec<WindowSum>,
     drift: Option<PageHinkley>,
     score_ema: Ema,
     /// Maintained (post-smoothing) values of the current tick.
@@ -446,6 +462,10 @@ pub struct MarkerDomain {
     /// The window span and the score half-life, in the units the host stamps.
     span: Option<f64>,
     score_half_life: Option<f64>,
+    /// Per marker, its formula when it is computed (`None` for a pushed slot), and the span of a
+    /// `sum ... over` in the units the host stamps.
+    formulas: Vec<Option<Formula<usize>>>,
+    sum_spans: Vec<Option<f64>>,
 }
 
 impl MarkerDomain {
@@ -479,6 +499,19 @@ impl MarkerDomain {
             .collect::<Result<Vec<_>, _>>()?;
         let span = axis(config.window_span, "fenetre")?;
         let score_half_life = axis(config.score_half_life, "demi-vie du score")?;
+        let formulas: Vec<Option<Formula<usize>>> = (0..config.markers.len())
+            .map(|i| config.domain.as_ref().and_then(|d| d.formula(i).cloned()))
+            .collect();
+        let sum_spans = formulas
+            .iter()
+            .enumerate()
+            .map(|(i, f)| match f {
+                Some(Formula::Sum { over, .. }) => {
+                    axis(Some(*over), &format!("somme de {}", config.markers[i].name))
+                }
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         // A held effect (`then ... for <duration>`) is cut short by a window that does not cover
         // it, and a condition `over the last <duration>` longer than the window can never hold:
         // the history never reaches its cutoff. The trim keeps one tick at or before the horizon
@@ -506,11 +539,18 @@ impl MarkerDomain {
             half_lives,
             span,
             score_half_life,
+            formulas,
+            sum_spans,
         })
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// How many values a [`Sample`] carries: [`Config::pushed_count`].
+    pub fn pushed_count(&self) -> usize {
+        self.config.pushed_count()
     }
 
     /// The unit the compiled pack expresses its temporal bounds in. A host reads this to check
@@ -531,6 +571,7 @@ impl Domain for MarkerDomain {
         let n = self.config.markers.len();
         State {
             emas: (0..n).map(|_| Ema::new()).collect(),
+            sums: (0..n).map(|_| WindowSum::new()).collect(),
             values: vec![0.0; n],
             drift: self
                 .config
@@ -549,11 +590,21 @@ impl Domain for MarkerDomain {
             .map_or(0.0, |prev| ev.ts.saturating_sub(prev) as f64);
         st.last_ts = Some(ev.ts);
 
-        // 1. Maintain every marker. This is the part a host must not do for itself: the smoothing
-        // state is what makes the series comparable across ticks, and it has to live somewhere
-        // deterministic.
+        // 1. Maintain every marker, in index order: the pushed slots read the sample, a computed
+        // marker reads the MAINTAINED values of the markers declared above it (already updated this
+        // tick, since their indices are smaller). This is the part a host must not do for itself:
+        // the smoothing state is what makes the series comparable across ticks, and it has to live
+        // somewhere deterministic.
         for (i, spec) in self.config.markers.iter().enumerate() {
-            let raw = ev.raw.get(i).copied().unwrap_or(0.0);
+            let raw = match &self.formulas[i] {
+                None => ev.raw.get(i).copied().unwrap_or(0.0),
+                Some(Formula::Expr(e)) => eval_expr(e, &|j: &usize| st.values[*j]),
+                Some(Formula::Sum { operand, .. }) => {
+                    let x = st.values[*operand];
+                    let span = self.sum_spans[i].expect("convertie au chargement");
+                    st.sums[i].update(ev.ts, x, span)
+                }
+            };
             st.values[i] = match spec.smoothing {
                 Smoothing::Raw => raw,
                 Smoothing::Ema { alpha } => st.emas[i].update(raw, alpha),
@@ -603,21 +654,29 @@ impl Domain for MarkerDomain {
             };
             let outcome = self.pack.evaluate(&ctx);
 
-            // Provenance is rendered here, while the context that produced it is still alive.
+            // Provenance is rendered here, while the context that produced it is still alive. A
+            // rule that read a COMPUTED marker also gets that marker's formula and value, so the
+            // explanation does not stop at a name whose derivation nobody can see.
             let why = outcome
                 .fired
                 .iter()
                 .map(|f| {
                     let e = self.pack.explain(f, &ctx);
-                    match e.witness.at_seconds {
+                    let mut text = match e.witness.at_seconds {
                         Some(s) => format!(
-                            "{}[{} @ {s}{}]",
+                            "{}[{} @ {s}{}",
                             e.id,
                             e.witness.detail,
                             self.pack.timebase.suffix()
                         ),
-                        None => format!("{}[{}]", e.id, e.witness.detail),
+                        None => format!("{}[{}", e.id, e.witness.detail),
+                    };
+                    for d in self.derivations_read(f, &st.values) {
+                        text.push_str("; ");
+                        text.push_str(&d);
                     }
+                    text.push(']');
+                    text
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
@@ -659,6 +718,28 @@ impl Domain for MarkerDomain {
     fn flush(&self, st: &mut State) -> Option<Verdict> {
         // No trailing bucket to close: every tick already produced its verdict.
         Some(st.last.clone())
+    }
+}
+
+impl MarkerDomain {
+    /// `name = formula = value` for every computed marker the fired rule reads, in reading order.
+    /// Empty for a rule that reads pushed markers only, and for a config without a domain.
+    fn derivations_read(&self, fired: &tw_lang::Fired, values: &[f64]) -> Vec<String> {
+        let Some(spec) = &self.config.domain else {
+            return Vec::new();
+        };
+        let read: Vec<usize> = match fired.rule {
+            RuleRef::Simple(i) => vec![self.pack.simple[i].marker],
+            RuleRef::Compiled(i) => trigger_markers(&self.pack.compiled[i].when),
+        };
+        read.into_iter()
+            .filter_map(|i| {
+                let formula = spec.formula_text(i)?;
+                let name = spec.marker_name(i)?;
+                let value = values.get(i).copied().unwrap_or(0.0);
+                Some(format!("{name} = {formula} = {value}"))
+            })
+            .collect()
     }
 }
 
@@ -846,6 +927,180 @@ rule warm:
         assert!(bonuses[4] > 0.0, "{bonuses:?}");
         let window = &engine.state("s").unwrap().window;
         assert_eq!(window.first().map(|s| s.seconds), Some(1000));
+    }
+
+    /// A domain whose host pushes raw counters and whose impulses, smoothed exposure and windowed
+    /// count are computed; the pack is tw-scaphe's shape.
+    const COMPUTED_DOMAIN: &str = "\
+marker pings
+marker losses
+marker ping = pings > 0
+marker exposure = pings > 0, smoothed with half-life 2 seconds weight 0.6
+marker strain = losses > 0, smoothed with half-life 2 seconds weight 0.4
+marker sweep = sum of pings over 20 seconds
+marker twice = sweep * 2
+window 30 seconds
+";
+    const COMPUTED_RULES: &str = "\
+rule ping_heard:
+  when ping above 0.5
+  then add 25 points
+  because \"ping\"
+rule sonar_sweep:
+  when sweep above 1.5
+  then add 20 points
+  because \"sweep\"
+rule converge:
+  when becomes sweep above 1.5
+  then flag on converge
+  because \"converge\"
+";
+
+    fn computed_domain(rules: &str) -> MarkerDomain {
+        let spec = tw_lang::parse_domain(COMPUTED_DOMAIN).unwrap();
+        MarkerDomain::new(Config::from_domain(spec), rules).unwrap()
+    }
+
+    /// The host pushes the two counters only; the domain derives the rest in file order, the
+    /// explanation prints the derivation a rule read, and the slot table says what is pushed.
+    #[test]
+    fn computed_markers_are_derived_from_the_pushed_counters() {
+        let domain = computed_domain(COMPUTED_RULES);
+        assert_eq!(domain.pushed_count(), 2);
+        assert_eq!(domain.config().markers.len(), 7);
+        let mut engine = Engine::new(domain);
+        let push = |engine: &mut Engine<MarkerDomain>, ts: i64, pings: f64| {
+            engine
+                .ingest(Sample {
+                    subject: "p".into(),
+                    ts,
+                    raw: vec![pings, 0.0],
+                })
+                .unwrap()
+        };
+        let v1 = push(&mut engine, 1, 0.0);
+        assert_eq!(v1.fired, 0);
+        let v2 = push(&mut engine, 2, 1.0);
+        let st = engine.state("p").unwrap();
+        // ping = pings > 0, sweep = 1 ping so far, twice = 2, exposure seeded at 1.
+        assert_eq!((st.value(2), st.value(5), st.value(6)), (1.0, 1.0, 2.0));
+        // exposure was seeded at 0 on the first tick; one second later, half-life 2 s, it blends
+        // the impulse with 1 - 0.5^0.5.
+        assert!(
+            (st.value(3) - (1.0 - 0.5f64.sqrt())).abs() < 1e-12,
+            "{}",
+            st.value(3)
+        );
+        assert!(
+            v2.why
+                .contains("ping_heard[ping >= 0.5 @ 2s; ping = pings > 0 = 1]"),
+            "{}",
+            v2.why
+        );
+        assert!(!v2.flags.iter().any(|f| f == "converge"));
+        let v3 = push(&mut engine, 4, 2.0);
+        let st = engine.state("p").unwrap();
+        assert_eq!(st.value(5), 3.0, "two more pings within 20 s");
+        assert!(v3.flags.iter().any(|f| f == "converge"));
+        assert!(
+            v3.why.contains("sweep = sum of pings over 20 seconds = 3"),
+            "{}",
+            v3.why
+        );
+        // 20 s later the first pings have left the sum.
+        let _ = push(&mut engine, 23, 0.0);
+        assert_eq!(engine.state("p").unwrap().value(5), 2.0);
+        let _ = push(&mut engine, 24, 0.0);
+        assert_eq!(engine.state("p").unwrap().value(5), 0.0);
+    }
+
+    /// Counters pushed four times a second sum to the same values at whole seconds as counters
+    /// pushed once a second: a computed count does not depend on the cadence.
+    #[test]
+    fn a_windowed_sum_does_not_depend_on_the_cadence() {
+        let rules = format!("timebase milliseconds\n{COMPUTED_RULES}");
+        let sweeps = |hz: i64| -> Vec<f64> {
+            let mut engine = Engine::new(computed_domain(&rules));
+            let mut out = Vec::new();
+            for tick in 1..=8 * hz {
+                let ts = tick * 1000 / hz;
+                // Three pings in the second ending at 2 s, one in the one ending at 5 s.
+                let pings = match (ts, hz) {
+                    (2000, 1) => 3.0,
+                    (1250, 4) => 1.0,
+                    (1750, 4) => 2.0,
+                    (5000, _) => 1.0,
+                    _ => 0.0,
+                };
+                engine
+                    .ingest(Sample {
+                        subject: "p".into(),
+                        ts,
+                        raw: vec![pings, 0.0],
+                    })
+                    .unwrap();
+                if ts % 1000 == 0 {
+                    out.push(engine.state("p").unwrap().value(5));
+                }
+            }
+            out
+        };
+        let slow = sweeps(1);
+        assert_eq!(slow, sweeps(4));
+        assert_eq!(slow, [0.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0]);
+    }
+
+    /// A formula over a non-finite value is no evidence, like a non-finite push: the smoothed
+    /// marker keeps its value and the score stays finite.
+    #[test]
+    fn a_computed_value_that_is_not_finite_is_no_evidence() {
+        let spec = tw_lang::parse_domain(
+            "marker a\nmarker b\nmarker ratio = a / b, smoothed by 0.5 weight 1\n",
+        )
+        .unwrap();
+        let domain = MarkerDomain::new(
+            Config::from_domain(spec),
+            "rule r:\n  when ratio high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap();
+        let mut engine = Engine::new(domain);
+        let push = |engine: &mut Engine<MarkerDomain>, ts, a, b| {
+            engine
+                .ingest(Sample {
+                    subject: "s".into(),
+                    ts,
+                    raw: vec![a, b],
+                })
+                .unwrap()
+        };
+        push(&mut engine, 1, 1.0, 2.0);
+        assert_eq!(engine.state("s").unwrap().value(2), 0.5);
+        let v = push(&mut engine, 2, 1.0, 0.0);
+        assert_eq!(
+            engine.state("s").unwrap().value(2),
+            0.5,
+            "a division by zero moves nothing"
+        );
+        assert!(v.score.is_finite());
+    }
+
+    /// A `sum ... over <seconds>` under `timebase units` is refused when the pair compiles, like
+    /// a half-life would be.
+    #[test]
+    fn a_sum_follows_the_axis_of_the_pack() {
+        let seconds = "marker pings\nmarker sweep = sum of pings over 20 seconds\n";
+        let units = "marker pings\nmarker sweep = sum of pings over 3 units\n";
+        let rules = "timebase units\nrule r:\n  when sweep above 1.5\n  then add 1 points\n  because \"x\"\n";
+        let load = |domain: &str| {
+            let spec = tw_lang::parse_domain(domain).unwrap();
+            MarkerDomain::new(Config::from_domain(spec), rules)
+        };
+        let err = load(seconds).err().expect("seconds on a units axis");
+        assert!(
+            err.contains("somme de sweep") && err.contains("units"),
+            "{err}"
+        );
+        assert!(load(units).is_ok());
     }
 
     /// On an axis that is not time (`timebase units`: cycles, turns), the `.domain` writes its

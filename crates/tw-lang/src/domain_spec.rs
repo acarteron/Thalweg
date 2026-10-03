@@ -17,12 +17,19 @@
 //! have no effect on slots, compilation or scoring, and exist so a host can keep its own
 //! derivations next to the markers they feed instead of in a second file with its own parser.
 //!
+//! A marker may be COMPUTED (`marker ping = pings > 0`, `marker sweep = sum of pings over 20
+//! seconds`): the host does not push it, the domain derives it each tick from markers declared
+//! above it ([`super::formula`]). Computed markers are not slots: they take the indices after
+//! every pushed slot, in file order, so the value array a host pushes stays the pushed slots, and
+//! the pack, [`DomainSpec::slot_index`] and the debug reads still find them by name.
+//!
 //! See `docs/entities.md` for the grammar (EBNF), the slot order and the checks.
 
 use super::ast::AxisLength;
+use super::formula::{Expr, Formula, render_formula};
 use super::lexer::{Tok, Token, lex};
 use super::resolve::IndicatorRegistry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Words a `.domain` name cannot take: the selector quantifiers of the rules surface
 /// (`drone(any)`, `drone(all)`, `drone(none)`). A kind, entity, marker or attribute named after
@@ -143,6 +150,11 @@ pub enum MarkerType {
 pub struct MarkerDecl {
     pub name: String,
     pub ty: MarkerType,
+    /// `= <formula>`: the marker is COMPUTED from markers declared above it, with the operands as
+    /// written (a subject marker, an `entity.marker` slot, or, inside a kind, a marker of the
+    /// kind). `None` for a marker the host pushes. A computed marker is numeric, and may still be
+    /// smoothed, weighted and drift-tracked like any other.
+    pub formula: Option<Formula<String>>,
     /// `with <key> <value>, ...`: host metadata, in declaration order, stored verbatim and never
     /// interpreted. Empty when the marker has no `with` clause.
     pub meta: Meta,
@@ -198,7 +210,8 @@ impl EntityDecl {
     }
 }
 
-/// One slot of the flattened table: a value the host pushes each tick.
+/// One slot of the flattened table: a value the host pushes each tick. A computed marker is not
+/// a slot ([`ComputedSlot`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
     /// `<entity>.<marker>` for an entity's marker, `<marker>` for a subject marker.
@@ -210,12 +223,28 @@ pub struct Slot {
     pub marker: usize,
 }
 
+/// A computed marker, resolved: the index it takes is `pushed_count + its position here`, after
+/// every pushed slot, and its formula's operands are marker indices smaller than its own (they are
+/// declared above it), so evaluating in index order evaluates every operand first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedSlot {
+    /// `<entity>.<marker>` for an entity's computed marker, `<marker>` for a subject one.
+    pub name: String,
+    /// The owning entity (index into [`DomainSpec::entities`]), `None` for a subject marker.
+    pub entity: Option<usize>,
+    /// The marker: an index into the entity's kind's [`KindDecl::markers`], or into
+    /// [`DomainSpec::markers`] for a subject marker.
+    pub marker: usize,
+    pub formula: Formula<usize>,
+}
+
 /// A parsed and validated `.domain` declaration.
 ///
 /// The slot table is the contract with the host: slot `i` is the `i`-th value it pushes, in this
 /// order. Subject markers and entities contribute in FILE ORDER (a kind contributes nothing by
-/// itself); an entity contributes one slot per marker of its kind, in the kind's marker order. So
-/// the slots of one entity are contiguous.
+/// itself); an entity contributes one slot per PUSHED marker of its kind, in the kind's marker
+/// order. So the pushed slots of one entity are contiguous. Computed markers follow, in file
+/// order, with the indices after the last slot ([`DomainSpec::computed`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DomainSpec {
     /// Kinds, in file order.
@@ -243,6 +272,7 @@ pub struct DomainSpec {
     /// verbatim, never interpreted.
     pub host: Meta,
     slots: Vec<Slot>,
+    computed: Vec<ComputedSlot>,
     by_name: HashMap<String, usize>,
 }
 
@@ -252,23 +282,74 @@ impl DomainSpec {
         parse_domain(src)
     }
 
-    /// The flattened slot table, in host push order.
+    /// The flattened slot table, in host push order: the PUSHED markers only. Its length is the
+    /// value array a host pushes each tick ([`DomainSpec::pushed_count`]).
     pub fn slots(&self) -> &[Slot] {
         &self.slots
     }
 
-    /// The index of slot `name` (`d1.state`, `kill-rate`).
+    /// The computed markers, in file order; the one at position `k` has the index
+    /// `pushed_count + k`.
+    pub fn computed(&self) -> &[ComputedSlot] {
+        &self.computed
+    }
+
+    /// How many values a host pushes each tick: the pushed slots, `slots().len()`.
+    pub fn pushed_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// How many markers the pack and the engine see: the pushed slots then the computed markers.
+    pub fn index_count(&self) -> usize {
+        self.slots.len() + self.computed.len()
+    }
+
+    /// The index of marker `name` (`d1.state`, `kill-rate`, or a computed marker's name): a slot
+    /// index below [`DomainSpec::pushed_count`], a computed marker's at or above it.
     pub fn slot_index(&self, name: &str) -> Option<usize> {
         self.by_name.get(name).copied()
     }
 
-    /// The marker declaration behind slot `idx`.
+    /// The name of marker `idx`, pushed or computed.
+    pub fn marker_name(&self, idx: usize) -> Option<&str> {
+        match idx.checked_sub(self.slots.len()) {
+            None => self.slots.get(idx).map(|s| s.name.as_str()),
+            Some(k) => self.computed.get(k).map(|c| c.name.as_str()),
+        }
+    }
+
+    /// The marker declaration behind index `idx`, pushed or computed.
     pub fn slot_marker(&self, idx: usize) -> Option<&MarkerDecl> {
-        let slot = self.slots.get(idx)?;
-        Some(match slot.entity {
-            Some(e) => &self.kinds[self.entities[e].kind].markers[slot.marker],
-            None => &self.markers[slot.marker],
+        let (entity, marker) = match idx.checked_sub(self.slots.len()) {
+            None => {
+                let slot = self.slots.get(idx)?;
+                (slot.entity, slot.marker)
+            }
+            Some(k) => {
+                let c = self.computed.get(k)?;
+                (c.entity, c.marker)
+            }
+        };
+        Some(match entity {
+            Some(e) => &self.kinds[self.entities[e].kind].markers[marker],
+            None => &self.markers[marker],
         })
+    }
+
+    /// The resolved formula of marker `idx`, `None` for a pushed slot.
+    pub fn formula(&self, idx: usize) -> Option<&Formula<usize>> {
+        self.computed
+            .get(idx.checked_sub(self.slots.len())?)
+            .map(|c| &c.formula)
+    }
+
+    /// The formula of marker `idx` as an author would write it, operands named (`sum of pings
+    /// over 20 seconds`, `d1.damage * d1.speed`), `None` for a pushed slot.
+    pub fn formula_text(&self, idx: usize) -> Option<String> {
+        let f = self.formula(idx)?;
+        Some(render_formula(f, &|i: &usize| {
+            self.marker_name(*i).unwrap_or("?").to_string()
+        }))
     }
 
     /// The host metadata value of `key` on slot `idx`: its marker's `with` clause. Every entity
@@ -311,7 +392,7 @@ impl IndicatorRegistry for DomainSpec {
     }
 
     fn marker_count(&self) -> usize {
-        self.slots.len()
+        self.index_count()
     }
 
     fn marker_values(&self, idx: usize) -> Option<Vec<&str>> {
@@ -409,6 +490,13 @@ impl Parser {
 
     fn peek_word(&self) -> Option<&str> {
         match self.peek() {
+            Some(Tok::Word(w)) => Some(w),
+            _ => None,
+        }
+    }
+
+    fn word_at(&self, k: usize) -> Option<&str> {
+        match self.toks.get(self.pos + k).map(|t| &t.tok) {
             Some(Tok::Word(w)) => Some(w),
             _ => None,
         }
@@ -795,6 +883,12 @@ impl Parser {
         let col = self.tok().map_or(0, |t| t.col);
         self.expect_word("marker")?;
         let name = self.unreserved_name("a marker name")?;
+        // `= <formula>`: a computed marker. A comma may then open the first clause.
+        let formula = if self.eat(&Tok::Eq) {
+            Some(self.formula(&name)?)
+        } else {
+            None
+        };
         let mut values: Option<Vec<String>> = None;
         let mut alpha = None;
         let mut weight = None;
@@ -802,7 +896,7 @@ impl Parser {
         let mut meta: Meta = Vec::new();
         // The first maintenance clause (and its line), to refuse it on a categorical marker.
         let mut maintenance: Option<(&str, usize)> = None;
-        let mut first = true;
+        let mut first = formula.is_none();
         loop {
             let comma = !first && self.eat(&Tok::Comma);
             let at = self.line();
@@ -826,6 +920,15 @@ impl Parser {
                     self.expect_word("of")?;
                     if values.is_some() {
                         return err_at(at, format!("marker '{name}' declares its values twice"));
+                    }
+                    if formula.is_some() {
+                        return err_at(
+                            at,
+                            format!(
+                                "computed marker '{name}' cannot be categorical: a formula is a \
+                                 magnitude, not a code"
+                            ),
+                        );
                     }
                     values = Some(self.value_set(&name)?);
                 }
@@ -921,9 +1024,142 @@ impl Parser {
         Ok(MarkerDecl {
             name,
             ty,
+            formula,
             meta,
             line,
         })
+    }
+
+    /// What follows `marker <name> =`: `sum of <operand> over <duration>`, or an expression.
+    fn formula(&mut self, marker: &str) -> Result<Formula<String>, DomainError> {
+        if self.peek_word() == Some("sum") && self.word_at(1) == Some("of") {
+            let line = self.line();
+            self.pos += 2;
+            let operand = self.operand(marker)?;
+            self.expect_word("over")?;
+            let n = self.number("a duration")?;
+            let Some(over) = self.peek_word().and_then(|w| axis_length(n, w)) else {
+                return self.err(format!(
+                    "marker '{marker}': expected a time unit after the duration (milliseconds / \
+                     seconds / minutes / hours, or units), found {}",
+                    self.describe()
+                ));
+            };
+            self.pos += 1;
+            if n <= 0.0 {
+                return err_at(
+                    line,
+                    format!("marker '{marker}': `sum ... over {n}` is not a duration above 0"),
+                );
+            }
+            return Ok(Formula::Sum { operand, over });
+        }
+        Ok(Formula::Expr(self.comparison(marker)?))
+    }
+
+    /// `expr [ > expr ]`: at most one comparison, the loosest operator.
+    fn comparison(&mut self, marker: &str) -> Result<Expr<String>, DomainError> {
+        let left = self.sum_expr(marker)?;
+        if !self.eat(&Tok::Gt) {
+            return Ok(left);
+        }
+        let right = self.sum_expr(marker)?;
+        if self.peek() == Some(&Tok::Gt) {
+            return self.err(format!(
+                "marker '{marker}': a formula takes one comparison (`a > b`), found a second '>'"
+            ));
+        }
+        Ok(Expr::Gt(Box::new(left), Box::new(right)))
+    }
+
+    /// `term { (+ | -) term }`, left-associative.
+    fn sum_expr(&mut self, marker: &str) -> Result<Expr<String>, DomainError> {
+        let mut e = self.term(marker)?;
+        loop {
+            if self.eat(&Tok::Plus) {
+                e = Expr::Add(Box::new(e), Box::new(self.term(marker)?));
+            } else if self.eat(&Tok::Minus) {
+                e = Expr::Sub(Box::new(e), Box::new(self.term(marker)?));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    /// `factor { (* | /) factor }`, left-associative.
+    fn term(&mut self, marker: &str) -> Result<Expr<String>, DomainError> {
+        let mut e = self.factor(marker)?;
+        loop {
+            if self.eat(&Tok::Star) {
+                e = Expr::Mul(Box::new(e), Box::new(self.factor(marker)?));
+            } else if self.eat(&Tok::Slash) {
+                e = Expr::Div(Box::new(e), Box::new(self.factor(marker)?));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    /// A number, an operand, `( expr )`, or `min( a, b )` / `max( a, b )`.
+    fn factor(&mut self, marker: &str) -> Result<Expr<String>, DomainError> {
+        match self.peek() {
+            Some(Tok::Num(n)) => {
+                let n = *n;
+                self.pos += 1;
+                Ok(Expr::Num(n))
+            }
+            Some(Tok::LParen) => {
+                self.pos += 1;
+                let e = self.comparison(marker)?;
+                self.expect(Tok::RParen, ")")?;
+                Ok(e)
+            }
+            Some(Tok::Word(w))
+                if (w == "min" || w == "max")
+                    && self.toks.get(self.pos + 1).map(|t| &t.tok) == Some(&Tok::LParen) =>
+            {
+                let is_min = w == "min";
+                self.pos += 2;
+                let a = self.comparison(marker)?;
+                self.expect(Tok::Comma, ",")?;
+                let b = self.comparison(marker)?;
+                self.expect(Tok::RParen, ")")?;
+                Ok(if is_min {
+                    Expr::Min(Box::new(a), Box::new(b))
+                } else {
+                    Expr::Max(Box::new(a), Box::new(b))
+                })
+            }
+            Some(Tok::Word(_)) => Ok(Expr::Operand(self.operand(marker)?)),
+            _ => self.err(format!(
+                "marker '{marker}': expected a number, a marker name, '(' or min/max in its \
+                 formula, found {}",
+                self.describe()
+            )),
+        }
+    }
+
+    /// An operand as written: a marker name, or `entity.marker`. The words that open a clause are
+    /// refused here, so `marker x = smoothed by 0.3` says what is missing.
+    fn operand(&mut self, marker: &str) -> Result<String, DomainError> {
+        match self.peek() {
+            Some(Tok::Word(w))
+                if matches!(w.as_str(), "is" | "smoothed" | "weight" | "drift" | "with") =>
+            {
+                self.err(format!(
+                    "marker '{marker}': its formula is empty or ends early before '{w}'"
+                ))
+            }
+            Some(Tok::Word(w)) => {
+                let w = w.clone();
+                self.pos += 1;
+                Ok(w)
+            }
+            _ => self.err(format!(
+                "marker '{marker}': expected a marker name in its formula, found {}",
+                self.describe()
+            )),
+        }
     }
 
     /// `[v1, v2, ...]`: non-empty, no duplicates.
@@ -1007,9 +1243,45 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
         }
     }
 
+    // Computed markers take the indices after every pushed slot, so the pushed count comes first.
+    let pushed_total: usize = decls
+        .iter()
+        .map(|d| match d {
+            Decl::Kind(_) => 0,
+            Decl::Entity { kind, .. } => kinds.iter().find(|k| k.name == *kind).map_or(0, |k| {
+                k.markers.iter().filter(|m| m.formula.is_none()).count()
+            }),
+            Decl::Marker(m) => usize::from(m.formula.is_none()),
+        })
+        .sum();
+    // Every marker name the file declares anywhere, to tell "declared below" from "unknown" when
+    // a formula names one.
+    let declared: HashSet<String> = decls
+        .iter()
+        .flat_map(|d| -> Vec<String> {
+            match d {
+                Decl::Kind(_) => Vec::new(),
+                Decl::Entity { name, kind, .. } => kinds
+                    .iter()
+                    .find(|k| k.name == *kind)
+                    .map(|k| {
+                        k.markers
+                            .iter()
+                            .map(|m| format!("{name}.{}", m.name))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Decl::Marker(m) => vec![m.name.clone()],
+            }
+        })
+        .collect();
+
     let mut entities = Vec::new();
     let mut markers = Vec::new();
     let mut slots: Vec<Slot> = Vec::new();
+    let mut computed: Vec<ComputedSlot> = Vec::new();
+    // Every marker placed so far: its index, and whether it is numeric (a formula reads numbers).
+    let mut placed: HashMap<String, (usize, bool)> = HashMap::new();
     // The one slot the drift detector watches, and the line that put it there.
     let mut drift_slot: Option<(String, usize)> = None;
     let mut track_drift = |slot: &str, m: &MarkerDecl, line: usize| -> Result<(), DomainError> {
@@ -1027,6 +1299,50 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
         }
         drift_slot = Some((slot.to_string(), line));
         Ok(())
+    };
+    // Resolves one operand of `marker`'s formula: `scope` turns a bare name into the name it is
+    // placed under (`entity.name` inside an entity), and the operand must be placed already and
+    // numeric.
+    let resolve_operand = |placed: &HashMap<String, (usize, bool)>,
+                           marker: &str,
+                           line: usize,
+                           in_entity: Option<&str>,
+                           written: &str|
+     -> Result<usize, DomainError> {
+        let full = match in_entity {
+            Some(entity) if !written.contains('.') => format!("{entity}.{written}"),
+            Some(_) => {
+                return err_at(
+                    line,
+                    format!(
+                        "marker '{marker}': inside a kind, a formula reads the kind's own markers \
+                         (`{written}` names another entity's)"
+                    ),
+                );
+            }
+            None => written.to_string(),
+        };
+        match placed.get(&full) {
+            Some((idx, true)) => Ok(*idx),
+            Some((_, false)) => err_at(
+                line,
+                format!(
+                    "marker '{marker}': `{written}` is categorical, and a formula reads \
+                     magnitudes only"
+                ),
+            ),
+            None if declared.contains(&full) => err_at(
+                line,
+                format!(
+                    "marker '{marker}': `{written}` is declared below it; a formula reads markers \
+                     declared above"
+                ),
+            ),
+            None => err_at(
+                line,
+                format!("marker '{marker}': unknown marker `{written}` in its formula"),
+            ),
+        }
     };
     for d in decls {
         match d {
@@ -1053,11 +1369,30 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
                 for (i, m) in kinds[k].markers.iter().enumerate() {
                     let slot = format!("{name}.{}", m.name);
                     track_drift(&slot, m, line)?;
-                    slots.push(Slot {
-                        name: slot,
-                        entity: Some(entities.len()),
-                        marker: i,
-                    });
+                    let numeric = matches!(m.ty, MarkerType::Numeric(_));
+                    let idx = match &m.formula {
+                        None => {
+                            slots.push(Slot {
+                                name: slot.clone(),
+                                entity: Some(entities.len()),
+                                marker: i,
+                            });
+                            slots.len() - 1
+                        }
+                        Some(f) => {
+                            let formula = f.map(&mut |w: &String| {
+                                resolve_operand(&placed, &m.name, m.line, Some(&name), w)
+                            })?;
+                            computed.push(ComputedSlot {
+                                name: slot.clone(),
+                                entity: Some(entities.len()),
+                                marker: i,
+                                formula,
+                            });
+                            pushed_total + computed.len() - 1
+                        }
+                    };
+                    placed.insert(slot, (idx, numeric));
                 }
                 entities.push(EntityDecl {
                     name,
@@ -1069,24 +1404,51 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
             }
             Decl::Marker(m) => {
                 track_drift(&m.name, &m, m.line)?;
-                slots.push(Slot {
-                    name: m.name.clone(),
-                    entity: None,
-                    marker: markers.len(),
-                });
+                let numeric = matches!(m.ty, MarkerType::Numeric(_));
+                let idx = match &m.formula {
+                    None => {
+                        slots.push(Slot {
+                            name: m.name.clone(),
+                            entity: None,
+                            marker: markers.len(),
+                        });
+                        slots.len() - 1
+                    }
+                    Some(f) => {
+                        let formula = f.map(&mut |w: &String| {
+                            resolve_operand(&placed, &m.name, m.line, None, w)
+                        })?;
+                        computed.push(ComputedSlot {
+                            name: m.name.clone(),
+                            entity: None,
+                            marker: markers.len(),
+                            formula,
+                        });
+                        pushed_total + computed.len() - 1
+                    }
+                };
+                placed.insert(m.name.clone(), (idx, numeric));
                 markers.push(m);
             }
         }
     }
+    debug_assert_eq!(
+        slots.len(),
+        pushed_total,
+        "the pushed count was counted right"
+    );
 
-    // Slot names are unique by construction: entity names are unique, a kind's marker names are
+    // Names are unique by construction: entity names are unique, a kind's marker names are
     // unique, and a subject marker cannot contain the `.` every entity slot has.
-    let by_name: HashMap<String, usize> = slots
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.name.clone(), i))
+    let by_name: HashMap<String, usize> = placed
+        .into_iter()
+        .map(|(name, (idx, _))| (name, idx))
         .collect();
-    debug_assert_eq!(by_name.len(), slots.len(), "slot names are unique");
+    debug_assert_eq!(
+        by_name.len(),
+        slots.len() + computed.len(),
+        "names are unique"
+    );
     Ok(DomainSpec {
         kinds,
         entities,
@@ -1109,6 +1471,7 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
         },
         host: settings.host.into_iter().map(|(k, v, _)| (k, v)).collect(),
         slots,
+        computed,
         by_name,
     })
 }
@@ -1116,6 +1479,7 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IndicatorRegistry;
     use crate::{CompileDslError, EvalCtx, Snapshot, compile_str, compile_with_domain};
 
     /// The design note's example, verbatim.
@@ -1567,6 +1931,160 @@ marker under-fire smoothed by 0.4 weight 0.4
             "score smoothed with half-life 0 seconds\n",
             1,
             "score half-life 0 is not above 0",
+        );
+    }
+
+    /// Computed markers: every operation, the indices after the pushed slots, a kind marker
+    /// computed per entity, and the formula rendered as written.
+    #[test]
+    fn computed_markers_follow_the_pushed_slots() {
+        let d = parse_domain(
+            "kind vessel:\n  marker state is one of [calm, hunting]\n  marker speed\n  marker range\n  \
+             marker threat = speed / max(1, range), smoothed by 0.3\n\
+             entity lead is vessel\n\
+             marker pings\n\
+             marker losses\n\
+             marker ping = pings > 0\n\
+             marker exposure = pings > 0, smoothed with half-life 2 seconds weight 0.6\n\
+             marker sweep = sum of pings over 20 seconds\n\
+             marker pressure = (ping + losses) * 2 - 1 with from pings\n\
+             marker alias = sweep, drift 0.02 0.3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            slot_names(&d),
+            ["lead.state", "lead.speed", "lead.range", "pings", "losses"]
+        );
+        assert_eq!(d.pushed_count(), 5);
+        assert_eq!(d.index_count(), 11);
+        let names: Vec<&str> = d.computed().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "lead.threat",
+                "ping",
+                "exposure",
+                "sweep",
+                "pressure",
+                "alias"
+            ]
+        );
+        assert_eq!(d.slot_index("lead.threat"), Some(5));
+        assert_eq!(d.slot_index("sweep"), Some(8));
+        assert_eq!(d.marker_name(10), Some("alias"));
+        assert_eq!(d.marker_index("alias"), Some(10));
+        assert_eq!(d.marker_count(), 11);
+        // Formulas resolve to indices below their own: the kind marker to the entity's own slots.
+        assert_eq!(
+            d.formula(5),
+            Some(&Formula::Expr(Expr::Div(
+                Box::new(Expr::Operand(1)),
+                Box::new(Expr::Max(
+                    Box::new(Expr::Num(1.0)),
+                    Box::new(Expr::Operand(2))
+                ))
+            )))
+        );
+        assert_eq!(
+            d.formula(8),
+            Some(&Formula::Sum {
+                operand: 3,
+                over: AxisLength::Seconds(20.0)
+            })
+        );
+        assert_eq!(d.formula(10), Some(&Formula::Expr(Expr::Operand(8))));
+        assert_eq!(d.formula(3), None);
+        assert_eq!(
+            d.formula_text(5).as_deref(),
+            Some("lead.speed / max(1, lead.range)")
+        );
+        assert_eq!(d.formula_text(6).as_deref(), Some("pings > 0"));
+        assert_eq!(
+            d.formula_text(8).as_deref(),
+            Some("sum of pings over 20 seconds")
+        );
+        assert_eq!(
+            d.formula_text(9).as_deref(),
+            Some("(ping + losses) * 2 - 1")
+        );
+        // Clauses and metadata still apply to a computed marker.
+        let exposure = d.slot_marker(7).unwrap();
+        assert!(
+            matches!(&exposure.ty, MarkerType::Numeric(n) if n.weight == 0.6
+            && n.half_life == Some(AxisLength::Seconds(2.0)))
+        );
+        assert_eq!(
+            d.slot_meta(9, "from"),
+            Some(&MetaValue::Word("pings".into()))
+        );
+        assert!(
+            matches!(&d.slot_marker(10).unwrap().ty, MarkerType::Numeric(n) if n.drift.is_some())
+        );
+        // A pack reads a computed marker like any other.
+        let (_, pack) = compile_with_domain(
+            "rule r:\n  when sweep above 1.5 and vessel(any) threat above 0.5\n  then add 1 points\n  because \"x\"\n",
+            "kind vessel:\n  marker speed\n  marker range\n  marker threat = speed / max(1, range)\n\
+             entity lead is vessel\nmarker pings\nmarker sweep = sum of pings over 20 seconds\n",
+        )
+        .unwrap();
+        assert_eq!(pack.compiled.len(), 1);
+    }
+
+    /// What a formula may not do, each an error with its line.
+    #[test]
+    fn computed_marker_errors_name_what_is_wrong() {
+        assert_fails(
+            "marker pings\nmarker ping = pongs > 0\n",
+            2,
+            "unknown marker `pongs`",
+        );
+        assert_fails(
+            "marker ping = pings > 0\nmarker pings\n",
+            1,
+            "`pings` is declared below it",
+        );
+        assert_fails(
+            "marker state is one of [a, b]\nmarker x = state * 2\n",
+            2,
+            "`state` is categorical",
+        );
+        assert_fails(
+            "marker x = 1 is one of [a, b]\n",
+            1,
+            "computed marker 'x' cannot be categorical",
+        );
+        assert_fails("marker a\nmarker x = a > 0 > 1\n", 2, "one comparison");
+        assert_fails(
+            "marker a\nmarker x = sum of a over 0 seconds\n",
+            2,
+            "not a duration above 0",
+        );
+        assert_fails(
+            "marker a\nmarker x = sum of a over 20\n",
+            2,
+            "expected a time unit",
+        );
+        assert_fails("marker x = smoothed by 0.3\n", 1, "formula is empty");
+        assert_fails(
+            "marker a\nmarker x = a *\n",
+            2,
+            "expected a number, a marker name",
+        );
+        assert_fails(
+            "kind k:\n  marker a\n  marker x = other.a\nentity e is k\nmarker other\n",
+            3,
+            "inside a kind, a formula reads the kind's own markers",
+        );
+        assert_fails(
+            "kind k:\n  marker x = a\n  marker a\nentity e is k\n",
+            2,
+            "`a` is declared below it",
+        );
+        // A computed marker is a name like any other: it collides, and a pack may not shadow it.
+        assert_fails(
+            "marker a\nmarker a = a + 1\n",
+            2,
+            "marker 'a' is declared twice",
         );
     }
 

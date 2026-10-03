@@ -26,8 +26,16 @@ pub enum Tok {
     RParen,
     Comma,
     Colon,
-    /// A `-` that does not continue a word: the sign of a `set .. to` value.
+    /// A `-` that does not continue a word: the sign of a `set .. to` value, or the subtraction
+    /// of a `.domain` formula.
     Minus,
+    /// `+`, `*`, `/`, `>`: the operators of a `.domain` formula (`marker x = a * b`, `pings > 0`).
+    /// The `.rules` parser never expects them, so a `+` in a pack is a parse error there, as
+    /// before (it used to be a lexing error).
+    Plus,
+    Star,
+    Slash,
+    Gt,
 }
 
 /// A token with the 1-based source line and column (in characters) it started on.
@@ -138,6 +146,26 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     col,
                 });
                 i += 2;
+            }
+            '>' => {
+                out.push(Token {
+                    tok: Tok::Gt,
+                    line,
+                    col,
+                });
+                i += 1;
+            }
+            '+' | '*' | '/' => {
+                out.push(Token {
+                    tok: match c {
+                        '+' => Tok::Plus,
+                        '*' => Tok::Star,
+                        _ => Tok::Slash,
+                    },
+                    line,
+                    col,
+                });
+                i += 1;
             }
             '[' => {
                 out.push(Token {

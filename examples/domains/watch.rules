@@ -36,7 +36,7 @@ rule converge_on_sweep:
 # of the state is the same tick, and the explanation names the vessel.
 rule loss_alarm:
   when becomes vessel(any) state is lost
-  then add 20 points
+  then add 20 points for 1 second
   because "A vessel lost: the patrol knows it is under attack."
 
 rule call_reinforcements:
@@ -48,9 +48,9 @@ rule call_reinforcements:
 # while a ping still fits in the sweep window (the smoothed exposure decays faster than the
 # window, and calm was declared in the middle of a hunt).
 rule calm_waters:
-  when (not exposure above 0.08)
-   and (not strain above 0.08)
-   and (not sweep above 0.5)
+  when exposure below 0.08
+   and strain below 0.08
+   and sweep below 0.5
    and vessel(none) state is hunting
   then dampen by 0.85
   because "Nothing heard for a while: vigilance falls back."
