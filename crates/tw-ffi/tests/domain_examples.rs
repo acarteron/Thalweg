@@ -29,6 +29,27 @@ fn the_template_pair_compiles_with_every_selector_form() {
     assert_eq!(spec.slot_index("d1.state"), Some(2));
     assert_eq!(spec.slot_index("under-fire"), Some(9));
     assert_eq!((spec.window, spec.score_alpha), (Some(32), Some(0.5)));
+    // Host metadata, kept as written: on a kind marker (every entity exposes it), on a subject
+    // marker, and at domain level.
+    let meta = |slot: &str, key: &str| {
+        spec.slot_meta(spec.slot_index(slot).unwrap(), key)
+            .map(ToString::to_string)
+    };
+    assert_eq!(meta("d3.damage", "from").as_deref(), Some("hull_lost"));
+    assert_eq!(
+        meta("kill-rate", "from").as_deref(),
+        Some("kills,damage_dealt")
+    );
+    assert_eq!(meta("kill-rate", "window").as_deref(), Some("4"));
+    assert_eq!(meta("under-fire", "as"), None);
+    assert_eq!(
+        spec.host_meta("cached-flags").map(|v| v.items().len()),
+        Some(3)
+    );
+    let drift = tw_ffi::domain::Config::from_domain(spec.clone())
+        .drift
+        .unwrap();
+    assert!(drift.restart_on_signal);
     assert_eq!(pack.compiled.len() + pack.simple.len(), 10);
 }
 
