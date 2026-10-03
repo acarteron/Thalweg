@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "tw-ffi"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "tw-core",
  "tw-lang",
@@ -555,6 +555,7 @@ name = "tw-lang"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "tw-core",
 ]
 
 [[package]]

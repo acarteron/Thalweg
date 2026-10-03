@@ -167,9 +167,11 @@ TwConfig *tw_config_new(void);
  * forms included. Durations are in the unit the pack declares with `timebase`: stamp your ticks in
  * it (seconds by default, milliseconds with `timebase milliseconds`).
  *
- * CADENCE. With the duration forms (half-lives, `window <duration>`), the push rate is yours to
- * change without retuning: the core decays by the time between ticks, not by their count. With
- * `smoothed by` and `window N`, each tick counts, and a faster cadence moves everything faster.
+ * CADENCE. With the duration forms (half-lives, `window <duration>`, and in the pack `for
+ * <duration>` on an edge rule and `dampen with half-life <duration>`, tw-ffi 0.9.0), the push rate
+ * is yours to change without retuning: the core decays by the time between ticks, not by their
+ * count. With `smoothed by`, `window N` and `dampen by`, each tick counts, and a faster cadence
+ * moves everything faster.
  *
  * The config keeps the declaration, and tw_engine_create compiles the pack against it, so entity
  * selectors (`drone(any)`, `drone(all)`, `drone(bravo)`, `drone(role command)`) and
