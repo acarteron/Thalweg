@@ -166,7 +166,9 @@ Game-side limits:
 - **Drift still counts ticks.** Smoothing, the window and the effect of an edge rule can now be
   declared on the time axis (`smoothed with half-life 2 seconds`, `window 96 seconds`, `then add
   20 points for 1 second`, tw-ffi 0.6.0), so a host can push faster to react sooner (tw-scaphe
-  reacts up to a second late at 1 Hz) without retuning. The drift detector (Page-Hinkley) still
+  reacts up to a second late at 1 Hz) without retuning; tw-scaphe's domain is declared that way
+  (half-lives, `window 96 seconds`, its edge bonus held `for 1 second`), so its cadence is one host
+  constant. The drift detector (Page-Hinkley) still
   accumulates per tick ([computed-markers.md](computed-markers.md), last section).
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
   hand-written ABI header, desync is a real risk. tw-ffi is at 0.6.0 while bp-integration still
