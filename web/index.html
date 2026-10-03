@@ -35,9 +35,10 @@ python3 -m http.server -d web 8000   # then open http://localhost:8000</pre>
 <code>Engine&lt;Gambling&gt;</code> on one per-day trajectory and returns one assessment per
 closed day. See <code>crates/tw-wasm</code> and <code>docs/</code>.</p>
 
-<p><i>TODO (pre-public): build out the live synthetic risk-scope UI here and wire it to
-<code>web/pkg</code> + the example <code>validation.json</code>. The previous full dashboard
-was a real-results prospect artifact and stays private.</i></p>
+<p><i>State of this page: a stub. The live synthetic risk scope that would import
+<code>web/pkg</code> and draw the example <code>validation.json</code> is not built; the page
+documents the entry point and loads the placeholder file. The previous full dashboard was a
+real-results prospect artifact and stays private.</i></p>
 
 <script type="module">
   // Public stub: fetch the EXAMPLE aggregate panels (placeholder values; never real numbers).
@@ -48,7 +49,7 @@ was a real-results prospect artifact and stays private.</i></p>
       console.log('loaded example validation.json (example=' + data.example + ')', data);
     }
   } catch (e) { console.warn('no validation.json', e); }
-  // The live WASM scope (web/pkg/) is wired here in the full build-out (see TODO above).
+  // The live WASM scope (web/pkg/) would be wired here; it is not built (see the note above).
 </script>
 </body>
 </html>

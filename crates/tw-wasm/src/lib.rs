@@ -4,8 +4,8 @@
 //! used by the backtest and (in production) the operator service. No scoring logic lives here:
 //! this crate only marshals JSON in and the domain `Assessment` out.
 //!
-//! The WASM boundary is deliberately one function (see docs/HANDOFF-wasm-dashboard.md). Resist
-//! exposing the engine itself to JS.
+//! The WASM boundary is deliberately one function (the README's "Web dashboard" section says what
+//! the page does with it). Resist exposing the engine itself to JS.
 
 use serde::{Deserialize, Serialize};
 use tw_core::Engine;
