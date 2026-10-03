@@ -42,7 +42,9 @@
 //! null handle. Only `tw_engine_destroy` still does its job. A neutral answer is honest; a verdict
 //! computed from a torn state is not.
 
-pub mod domain;
+/// The generic marker-driven domain this ABI drives. It lives in `tw-markers`; the re-export keeps
+/// `tw_ffi::domain` working for Rust hosts that reached it here before the move.
+pub use tw_markers as domain;
 
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};

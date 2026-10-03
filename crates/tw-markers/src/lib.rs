@@ -5,10 +5,15 @@
 //! implementation of the [`Domain`] trait. That is the right shape for a domain with real
 //! arithmetic of its own, but it puts a floor under who can use the core: a host that cannot
 //! compile Rust cannot bring a domain at all, so it is limited to whatever someone compiled for it
-//! in advance. This module removes that floor. The host declares its markers and how each one is
+//! in advance. This crate removes that floor. The host declares its markers and how each one is
 //! maintained (raw, or smoothed by an [`Ema`]), points one of them at a [`PageHinkley`] detector,
 //! and supplies a `.rules` pack. The core keeps the state and does the detecting; the host only
 //! pushes numbers.
+//!
+//! It is a domain like `tw-gambling` and `tw-fraud`, so it sits next to them on top of `tw-core`,
+//! not inside it: the core keeps the stream, the primitives and the language (the `.domain` parser
+//! included), this crate wires them from a declaration. A Rust host depends on it directly; a C or
+//! C++ host reaches the same code through `tw-ffi`, which re-exports it as `tw_ffi::domain`.
 //!
 //! What stays in the core, and this is the point: the PRIMITIVES. Smoothing, drift detection,
 //! windowing and banding are core-owned and stay core-owned - only their WIRING becomes data. A

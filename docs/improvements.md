@@ -37,8 +37,8 @@ event, to read data the domain already had in hand. It is pure waste, since the 
 
 **How much it actually costs, measured rather than estimated.** This entry originally motivated the
 fix with an interactive host paying the copy "~64 times a second" at 8 Hz across 8 subjects. The one
-interactive host that exists does not pay it at all: `tw-ffi`'s marker domain keeps its window in a
-`Vec` precisely to avoid the memcpy (the doc comment on `State::window` in `tw-ffi/src/domain.rs`), and the Unreal director ticks
+interactive host that exists does not pay it at all: the marker domain keeps its window in a
+`Vec` precisely to avoid the memcpy (the doc comment on `State::window` in `tw-markers/src/lib.rs`), and the Unreal director ticks
 it at **1 Hz across 17 subjects**. The per-tick allocations that do remain (the subject `String`,
 `raw.to_vec()`, the snapshot's `values.clone()`, the rendered `why`, the `flags` vector) come to
 ~17 a second, which is nothing against a 60 Hz frame budget.
