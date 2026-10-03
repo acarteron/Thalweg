@@ -1,33 +1,29 @@
-# Worked example: the "watch" patrol domain of tw-scaphe, converted to a .domain.
+# Worked example: the "watch" patrol domain of a submarine game host, converted to a .domain.
 #
 # The subject is ONE PATROL of enemy vessels (one account per patrol: patrol-0, patrol-1, ...).
-# The source (tw-scaphe, src/director/domain.rs) is a hand-written Rust Domain: a registry that
-# maps six marker names to indices with a `match`, constants for the smoothing factors, the
-# weights, the window and the score smoothing, and an ingest that smooths, windows and fuses by
-# hand. Its pack is rules/watch.rules. This file plus watch.rules replace all of that.
+# The source was a hand-written Rust Domain: a registry that mapped six marker names to indices
+# with a `match`, constants for the smoothing factors, the weights, the window and the score
+# smoothing, an ingest that smoothed, windowed and fused by hand, and a queue in the game that
+# counted the pings of the last twenty seconds. This file plus watch.rules replace all of that.
 #
 # What the conversion gains over the hand-written registry:
 # - No Rust for the domain. The registry, the Ema fields, the window VecDeque, the weights and the
 #   fusion are gone: the generic marker domain (tw-markers' MarkerDomain, or tw_config_from_domain
 #   from C) maintains what this text declares. The constants become the clauses below, editable
 #   without recompiling, and the pack is type-checked against them at load.
-#
-# This file keeps the source's per-tick constants so the conversion can be read against it. The
-# host has since moved its domain onto the time axis (`smoothed with half-life`, `window 96
-# seconds`, its edge bonus held `for 1 second`), which makes its cadence a host constant; see
-# entities.md ("Durations") for those forms.
 # - The vessels exist. The source only knew the patrol as a whole, so the vessels' combat state
-#   (tw-scaphe's CombatState: patrolling, searching, hunting) stayed in the game, invisible to the
-#   rules. Here each vessel is an entity with a categorical state, and rules can say
-#   `vessel(any) state is hunting` or `becomes vessel(role lead) state is lost`.
-# - One impulse fewer. The source pushed a `loss` impulse on the tick a vessel died; here the host
-#   reports the vessel as `lost` and the rules take the edge (`becomes vessel(any) state is lost`),
-#   with an explanation naming the vessel.
-#
-# What stays with the host, by design: `sweep`, the count of pings heard in the last twenty
-# seconds. Counts and joins over raw events stay out of the rules language (a `precedes` cannot
-# pair a ping with the next ping, they are the same event), so the host counts and pushes the
-# result, exactly as the source did.
+#   (patrolling, searching, hunting) stayed in the game, invisible to the rules. Here each vessel
+#   is an entity with a categorical state, and rules can say `vessel(any) state is hunting` or
+#   `becomes vessel(role lead) state is lost`.
+# - The host pushes OBSERVATIONS, the domain DERIVES. The game pushes each vessel's state and
+#   three counters (pings heard, vessels lost, shots that hit, this tick). The impulses, the
+#   smoothed exposure and strain, and the twenty-second count of pings are COMPUTED markers,
+#   declared below with `=`: nothing is converted or counted in the game any more, and the
+#   explanation of a verdict prints the derivation a rule read (`sweep = sum of pings over 20
+#   seconds = 2`).
+# - Time, not ticks. Smoothing is written as half-lives, the window and the count as durations,
+#   and the one edge bonus is held `for 1 second` (watch.rules), so the game's push cadence is a
+#   constant of the game, not a parameter of this file.
 
 # A vessel of the patrol. Its state mirrors the game's combat state, plus `lost` once destroyed and
 # `absent` for a slot the patrol does not fill (a patrol of two pushes its other three vessels as
@@ -47,30 +43,34 @@ entity wing-2 is vessel with role wing
 entity wing-3 is vessel with role wing
 entity wing-4 is vessel with role wing
 
-# Subject markers, one per patrol. Pushed values are the source's: 1.0 on the tick something
-# happened, 0.0 otherwise, except `sweep` (a count).
-#
-# ping: IMPULSE, a vessel of the patrol heard a ping from the player on this tick.
-marker ping
-# exposure: the same ping impulse, smoothed by the core (the source's EXPOSURE_ALPHA, 0.25): rises
-# with each ping, decays every second without one. 60 % of the base vigilance (EXPOSURE_WEIGHT).
-marker exposure smoothed by 0.25 weight 0.6
-# strain: 1.0 on the tick a vessel is lost, smoothed (STRAIN_ALPHA, 0.3). 40 % of the base
-# (STRAIN_WEIGHT).
-marker strain smoothed by 0.3 weight 0.4
-# hit: IMPULSE, a shot of the patrol hit the player on this tick.
-marker hit
-# sweep: pings heard in the last 20 seconds, counted by the host.
-marker sweep
+# --- pushed: what the game observed this tick --------------------------------------------------
+# Counters, reset by the game after each push: how many pings a vessel of the patrol heard, how
+# many vessels were lost, how many shots of the patrol hit the player.
+marker pings
+marker losses
+marker hits
 
-# The source's WINDOW_CAP (96 ticks at one tick per second) and VIGILANCE_ALPHA (0.5).
-window 96
-score smoothed by 0.5
+# --- computed: what the domain derives ---------------------------------------------------------
+# An impulse is a counter compared to zero: 1 on a tick where something happened, 0 otherwise.
+marker ping = pings > 0
+# The same impulse, smoothed by the core on the time axis: rises with each ping, decays without
+# one (a half-life of 2.4 s: a lone ping keeps 3 % of its weight twelve seconds later). 60 % of the
+# base vigilance.
+marker exposure = pings > 0, smoothed with half-life 2.4 seconds weight 0.6
+# Losses, smoothed (half-life 1.9 s). 40 % of the base vigilance.
+marker strain = losses > 0, smoothed with half-life 1.9 seconds weight 0.4
+marker hit = hits > 0
+# The pings heard in the last twenty seconds: a sum over a duration, so it reads the same whatever
+# the push cadence, and a patrol younger than twenty seconds sums what it has.
+marker sweep = sum of pings over 20 seconds
 
-# Slot order, the order the host pushes values in, every tick:
+# The window of the windowed and temporal rules, and the smoothing of the vigilance itself: it
+# rises and falls over a few seconds, not in one step.
+window 96 seconds
+score smoothed with half-life 1 second
+
+# Slot order, the order the host pushes values in, every tick: the PUSHED markers only.
 #   0 lead.state  1 wing-1.state  2 wing-2.state  3 wing-3.state  4 wing-4.state
-#   5 ping  6 exposure  7 strain  8 hit  9 sweep
-#
-# One behavioural difference with the source: there, a tick carrying only a hit left exposure and
-# strain untouched; here every smoothed marker is updated on every tick, so a host that wants that
-# pushes one sample per second (the beat) with the impulses of that second folded in.
+#   5 pings  6 losses  7 hits
+# The computed markers follow, for the pack and for debug reads (tw_engine_marker), never pushed:
+#   8 ping  9 exposure  10 strain  11 hit  12 sweep

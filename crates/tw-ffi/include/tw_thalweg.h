@@ -19,8 +19,11 @@
  * tw_config_add_smoothed_marker, tw_config_track_drift), or in one call from a `.domain` text
  * (tw_config_from_domain), which adds kinds, entities and categorical markers: the pack can then
  * say `drone(any) state is engaged` or `becomes drone(role command) state is destroyed`.
- * Either way the value array of tw_engine_ingest is one double per slot, and HOSTS PUSH EVERY SLOT,
- * EVERY TICK, IN SLOT ORDER (see tw_config_from_domain for the order).
+ * Either way the value array of tw_engine_ingest is one double per PUSHED slot, and HOSTS PUSH
+ * EVERY SLOT, EVERY TICK, IN SLOT ORDER (see tw_config_from_domain for the order;
+ * tw_config_slot_count for the length). A .domain may also declare COMPUTED markers (`marker ping
+ * = pings > 0`, `marker sweep = sum of pings over 20 seconds`, tw-ffi 0.8.0): the host does not
+ * push those, the core derives them from the pushed values.
  *
  * THE DIVISION OF LABOUR, which is the point of the whole design:
  *   - the HOST observes its world and pushes raw per-tick numbers;
@@ -200,6 +203,45 @@ int32_t tw_config_slot_index(const TwConfig *cfg, const char *name);
  * integral code of its set (2.5, -1, 3 above): such a value would match no value at all.
  */
 int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *value);
+
+/*
+ * How many doubles tw_engine_ingest takes for this config (tw-ffi 0.8.0): the PUSHED slots of its
+ * .domain, or every marker of a config built marker by marker. -1 for a NULL config. A .domain's
+ * COMPUTED markers are not pushed: their indices run from this count up to the last index
+ * tw_config_slot_name knows, and are valid for tw_engine_marker (a debug read of the derived
+ * value). A host that sizes its array from this call and resolves names with tw_config_slot_index
+ * never has to count slots itself.
+ */
+int32_t tw_config_slot_count(const TwConfig *cfg);
+
+/*
+ * The name of marker `slot` (tw-ffi 0.8.0): a pushed slot's ("bravo.state", "pressure") below
+ * tw_config_slot_count, a computed marker's from there on. Same contract as tw_config_slot_meta:
+ * the name's length excluding the NUL even when `cap` is too small, -1 when `slot` is out of range
+ * or `cfg` is NULL, `buf` always NUL-terminated when non-NULL with cap > 0. Iterating from 0 until
+ * -1 lists every marker of the config.
+ */
+int32_t tw_config_slot_name(const TwConfig *cfg, int32_t slot, char *buf, size_t cap);
+
+/*
+ * COMPUTED MARKERS (tw-ffi 0.8.0). A .domain may derive a marker from the markers declared above
+ * it instead of having the host push it:
+ *
+ *     marker pings                                   -- pushed: pings heard this tick
+ *     marker ping = pings > 0                        -- 1 or 0: an impulse from a counter
+ *     marker exposure = pings > 0, smoothed with half-life 2.4 seconds weight 0.6
+ *     marker sweep = sum of pings over 20 seconds    -- a count over a duration of the axis
+ *
+ * Operations: + - * /, min(a, b), max(a, b), one comparison a > b (1 or 0), parentheses, numbers,
+ * and `sum of <marker> over <duration>`. Operands are markers declared ABOVE (so there is no cycle),
+ * numeric, of the same subject. A computed marker takes clauses like any other (smoothed, weight,
+ * drift, with). It is NOT a slot: tw_engine_ingest takes the pushed values only, and the computed
+ * markers have the indices after them (tw_config_slot_count and up), readable with
+ * tw_engine_marker. When a rule that read a computed marker fires, tw_engine_why prints the
+ * derivation next to the witness: `sonar_sweep[sweep >= 1.5 @ 42s; sweep = sum of pings over 20
+ * seconds = 3]`. A `sum ... over` written in seconds under `timebase units` (or the reverse) is
+ * refused by tw_engine_create, like a half-life. The grammar is in docs/entities.md.
+ */
 
 /*
  * HOST METADATA (tw-ffi 0.5.0). A .domain text may carry data the core stores VERBATIM and NEVER

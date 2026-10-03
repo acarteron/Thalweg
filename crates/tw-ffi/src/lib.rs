@@ -62,11 +62,11 @@ pub struct TwConfig {
 /// A running detector: the compiled pack plus the per-subject state of every subject seen so far.
 pub struct TwEngine {
     engine: Engine<MarkerDomain>,
-    /// How many markers the config declared. Cached here so [`tw_engine_ingest`] can REJECT a
-    /// value array of the wrong length instead of padding it with zeros - a marker silently pinned
-    /// at 0 is a rule that silently never fires, which is the exact failure the pack compiler
-    /// exists to make loud.
-    marker_count: usize,
+    /// How many values the host pushes: the PUSHED slots (a `.domain`'s computed markers are
+    /// not pushed). Cached here so [`tw_engine_ingest`] can REJECT a value array of the wrong
+    /// length instead of padding it with zeros - a marker silently pinned at 0 is a rule that
+    /// silently never fires, which is the exact failure the pack compiler exists to make loud.
+    pushed_count: usize,
     /// Per marker, the size of its value set if it is categorical (a config built from a
     /// `.domain`), `None` if numeric. Cached so [`tw_engine_ingest`] can refuse a code outside the
     /// set: such a code matches no value, so the slot would silently read as "none of them".
@@ -327,6 +327,54 @@ unsafe fn meta_count(cfg: *const TwConfig, slot: Option<i32>, key: *const c_char
     catch_unwind(AssertUnwindSafe(|| {
         unsafe { meta_of(cfg, slot, key) }
             .map_or(-1, |v| i32::try_from(v.items().len()).unwrap_or(i32::MAX))
+    }))
+    .unwrap_or(-1)
+}
+
+/// How many values [`tw_engine_ingest`] takes for this config: the PUSHED slots of its `.domain`
+/// (a computed marker, `marker x = ...`, is not pushed), or every marker of a config declared
+/// marker by marker. -1 for a null handle. Computed markers have the indices from this count up
+/// to the last index [`tw_config_slot_name`] knows, for [`tw_engine_marker`] reads.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_slot_count(cfg: *const TwConfig) -> i32 {
+    if cfg.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        i32::try_from(unsafe { &*cfg }.inner.pushed_count()).unwrap_or(i32::MAX)
+    }))
+    .unwrap_or(-1)
+}
+
+/// Copies the name of marker `slot` into `buf`: a pushed slot's (`bravo.state`, `pressure`) below
+/// [`tw_config_slot_count`], a computed marker's from there on. Same return and buffer contract as
+/// [`tw_config_slot_meta`]: the name's length excluding the NUL even when `cap` is too small, -1
+/// when `slot` is out of range or `cfg` is null, `buf` always NUL-terminated when non-null with
+/// `cap > 0`. Iterating from 0 until -1 lists every marker of the config.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `buf` null or writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_slot_name(
+    cfg: *const TwConfig,
+    slot: i32,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    unsafe { clear_cstr(buf, cap) };
+    if cfg.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let markers = &unsafe { &*cfg }.inner.markers;
+        let Some(m) = usize::try_from(slot).ok().and_then(|i| markers.get(i)) else {
+            return -1;
+        };
+        unsafe { write_cstr(&m.name, buf, cap) };
+        i32::try_from(m.name.len()).unwrap_or(i32::MAX)
     }))
     .unwrap_or(-1)
 }
@@ -637,15 +685,15 @@ pub unsafe extern "C" fn tw_engine_create(
             return std::ptr::null_mut();
         };
         let config = unsafe { &*cfg }.inner.clone();
-        let marker_count = config.markers.len();
-        let value_counts = (0..marker_count).map(|i| config.value_count(i)).collect();
+        let pushed_count = config.pushed_count();
+        let value_counts = (0..pushed_count).map(|i| config.value_count(i)).collect();
         match MarkerDomain::new(config, src) {
             Ok(domain) => {
                 // -1 for an axis that is not time (`timebase units`): no second to convert to.
                 let units_per_second = domain.timebase().units_per_second().map_or(-1.0, f64::from);
                 Box::into_raw(Box::new(TwEngine {
                     engine: Engine::new(domain),
-                    marker_count,
+                    pushed_count,
                     value_counts,
                     units_per_second,
                     poisoned: false,
@@ -713,7 +761,7 @@ pub unsafe extern "C" fn tw_engine_ingest(
         let Ok(subject) = (unsafe { CStr::from_ptr(subject) }).to_str() else {
             return false;
         };
-        if count != unsafe { &*handle }.marker_count {
+        if count != unsafe { &*handle }.pushed_count {
             return false;
         }
         // `from_raw_parts` wants a non-null pointer even for an empty slice.
