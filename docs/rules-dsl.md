@@ -140,7 +140,8 @@ event      = "becomes" state                          (* rising edge of a state 
            | "becomes" selector [ ident ] test [ duration ]
                                                       (* the selector IS the state: "any" is one
                                                          edge per entity; see "Entity selectors" *)
-           | event "occurs" [ bound ] "while" state   (* first tick event fires within a state run *)
+           | event "occurs" "while" state             (* first tick event fires within a state run;
+                                                         no bound: an event has no length *)
            | state "occurs" [ bound ] "while" state   (* first partial superposition of two states *)
            | event "during"      state                (* EACH time event fires while state holds *)
            | "no" event "during" state                (* absence: event fires at NO tick of the run *)
@@ -205,15 +206,16 @@ false rather than vacuously true:
 
 | Case | `over the last` (universal) | `at least once over the last` (existential) |
 |---|---|---|
-| Zero-length span | true (nothing contradicts it) | **false** (nothing can occur in it) |
+| Zero-length span (`0 events`, `0 seconds`, ...) | true (nothing contradicts it) | **false** (nothing can occur in it) |
 | Window shorter than the span | false (refuses to answer) | **evaluated over the ticks that exist** |
 
 For a span in time units (`minutes`, `hours`), "shorter than the span" means the oldest retained
 tick is younger than the cutoff (`now - span`): `x high over the last 10 minutes` with a single
 tick in the window is false, as `x high over the last 10 events` would be. This holds whether the
 history is short because the session is young or because the host's window cap trimmed it, so the
-cap must be wide enough to reach back over the longest time span a pack asks for. The tick that
-reaches the cutoff only proves coverage; only the ticks inside the span are judged.
+cap must be wide enough to reach back over the longest time span a pack asks for. The ticks judged
+are those stamped at or after the cutoff (`seconds >= now - span`, so a tick exactly at the cutoff
+is judged); an older tick only proves coverage.
 
 A window may be nested in another's condition: `(x high over the last 2 events) over the last 3
 events`. The inner window is evaluated as of each tick the outer one visits, over the history up
@@ -409,7 +411,10 @@ state) - the state-left form is the two-state superposition, the event-left form
 "event within a run". A mismatch (e.g. `a high precedes becomes b high`, feeding `precedes` a
 state) is a parse error, not a silent miss. `becomes <state>` is the one state -> event lift.
 The lower-bound keyword differs per operator (`by` for `precedes`, `for` for `overlapping` /
-`occurs`); `within` is always the upper bound.
+`occurs`); `within` is always the upper bound. A bound on `occurs` belongs to the two-state form
+only, where it measures the overlap: an event is an instant with no length, so `<event> occurs
+while <state>` takes none, and writing one there is a parse error rather than a bound silently
+dropped.
 
 `no <event> during <state>` is the ABSENCE operator, the dual of `during` (same (event, state)
 sort): it fires WHILE the state holds and the event fired at NO tick of the state's current run.
@@ -474,7 +479,7 @@ pub enum Condition {
     Windowed { inner: Box<Condition>, span: Span, quantifier: WindowQuantifier },
     Pred(Predicate),
 }
-pub enum Span { Events(u32), Days(u32), Seconds(u32) } // hours/minutes lower to Seconds
+pub enum Span { Events(u32), Days(u32), Units(u32) }   // time units lower to Units (timebase units)
 pub enum WindowQuantifier { Each, AtLeastOnce }        // Each is the default
 
 pub enum Predicate {
@@ -554,7 +559,7 @@ pub struct Snapshot {
 
 `Windowed { inner, span }` re-evaluates `inner` over the snapshots covered by `span` and
 requires it to hold across them (consecutive ticks for `Events`/`Days`, within the duration
-for `Seconds`). This reuses the existing sustained mechanism. `DriftRising` reads the
+for `Units`). This reuses the existing sustained mechanism. `DriftRising` reads the
 detector. `AbovePopQuantile` reads the loaded table. `ScoreAtLeast` / `ScoreAbovePopQuantile`
 read `score` / `score_quantile`.
 
@@ -620,8 +625,11 @@ rule loss_alarm:
   cannot be told from a state that was already on. A window must therefore cover the hold plus a
   tick. `tw-markers` keeps that tick when its window is a duration (the newest tick at or before
   the horizon stays), and refuses a `window <duration>` shorter than the longest hold, or than
-  the longest `over the last <duration>` of the pack (`CompiledPack::max_units_span`), which could
-  otherwise never hold: its history would never reach the cutoff. A window in ticks cannot be
+  the furthest back any rule of the pack reaches (`CompiledPack::max_units_span`): its longest
+  `over the last <duration>`, run-length filter (`for at least t`, `less than t`) or lower bound
+  (`precedes by t`, `occurs for t while`, `overlapping for t`). Such a rule could otherwise never
+  hold: its history would never reach the cutoff, show a run that long, or tell a short run from
+  a trimmed one. An upper bound (`within t`) asks for nothing. A window in ticks cannot be
   checked without the cadence; the host sizes it.
 - The provenance names the tick the event fired at, not now, and the hold: `loss_alarm[or#1(becomes
   wing-1.state is lost) held 1s @ 42s]` on the ticks after 42 s that the hold covers.
@@ -650,9 +658,13 @@ and at what instant. This is built ONLY for rules that fired, so the boolean eva
 untouched.
 
 ```rust
-pub struct Fired   { pub id: String, pub reason: String, pub witness: Option<Witness> }
-pub struct Witness { pub detail: String, pub at_seconds: Option<i64> }
+pub struct Fired       { pub rule: RuleRef }              // Simple(i) | Compiled(i): no allocation per fire
+pub struct Explanation { pub id: &str, pub reason: &str, pub witness: Witness }  // CompiledPack::explain(&Fired, ctx)
+pub struct Witness     { pub detail: String, pub at_seconds: Option<i64> }
 ```
+
+`Outcome::fired` holds only the `Fired` references; the id, reason and witness are materialised
+on demand by `CompiledPack::explain`, against the context the rule fired against.
 
 `detail` is a compact structural render of the matched (sub-)expression - for an `or`/`and` it
 names the branch that fired (e.g. `or#1(becomes rapid-losses >= 0.35)`; when several branches
@@ -692,8 +704,8 @@ just `rule R fired`.
 - Selectors resolve only against a domain declaration, and every name in one is checked (see
   "Entity selectors"). Against a domain, a group cannot be named like a kind, an entity or a slot.
 - An error raised inside a rule, channel or group names it: `in rule 'r': unknown marker 'zz'`.
-- `hours`/`minutes`/`seconds`/`milliseconds` lower to `Seconds` (timebase units); a value that is
-  not a whole number of those units, or that overflows them, is an error.
+- `hours`/`minutes`/`seconds`/`milliseconds` lower to `Span::Units` (timebase units); a value that
+  is not a whole number of those units, or that overflows them, is an error.
 
 ## Domain boundary (NOT in the DSL)
 
@@ -809,7 +821,8 @@ std-only and WASM-safe. A rule's `when` is now a `Trigger` (`Level(Condition)` |
 over an event's ABSENCE across an interval) with optional `Duration` run-length filters and
 per-operator `Bound`s. The parser sort-checks state vs event at parse time; `resolve` binds names through the
 temporal tree unchanged; `eval_event` walks the `Snapshot` window and reports firing at the current
-tick. Provenance: `evaluate` now returns `Fired { id, reason, witness: Option<Witness> }`, the
+tick. Provenance: `evaluate` returned `Fired { id, reason, witness: Option<Witness> }` at the time
+(since reduced to `Fired { rule }`, materialised on demand by `explain`; see "Provenance"), the
 witness a structural render of the matched branch plus its instant, built only for rules that fired.
 
 What is NOT touched (so no regression): the level layer, the two reference packs (both still

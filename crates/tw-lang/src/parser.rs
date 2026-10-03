@@ -344,53 +344,77 @@ impl Parser {
     ///
     /// On a `timebase units` axis only `units` is accepted, and kept as written; on a time axis
     /// `units` is refused. Mixing them would give a bound a meaning nobody wrote.
-    fn to_units(&self, n: f64, unit: TimeUnit) -> Result<u32, ParseError> {
-        let units = match (self.timebase.units_per_second(), unit == TimeUnit::Unit) {
-            (None, true) => n,
+    ///
+    /// Errors are reported at `line`, the duration's own line: by the time they are found its
+    /// tokens are consumed, and the parser's current line is whatever follows.
+    fn to_units(&self, n: f64, unit: TimeUnit, line: usize) -> Result<u32, ParseError> {
+        // Axis units per authored unit, as the exact ratio `num / den`.
+        let (num, den) = match (self.timebase.units_per_second(), unit == TimeUnit::Unit) {
+            (None, true) => (1.0, 1.0),
             (Some(ups), false) => {
                 let (per, div) = unit.seconds_ratio();
-                n * f64::from(ups) * f64::from(per) / f64::from(div)
+                (f64::from(ups) * f64::from(per), f64::from(div))
             }
             (None, false) => {
-                return self.err(format!(
-                    "this pack's timebase is `units`, which is not time: write {n} {} as a \
-                     number of units",
-                    unit.plural()
-                ));
+                return Self::err_at(
+                    line,
+                    format!(
+                        "this pack's timebase is `units`, which is not time: write {n} {} as a \
+                         number of units",
+                        unit.plural()
+                    ),
+                );
             }
             (Some(_), true) => {
-                return self.err(format!(
-                    "{n} units: `units` needs `timebase units` at the top of the pack (this axis \
-                     is time, write seconds / milliseconds / minutes / hours)"
-                ));
+                return Self::err_at(
+                    line,
+                    format!(
+                        "{n} units: `units` needs `timebase units` at the top of the pack (this \
+                         axis is time, write seconds / milliseconds / minutes / hours)"
+                    ),
+                );
             }
         };
+        let units = n * num / den;
         let whole = units.round();
-        // The authored value is a decimal the lexer read into an f64, so `1.1 seconds` scales to
-        // 1100.0000000000002: tolerate that representation noise, never a real fraction.
-        if !units.is_finite() || units < 0.0 || (units - whole).abs() > 1e-9 * whole.max(1.0) {
-            return self.err(format!(
-                "duration of {n} {} is not a whole number of the declared timebase unit ({})",
-                unit.plural(),
-                self.timebase.suffix()
-            ));
+        if !units.is_finite() || whole > f64::from(u32::MAX) {
+            return Self::err_at(
+                line,
+                format!(
+                    "duration of {n} {} overflows the declared timebase",
+                    unit.plural()
+                ),
+            );
         }
-        if whole > f64::from(u32::MAX) {
-            return self.err(format!(
-                "duration of {n} {} overflows the declared timebase",
-                unit.plural()
-            ));
+        // `whole` axis units, written back in the authored unit, must be the number the author
+        // wrote. The lexer reads a decimal to its nearest f64 and this division is correctly rounded
+        // (its operands are exact integers below 2^53), so the two agree exactly when the authored
+        // value IS that many whole units, up to what an f64 can tell apart: `1.1 seconds` under
+        // milliseconds passes (1100 / 1000 reads back as 1.1) although it scaled to
+        // 1100.0000000000002, and a fraction never does, however large the whole part
+        // (`600000000.5 seconds`) or small the fraction (`0.0000000001 seconds`). A tolerance
+        // relative to the magnitude let the first round up and the second vanish to zero.
+        if units < 0.0 || whole * den / num != n {
+            return Self::err_at(
+                line,
+                format!(
+                    "duration of {n} {} is not a whole number of the declared timebase unit ({})",
+                    unit.plural(),
+                    self.timebase.suffix()
+                ),
+            );
         }
         Ok(whole as u32)
     }
 
     /// A count that must be a whole, non-negative number (`over the last N events`, `N days`):
-    /// `2.9 events` is a typo, not two events.
-    fn whole_count(&self, n: f64) -> Result<u32, ParseError> {
+    /// `2.9 events` is a typo, not two events. Reported at `line`, the count's own line, since its
+    /// tokens are consumed by the time it is checked.
+    fn whole_count(n: f64, line: usize) -> Result<u32, ParseError> {
         if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX) {
             Ok(n as u32)
         } else {
-            self.err(format!("expected a whole count, found {n}"))
+            Self::err_at(line, format!("expected a whole count, found {n}"))
         }
     }
 
@@ -920,16 +944,30 @@ impl Parser {
                     bound,
                 });
             } else if self.eat_word("occurs") {
+                let at_bound = self.line();
                 let bound = self.bound("for")?; // `within t` | `for t`, before `while`
                 self.expect_word("while")?;
                 let at = self.line();
                 let rhs = self.operand_primary()?;
                 let state = Self::as_state(rhs, at)?;
                 lhs = match lhs {
-                    Operand::Ev(event) => Operand::Ev(EventExpr::Occurs {
-                        event: Box::new(event),
-                        state,
-                    }),
+                    Operand::Ev(event) => {
+                        // The bound measures the overlap of two STATES; an event is an instant
+                        // and has no length to bound. Refused rather than dropped in silence.
+                        if bound.is_some() {
+                            return Self::err_at(
+                                at_bound,
+                                "a bound on 'occurs while' ('within <t>' / 'for <t>') applies \
+                                 only to the state form, '<state> occurs <bound> while <state>': \
+                                 an event has no length to bound, so '<event> occurs while \
+                                 <state>' takes none",
+                            );
+                        }
+                        Operand::Ev(EventExpr::Occurs {
+                            event: Box::new(event),
+                            state,
+                        })
+                    }
                     Operand::St(first) => Operand::Ev(EventExpr::OccursState {
                         first,
                         second: state,
@@ -969,6 +1007,22 @@ impl Parser {
             self.pos += 1;
             let inner = self.operand()?;
             self.expect_tok(Tok::RParen, ")")?;
+            // `(<condition>) for at least t`: the filter is the state's, as it is without the
+            // parentheses (`state = condition [duration]`, and a condition may be bracketed).
+            if let Operand::St(mut state) = inner {
+                let at = self.line();
+                if let Some(duration) = self.duration_filter()? {
+                    if state.duration.is_some() {
+                        return Self::err_at(
+                            at,
+                            "a state takes one duration filter ('for at least <t>' / 'less than \
+                             <t>'), and this one already has its own inside the parentheses",
+                        );
+                    }
+                    state.duration = Some(duration);
+                }
+                return Ok(Operand::St(state));
+            }
             return Ok(inner);
         }
         if self.peek() == Some(&Tok::LBrace) {
@@ -1061,12 +1115,16 @@ impl Parser {
     /// `<n> ( millisecond[s] | second[s] | minute[s] | hour[s] )`.
     fn secs(&mut self) -> Result<u32, ParseError> {
         let n = self.number()?;
+        // The line is read BEFORE the bump: the unit is the offending token, and what follows it
+        // may sit on the next line.
+        let line = self.line();
         match self.bump() {
             Some(Tok::Word(w)) => match Self::time_unit(&w) {
-                Some(unit) => self.to_units(n, unit),
-                None => self.err(format!("unknown duration unit '{w}'")),
+                Some(unit) => self.to_units(n, unit, line),
+                None => Self::err_at(line, format!("unknown duration unit '{w}'")),
             },
-            _ => self.err(
+            _ => Self::err_at(
+                line,
                 "expected a duration unit (milliseconds / seconds / minutes / hours, or units \
                  under `timebase units`)",
             ),
@@ -1192,8 +1250,9 @@ impl Parser {
         } else if self.at_word("sustained") {
             self.pos += 1;
             self.expect_word("over")?;
+            let line = self.line();
             let n = self.number()?;
-            let n = self.whole_count(n)?;
+            let n = Self::whole_count(n, line)?;
             self.expect_word("days")?;
             // `sustained` says universal in its own name; the existential prefix is caught above
             // before it can reach here.
@@ -1206,16 +1265,19 @@ impl Parser {
     /// The unit of a window span. Counts (`events`, `days`) must be whole; time units share the
     /// bound table, so a window accepts exactly the durations a bound does.
     fn unit(&mut self, n: f64) -> Result<Span, ParseError> {
+        // The line is read BEFORE the bump, as in `secs`.
+        let line = self.line();
         match self.bump() {
             Some(Tok::Word(w)) => match w.as_str() {
-                "event" | "events" => Ok(Span::Events(self.whole_count(n)?)),
-                "day" | "days" => Ok(Span::Days(self.whole_count(n)?)),
+                "event" | "events" => Ok(Span::Events(Self::whole_count(n, line)?)),
+                "day" | "days" => Ok(Span::Days(Self::whole_count(n, line)?)),
                 other => match Self::time_unit(other) {
-                    Some(unit) => Ok(Span::Units(self.to_units(n, unit)?)),
-                    None => self.err(format!("unknown time unit '{other}'")),
+                    Some(unit) => Ok(Span::Units(self.to_units(n, unit, line)?)),
+                    None => Self::err_at(line, format!("unknown time unit '{other}'")),
                 },
             },
-            _ => self.err(
+            _ => Self::err_at(
+                line,
                 "expected a time unit (events / days / hours / minutes / seconds / milliseconds)",
             ),
         }
@@ -1760,6 +1822,59 @@ mod tests {
         }
     }
 
+    /// A fraction is refused at any magnitude: the old tolerance grew with the value, so a large
+    /// half-second rounded up to the next whole second in silence, and a tiny fraction vanished
+    /// into zero.
+    #[test]
+    fn a_fractional_duration_is_refused_however_large_or_small() {
+        for dur in ["600000000.5 seconds", "0.0000000001 seconds"] {
+            let err = parse(&precedes_within(dur)).expect_err(dur);
+            assert!(err.msg.contains("whole number"), "{dur}: {}", err.msg);
+            let err = parse(&over_the_last(dur)).expect_err(dur);
+            assert!(err.msg.contains("whole number"), "{dur}: {}", err.msg);
+        }
+        // A whole value of the same size is fine.
+        assert_eq!(
+            precedes_bound(&precedes_within("600000000 seconds")),
+            Some(Bound::Within(600_000_000))
+        );
+        assert_eq!(
+            window_span(&over_the_last("600000000 seconds")),
+            Span::Units(600_000_000)
+        );
+    }
+
+    /// A duration's errors point at the duration's own line, even when the token after it sits
+    /// on the next line: the unit used to be consumed before the line was read.
+    #[test]
+    fn duration_errors_point_at_the_duration_line() {
+        let split = |dur: &str| {
+            format!(
+                "rule r:\n  when becomes a high precedes within {dur}\n  becomes b high\n  then add 1 points\n  because \"x\"\n"
+            )
+        };
+        let e = parse(&split("2 fortnights")).unwrap_err();
+        assert_eq!(
+            (e.line, e.msg.as_str()),
+            (2, "unknown duration unit 'fortnights'")
+        );
+        let e = parse(&split("0.5 seconds")).unwrap_err();
+        assert!(e.msg.contains("whole number"), "{}", e.msg);
+        assert_eq!(e.line, 2);
+        let e = parse(&split("3 units")).unwrap_err();
+        assert!(e.msg.contains("needs `timebase units`"), "{}", e.msg);
+        assert_eq!(e.line, 2);
+        // A window's unit, with `then` on the next line.
+        let e = parse(&over_the_last("3 fortnights")).unwrap_err();
+        assert_eq!(
+            (e.line, e.msg.as_str()),
+            (2, "unknown time unit 'fortnights'")
+        );
+        let e = parse(&over_the_last("2.9 events")).unwrap_err();
+        assert!(e.msg.contains("whole count"), "{}", e.msg);
+        assert_eq!(e.line, 2);
+    }
+
     /// A count is a count: `2.9 events` is refused rather than read as 2.
     #[test]
     fn a_fractional_window_count_is_refused() {
@@ -1829,6 +1944,89 @@ mod tests {
             prog.rules[0].when,
             Trigger::Event(EventExpr::OccursState { .. })
         ));
+    }
+
+    /// A bound on `occurs while` measures the overlap of two states. On the event-left form it
+    /// used to be parsed and dropped; it is a parse error, pointing at the bound.
+    #[test]
+    fn a_bound_on_the_event_form_of_occurs_is_refused() {
+        for bound in ["within 1 second", "for 1 second"] {
+            let e = parse(&format!(
+                "rule r:\n  when becomes b high occurs {bound} while a high\n  then add 1 points\n  because \"x\"\n"
+            ))
+            .unwrap_err();
+            assert!(
+                e.msg.contains("applies only to the state form"),
+                "{}",
+                e.msg
+            );
+            assert_eq!(e.line, 2);
+        }
+        // The state form keeps its bound; the event form without one still parses.
+        assert!(matches!(
+            when("b high occurs within 1 second while a high").unwrap(),
+            Trigger::Event(EventExpr::OccursState {
+                bound: Some(Bound::Within(1)),
+                ..
+            })
+        ));
+        assert!(matches!(
+            when("becomes b high occurs while a high").unwrap(),
+            Trigger::Event(EventExpr::Occurs { .. })
+        ));
+    }
+
+    /// `less than <t>` is the second run-length filter, read wherever `for at least <t>` is and
+    /// scaled like every duration.
+    #[test]
+    fn parses_the_less_than_duration_filter() {
+        match when("becomes b high during a high less than 2 seconds").unwrap() {
+            Trigger::Event(EventExpr::During { state, .. }) => {
+                assert_eq!(state.duration, Some(Duration::LessThan(2)))
+            }
+            other => panic!("expected a during: {other:?}"),
+        }
+        let prog = parse(
+            "timebase milliseconds\n\
+             rule r:\n  when a high less than 1.5 seconds occurs while b high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .unwrap();
+        match &prog.rules[0].when {
+            Trigger::Event(EventExpr::OccursState { first, .. }) => {
+                assert_eq!(first.duration, Some(Duration::LessThan(1500)))
+            }
+            other => panic!("expected an occurs of two states: {other:?}"),
+        }
+    }
+
+    /// A parenthesised state takes a duration filter like a bare one: `state = condition
+    /// [duration]`, and a condition may be bracketed. The operand position used to stop at the
+    /// closing parenthesis and leave the filter for `then` to trip over.
+    #[test]
+    fn a_parenthesised_state_takes_a_duration_filter() {
+        match when("becomes b high during (a high or c high) for at least 2 seconds").unwrap() {
+            Trigger::Event(EventExpr::During { state, .. }) => {
+                assert!(matches!(state.cond, Condition::Any(_)), "{state:?}");
+                assert_eq!(state.duration, Some(Duration::AtLeast(2)));
+            }
+            other => panic!("expected a during: {other:?}"),
+        }
+        match when("(a high) less than 3 seconds occurs while b high").unwrap() {
+            Trigger::Event(EventExpr::OccursState { first, .. }) => {
+                assert_eq!(first.duration, Some(Duration::LessThan(3)))
+            }
+            other => panic!("expected an occurs of two states: {other:?}"),
+        }
+        match when("no becomes b high during ((a high)) for at least 4 seconds").unwrap() {
+            Trigger::Event(EventExpr::Absent { state, .. }) => {
+                assert_eq!(state.duration, Some(Duration::AtLeast(4)))
+            }
+            other => panic!("expected an absence: {other:?}"),
+        }
+        // One filter per state.
+        let e = when("becomes b high during (a high for at least 2 seconds) less than 5 seconds")
+            .unwrap_err();
+        assert!(e.msg.contains("one duration filter"), "{}", e.msg);
     }
 
     /// The sort check rejects `precedes` fed a state (it needs two events).
