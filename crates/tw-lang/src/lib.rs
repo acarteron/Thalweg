@@ -1,6 +1,5 @@
-//! tw-lang: the Thalweg languages, apart from the core. Pure, deterministic, no I/O; it depends on
-//! `tw-core` for one numeric primitive only (`half_life_alpha`, so `dampen with half-life` rounds
-//! exactly as the core's smoothing does), never on a domain.
+//! tw-lang: the Thalweg languages, apart from the core. Pure, deterministic, no I/O, no
+//! dependency.
 //!
 //! Two texts, one lexer, and a deliberate split of expressivity:
 //! - `.domain` ([`domain_spec`]) says WHAT EXISTS in a subject: kinds, entities, markers, how each
