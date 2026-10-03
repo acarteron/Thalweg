@@ -61,6 +61,45 @@ Option 2 is the best ratio, and it composes with option 1.
 
 *Found: 2026-07-27, same integration. Against commit `27fb7a4`.*
 
+## Closed
+
+### M1 - `window <duration>` cannot satisfy an `over the last` rule of the same duration
+
+**Observed.** `MarkerDomain` trims its history to `(now - span, now]`: a tick whose timestamp is at
+or before `now - span` is dropped (`crates/tw-markers/src/lib.rs:559-564`). The windowed operator
+on a duration span, with the default "each tick" quantifier, requires the history to reach the
+cutoff: `oldest.seconds <= now - span` (`crates/tw-lang/src/eval.rs`), otherwise the span
+is only partly seen and the rule is false.
+
+**Why it is a defect.** A `.domain` that says `window 30 seconds` and a pack that says `x high over
+the last 30 seconds` can never agree: the oldest retained tick is always younger than the cutoff,
+so the rule is false on every tick, forever, with no error. The header says the window "MUST cover
+the widest window any rule asks for", and `window 30 seconds` reads as covering 30 seconds. The
+`for` check in `MarkerDomain::new` has the same off-by-one-tick: it refuses `span <= hold` and says
+"and one tick more", but does not enforce the extra tick, so a hold whose edge sits exactly at the
+horizon is cut one tick early. `at least once over the last` is not affected.
+
+**Fix.** Either trim with `<` (keep `[now - span, now]`) and check `span >= rule span` plus a
+margin at `MarkerDomain::new`, or keep the trim and refuse a pack whose longest duration span (rule
+window or hold) is not strictly shorter than the domain's window by at least one tick interval. The
+check needs the cadence for the margin, which the domain does not know; refusing equality and
+documenting "one tick more" as a hard requirement is the cheap version. A test: `window 2 seconds`,
+`over the last 2 seconds` at 1 Hz, expect the rule to hold after three ticks.
+
+*Found: 2026-10-03, review of #36 and #38. Against commit `d057ac2`.*
+
+**FIXED 2026-10-03** (tw-ffi 0.7.0). The trim keeps the newest tick at or before the horizon, so
+the window covers `(now - span, now]` plus the tick a `becomes` at the horizon needs, and a rule
+window or a hold equal to the span sees its whole length. `MarkerDomain::new` refuses a span
+shorter than the longest hold or than the longest `over the last <duration>` of the pack
+(`CompiledPack::max_units_span`, which walks every level and event condition). Every timestamp
+subtraction in the evaluator saturates, and `tw_engine_ingest` refuses a stamp older than the
+subject's previous one or outside `[-2^62, 2^62]`, so an out-of-order or extreme stamp can no
+longer corrupt the window or wrap a delta. Tests: `a_window_span_reaches_a_rule_window_of_its_length`
+and `a_window_span_must_cover_the_longest_hold` (tw-markers),
+`the_longest_duration_window_of_a_pack_is_known` (tw-core),
+`an_out_of_order_or_extreme_timestamp_is_refused` (tw-ffi).
+
 ### E2 - the time axis is whole seconds, which is coarse for interactive hosts
 
 **Observed.** The temporal axis is `i64` seconds throughout: `Snapshot.seconds`,
@@ -100,7 +139,7 @@ it - `within 2 seconds` compiles to `2` or to `2000`. Implementation notes:
   disagreeing silently. The coarse-axis complaint above is what a host fixes by declaring
   milliseconds and stamping them.
 
-## Host surface
+Closed by the fix above; `timebase units` (#39, 2026-10-03) extends it to an axis that is not time.
 
 ### H1 - a non-Rust host cannot define a domain
 
@@ -128,11 +167,16 @@ trait deliberately settled. The distinction to hold onto is that the primitives 
 
 *Found: 2026-07-27, same integration. Against commit `27fb7a4`.*
 
-## Detection primitives
+**FIXED**, in two steps. The generic marker domain, declared marker by marker through the C ABI
+(`tw_config_add_marker`, `tw_config_add_smoothed_marker`, `tw_config_track_drift`), then declared
+in one `.domain` text (`tw_config_from_domain`, tw-ffi 0.4.0, #28, 2026-10-02) with kinds, entities
+and categorical values ([entities.md](entities.md)). Since #35 (2026-10-03) the domain is its own
+crate, `tw-markers`, so a Rust host no longer depends on the C layer for it. tw-scaphe runs its
+patrol domain on it; the Unreal host's migration is in review.
 
 ### D1 - should re-baselining after a change point be the DEFAULT?
 
-Closed as an option (see below); left open as a question about the default.
+Closed: an option since 2026-08-25, and the default since the decision at the end.
 
 **Observed.** `PageHinkley::update` resets `cum`/`min_cum` when it fires but never `mean`/`n`, so
 after a genuine regime change the reference stays the pre-break history and the SAME break trips the
@@ -213,7 +257,7 @@ Guarded by three tests in `tw-core/tests/core.rs`: the default reports a change 
 the opt-out still recurs forever (so the alternative reading cannot rot), and neither invents a
 break on a flat series.
 
-## Closed
+Closed by the decision above: re-baselining is the default, the opt-out stays supported.
 
 ### P1 - a witness names markers by index, so the explanation is unreadable
 

@@ -444,7 +444,7 @@ pub struct Program {
     pub bonus_cap: f64,                               // the `bonus cap N` directive; INFINITY if absent
     pub timebase: Timebase,                           // the `timebase` directive; Seconds if absent
 }
-pub enum Timebase { Seconds, Milliseconds }           // unit of the HOST's timestamp axis
+pub enum Timebase { Seconds, Milliseconds, Units }    // unit of the HOST's axis; Units is not time
 pub struct Group   { pub name: String, pub members: Vec<String>, pub selector: Option<Selector> }
 // `drone(any) state`: parsed stage only (Resolved::Selector is uninhabited), expanded to slots.
 pub struct Selector { pub kind: String, pub pick: Pick, pub marker: Option<String>,
@@ -491,7 +491,7 @@ pub enum Predicate {
     ScoreAtLeast(f64),                                // "score >= N" (a channel's banded score)
     ScoreAbovePopQuantile(f64),                       // "score above population quantile Q"
 }
-pub enum Comparator { High, Strong, Above(f64) }       // High=>=0.35, Strong=>=0.70
+pub enum Comparator { High, Strong, Above(f64), Below(f64) } // High=>=0.35, Strong=>=0.70, Below is a strict <
 pub enum Effect { Add(f64), Dampen(f64), Flag(String), Set { name: String, value: f64 } }
 
 // ---- temporal layer (Maloya / Allen) ----
@@ -618,8 +618,11 @@ rule loss_alarm:
   over the window for the event (`CompiledPack::max_hold` gives the longest hold). The OLDEST tick
   of the window is never taken as a past firing, since its predecessor is gone and an edge there
   cannot be told from a state that was already on. A window must therefore cover the hold plus a
-  tick: `tw-markers` refuses a `window <duration>` that does not; a window in ticks cannot be
-  checked without the cadence.
+  tick. `tw-markers` keeps that tick when its window is a duration (the newest tick at or before
+  the horizon stays), and refuses a `window <duration>` shorter than the longest hold, or than
+  the longest `over the last <duration>` of the pack (`CompiledPack::max_units_span`), which could
+  otherwise never hold: its history would never reach the cutoff. A window in ticks cannot be
+  checked without the cadence; the host sizes it.
 - The provenance names the tick the event fired at, not now, and the hold: `loss_alarm[or#1(becomes
   wing-1.state is lost) held 1s @ 42s]` on the ticks after 42 s that the hold covers.
 

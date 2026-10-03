@@ -117,9 +117,12 @@ pub struct Config {
     pub score_alpha: f64,
     /// The same smoothing on the host's axis: when set, it replaces `score_alpha`.
     pub score_half_life: Option<AxisLength>,
-    /// How much of the host's axis the windowed and temporal operators can see: when set,
-    /// a tick leaves the window once it is that old, and `window_cap` only bounds memory (a host
-    /// pushing far faster than expected cannot grow the window without limit).
+    /// How much of the host's axis the windowed and temporal operators can see: when set, the
+    /// window keeps the ticks younger than the span plus the newest tick at or before the horizon
+    /// (a condition `over the last <span>` needs the history to reach its cutoff, and a hold needs
+    /// the tick before its edge), and `window_cap` only bounds memory (a host pushing far faster
+    /// than expected cannot grow the window without limit). [`MarkerDomain::new`] refuses a pack
+    /// whose longest duration window or `for` is longer than the span.
     pub window_span: Option<AxisLength>,
     /// The `.domain` declaration this config was built from ([`Config::from_domain`]), or `None`
     /// for a config declared marker by marker. When present, `markers` mirrors its slot table one
@@ -402,6 +405,15 @@ pub struct State {
     pub last: Verdict,
 }
 
+impl State {
+    /// The timestamp of the last sample this subject took, `None` before its first. A host that
+    /// wants to refuse an out-of-order sample instead of letting it corrupt the window (the
+    /// engine requires non-decreasing timestamps per subject) compares against it; the C ABI does.
+    pub fn last_ts(&self) -> Option<i64> {
+        self.last_ts
+    }
+}
+
 /// The evaluation context handed to the DSL for one tick.
 struct Ctx<'a> {
     values: &'a [f64],
@@ -468,14 +480,24 @@ impl MarkerDomain {
         let span = axis(config.window_span, "fenetre")?;
         let score_half_life = axis(config.score_half_life, "demi-vie du score")?;
         // A held effect (`then ... for <duration>`) is cut short by a window that does not cover
-        // it. A window counted in ticks cannot be checked without the cadence; a span can.
+        // it, and a condition `over the last <duration>` longer than the window can never hold:
+        // the history never reaches its cutoff. The trim keeps one tick at or before the horizon
+        // (see `ingest`), so a span equal to the hold or to the rule window is enough. A window
+        // counted in ticks cannot be checked without the cadence; a span can.
+        let unit = tb.suffix();
         if let (Some(span), Some(hold)) = (span, pack.max_hold())
-            && span <= f64::from(hold)
+            && span < f64::from(hold)
         {
-            let unit = tb.suffix();
             return Err(format!(
-                "la fenetre ({span}{unit}) doit couvrir le plus long `for` du pack ({hold}{unit}) \
-                 et un tick de plus"
+                "la fenetre ({span}{unit}) doit couvrir le plus long `for` du pack ({hold}{unit})"
+            ));
+        }
+        if let (Some(span), Some(rule_span)) = (span, pack.max_units_span())
+            && span < f64::from(rule_span)
+        {
+            return Err(format!(
+                "la fenetre ({span}{unit}) doit couvrir la plus longue `over the last` du pack \
+                 ({rule_span}{unit})"
             ));
         }
         Ok(MarkerDomain {
@@ -522,7 +544,9 @@ impl Domain for MarkerDomain {
         st.tick += 1;
         // The time since the previous tick, in axis units. The first tick has none: a half-life
         // smoothing only seeds on it, whatever alpha it gets.
-        let dt = st.last_ts.map_or(0.0, |prev| (ev.ts - prev) as f64);
+        let dt = st
+            .last_ts
+            .map_or(0.0, |prev| ev.ts.saturating_sub(prev) as f64);
         st.last_ts = Some(ev.ts);
 
         // 1. Maintain every marker. This is the part a host must not do for itself: the smoothing
@@ -557,10 +581,14 @@ impl Domain for MarkerDomain {
         });
         let mut excess = st.window.len().saturating_sub(self.config.window_cap);
         if let Some(span) = self.span {
-            // A tick stays while it is younger than the span: the window covers (now - span, now].
+            // A tick stays while it is younger than the span, and so does the newest tick at or
+            // before the horizon: the window covers (now - span, now] plus that one tick, which is
+            // what `over the last <span>` needs to see its whole span (the history must reach the
+            // cutoff) and what a hold of `span` needs to tell an edge at the horizon from a state
+            // that was already on.
             let horizon = ev.ts as f64 - span;
             let old = st.window.partition_point(|s| (s.seconds as f64) <= horizon);
-            excess = excess.max(old);
+            excess = excess.max(old.saturating_sub(1));
         }
         if excess > 0 {
             st.window.drain(0..excess);
@@ -770,10 +798,54 @@ rule warm:
             let spec = tw_lang::parse_domain(TIMED_DOMAIN).unwrap();
             MarkerDomain::new(Config::from_domain(spec), rules)
         };
-        // TIMED_DOMAIN keeps 3 seconds.
+        // TIMED_DOMAIN keeps 3 seconds, and the tick before: a hold of 3 s fits.
         let err = load(&held).err().expect("4 s of hold in a 3 s window");
         assert!(err.contains("plus long `for`"), "{err}");
+        assert!(load(&held.replace("for 4 seconds", "for 3 seconds")).is_ok());
         assert!(load(&held.replace("for 4 seconds", "for 2 seconds")).is_ok());
+    }
+
+    /// A condition `over the last <duration>` needs the history to reach its cutoff. The window
+    /// keeps the tick at or before its horizon, so a rule window equal to the span holds once the
+    /// history is long enough, and a longer one is refused at load instead of never holding.
+    #[test]
+    fn a_window_span_reaches_a_rule_window_of_its_length() {
+        let windowed = |span: &str| {
+            TIMED_RULES.replace(
+                "when heat above 0.3",
+                &format!("when heat above 0.3 over the last {span}"),
+            )
+        };
+        let load = |rules: &str| {
+            let spec = tw_lang::parse_domain(TIMED_DOMAIN).unwrap();
+            MarkerDomain::new(Config::from_domain(spec), rules)
+        };
+        let err = load(&windowed("4 seconds"))
+            .err()
+            .expect("4 s of rule window in 3 s");
+        assert!(err.contains("plus longue `over the last`"), "{err}");
+
+        let mut engine = Engine::new(load(&windowed("3 seconds")).unwrap());
+        let bonuses: Vec<f64> = (0..=4)
+            .map(|s| {
+                engine
+                    .ingest(Sample {
+                        subject: "s".into(),
+                        ts: s * 1000,
+                        raw: vec![1.0, 0.0],
+                    })
+                    .unwrap()
+                    .bonus
+            })
+            .collect();
+        // Heat seeds at 1 on the first tick. At 2 s the history is 2 s deep, short of the 3 s
+        // cutoff, so the rule is silent; at 3 s the tick at 0 is the cutoff and the rule holds; at
+        // 4 s the tick at 0 is trimmed but the one at 1 s is kept as the cutoff.
+        assert_eq!(bonuses[2], 0.0, "{bonuses:?}");
+        assert!(bonuses[3] > 0.0, "{bonuses:?}");
+        assert!(bonuses[4] > 0.0, "{bonuses:?}");
+        let window = &engine.state("s").unwrap().window;
+        assert_eq!(window.first().map(|s| s.seconds), Some(1000));
     }
 
     /// On an axis that is not time (`timebase units`: cycles, turns), the `.domain` writes its
@@ -862,9 +934,10 @@ rule worn:
             });
         }
         let window = &engine.state("s").unwrap().window;
-        // Now is 10 000 ms: the window covers (7000, 10000], twelve ticks at 4 Hz.
-        assert_eq!(window.len(), 12);
-        assert_eq!(window[0].seconds, 7250);
+        // Now is 10 000 ms: the window covers (7000, 10000], twelve ticks at 4 Hz, plus the tick
+        // at the horizon.
+        assert_eq!(window.len(), 13);
+        assert_eq!(window[0].seconds, 7000);
     }
 
     const RULES: &str = "\
