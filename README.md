@@ -74,7 +74,7 @@ thalweg/
       fusion.rs      fuse<K>(): weighted base + capped rule bonus, EMA-smoothed, banded
       stats.rs       small numeric helpers domains use (mean, std, slope, ...)
     tw-lang/         the languages, apart from the core: .domain (what exists) and .rules (what to
-                     decide); lexer, parsers, resolve, eval; no dependency
+                     decide); lexer, parsers, resolve, eval; depends on tw-core's primitives only
     tw-gambling/     the gambling domain: the reference Domain implementation
       event.rs       canonical betting event model (impl Event; day() derived here)
       money.rs       amounts in minor units (never a float for money)

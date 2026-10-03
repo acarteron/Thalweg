@@ -3,12 +3,15 @@ name = "tw-lang"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
-description = "The Thalweg languages: .domain (what exists in a subject) and .rules (what to decide). Pure, deterministic, no I/O, no dependency."
+description = "The Thalweg languages: .domain (what exists in a subject) and .rules (what to decide). Pure, deterministic, no I/O; depends on tw-core for its numeric primitives only."
 # `benches/bench_gen.rs` is a shared module included by the bench, the golden test and the latency
 # example, NOT a bench target of its own. Disable auto-discovery so cargo does not build it as one.
 autobenches = false
 
 [dependencies]
+# For `half_life_alpha` only: the one place the languages evaluate on the time axis (`dampen with
+# half-life`) must round exactly as the core's smoothing does, so it is the same function.
+tw-core = { path = "../tw-core" }
 
 [dev-dependencies]
 criterion = "0.8.2"

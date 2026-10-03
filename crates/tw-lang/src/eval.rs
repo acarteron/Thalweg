@@ -287,6 +287,15 @@ impl CompiledPack {
     pub fn evaluate<C: EvalCtx>(&self, ctx: &C) -> Outcome {
         let mut bonus = 0.0;
         let mut dampen = 1.0;
+        // The time since the previous tick, for `dampen with half-life`: 0 when the window holds
+        // no previous tick, and a half-life dampens by nothing over no time.
+        let dt = {
+            let w = ctx.window();
+            match w.len().checked_sub(2) {
+                Some(prev) => w[prev + 1].seconds.saturating_sub(w[prev].seconds) as f64,
+                None => 0.0,
+            }
+        };
         let mut fired = Vec::new();
         let mut flags = Vec::new();
         let mut directives = Vec::new();
@@ -310,6 +319,9 @@ impl CompiledPack {
                 match &r.then {
                     Effect::Add(n) => bonus += n,
                     Effect::Dampen(f) => dampen *= f,
+                    Effect::DampenHalfLife(h) => {
+                        dampen *= 1.0 - tw_core::half_life_alpha(dt, f64::from(*h));
+                    }
                     Effect::Flag(t) => flags.push(t.clone()),
                     Effect::Set { name, value } => directives.push((name.clone(), *value)),
                 }
@@ -1360,6 +1372,40 @@ mod tests {
         // 8 (simple) + 8 (compound) = 16, capped to 10.
         assert_eq!(out.bonus, 10.0);
         assert_eq!(out.fired.len(), 2);
+    }
+
+    /// `dampen with half-life` dampens by the time elapsed, not per tick: four quarter-second ticks
+    /// dampen as one full second does, and a first tick (no previous one) dampens by nothing.
+    #[test]
+    fn a_half_life_dampener_follows_the_time_between_ticks() {
+        let p = pack(
+            "timebase milliseconds\nrule d:\n when a high\n then dampen with half-life 4 seconds\n because \"x\"\n",
+        );
+        let on = |ms: i64| snap_s(ms, 0.9, 0.0, 0.0);
+        assert_eq!(
+            p.evaluate(&win(vec![on(0)])).dampen,
+            1.0,
+            "no previous tick"
+        );
+        let per_second = p.evaluate(&win(vec![on(0), on(1000)])).dampen;
+        assert!(
+            (per_second - 0.5f64.powf(0.25)).abs() < 1e-12,
+            "{per_second}"
+        );
+        let mut per_quarter = 1.0;
+        for i in 1..=4 {
+            per_quarter *= p
+                .evaluate(&win(vec![on(250 * (i - 1)), on(250 * i)]))
+                .dampen;
+        }
+        assert!(
+            (per_quarter - per_second).abs() < 1e-12,
+            "{per_quarter} vs {per_second}"
+        );
+        // Fired and reported like any dampener; a plain `dampen by` is unchanged.
+        let out = p.evaluate(&win(vec![on(0), on(2000)]));
+        assert_eq!(out.fired.len(), 1);
+        assert!((out.dampen - 0.5f64.sqrt()).abs() < 1e-12);
     }
 
     #[test]

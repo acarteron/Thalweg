@@ -749,6 +749,15 @@ impl Parser {
             self.expect_word("points")?;
             Ok(Effect::Add(n))
         } else if self.eat_word("dampen") {
+            if self.eat_word("with") {
+                self.expect_word("half-life")?;
+                let line = self.line();
+                let h = self.secs()?;
+                if h == 0 {
+                    return Self::err_at(line, "'dampen with half-life' must be above 0");
+                }
+                return Ok(Effect::DampenHalfLife(h));
+            }
             self.expect_word("by")?;
             Ok(Effect::Dampen(self.number()?))
         } else if self.eat_word("flag") {
@@ -1518,6 +1527,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prog.rules[0].then, Effect::Dampen(0.5));
+        // On the time axis: the half-life in timebase units.
+        let prog = parse(
+            "timebase milliseconds\nrule d:\n  when a high\n  then dampen with half-life 4.3 seconds\n  because \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(prog.rules[0].then, Effect::DampenHalfLife(4300));
+        let err = parse(
+            "rule d:\n  when a high\n  then dampen with half-life 0 seconds\n  because \"x\"\n",
+        )
+        .unwrap_err();
+        assert!(err.msg.contains("above 0"), "{}", err.msg);
+        let err =
+            parse("rule d:\n  when a high\n  then dampen with 0.5\n  because \"x\"\n").unwrap_err();
+        assert!(err.msg.contains("half-life"), "{}", err.msg);
     }
 
     #[test]
