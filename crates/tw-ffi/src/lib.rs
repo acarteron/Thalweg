@@ -17,7 +17,9 @@
 //! their maintenance attributes, and keeps the declaration so the pack can use entity selectors
 //! (`drone(any) state is engaged`). Either way the host pushes every slot, every tick, in slot
 //! order; [`tw_config_slot_index`] and [`tw_config_value_code`] resolve names and categorical codes
-//! once at load.
+//! once at load. A `.domain` may also carry host metadata the core never interprets (`with` on a
+//! marker, `host` lines); [`tw_config_slot_meta`] and [`tw_config_host_meta`] and their `_count`
+//! and `_item` siblings read it back, so the host needs no parser of its own.
 //!
 //! # The three rules of the boundary
 //!
@@ -48,7 +50,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tw_core::Engine;
 
 use domain::{Config, DriftSpec, MarkerDomain, MarkerSpec, Sample, Smoothing, Verdict};
-use tw_core::dsl::parse_domain;
+use tw_core::dsl::{MetaValue, parse_domain};
 
 /// A domain under construction. Built up call by call, consumed by [`tw_engine_create`].
 pub struct TwConfig {
@@ -152,7 +154,9 @@ pub extern "C" fn tw_config_new() -> *mut TwConfig {
 /// [`tw_engine_ingest`] expects its values in, and slot `i` is marker index `i` everywhere else
 /// ([`tw_engine_marker`]). Maintenance comes from the text: `smoothed by` makes a smoothed marker
 /// with that alpha, otherwise it is raw; `weight` is its share of the base score (0 by default);
-/// `drift` points the drift detector at that slot, restarting on signal (the core's default). A
+/// `drift` points the drift detector at that slot, restarting on signal (the core's default)
+/// unless it says `no restart`. Host metadata (`with`, `host`) is kept, never interpreted, and
+/// read back with [`tw_config_slot_meta`] and [`tw_config_host_meta`]. A
 /// categorical marker (`is one of [...]`) is raw with weight 0, and carries a code. The window and
 /// the score smoothing come from `window <ticks>` and `score smoothed by <alpha>` when the text
 /// declares them, and keep their defaults (64 ticks, 0.25) otherwise; [`tw_config_set_window`] and
@@ -252,6 +256,178 @@ pub unsafe extern "C" fn tw_config_value_code(
             .unwrap_or(-1)
     }))
     .unwrap_or(-1)
+}
+
+// --- metadonnees de l'hote ---------------------------------------------------------------------
+//
+// Host metadata (`with <key> <value>, ...` on a marker, `host <key> <value>` at top level) is
+// stored verbatim by the parser and never interpreted by the core. Two reading modes, so a C++
+// host needs no parser of its own: the whole value as one string (a scalar, the common case, in
+// one call), or a list item by item (count, then index) with no splitting at all.
+
+/// The metadata value of `key` on slot `slot`, or at domain level when `slot` is `None`, if any.
+///
+/// # Safety
+/// `cfg` must be null or a valid config handle; `key` null or a valid NUL-terminated C string.
+unsafe fn meta_of<'a>(
+    cfg: *const TwConfig,
+    slot: Option<i32>,
+    key: *const c_char,
+) -> Option<&'a MetaValue> {
+    if cfg.is_null() || key.is_null() {
+        return None;
+    }
+    let key = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
+    let spec = unsafe { &*cfg }.inner.domain.as_ref()?;
+    match slot {
+        None => spec.host_meta(key),
+        Some(s) => spec.slot_meta(usize::try_from(s).ok()?, key),
+    }
+}
+
+/// Copies a metadata value (`index` `None`) or one of its items into `buf`. Returns the length of
+/// the WHOLE text, excluding the NUL, even when it was truncated (like `snprintf`), or -1 when the
+/// value or the item is absent. `buf` is the empty string on every path that writes nothing.
+///
+/// # Safety
+/// As [`meta_of`], and `buf` null or writable for `cap` bytes.
+unsafe fn meta_text(
+    cfg: *const TwConfig,
+    slot: Option<i32>,
+    key: *const c_char,
+    index: Option<i32>,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    unsafe { clear_cstr(buf, cap) };
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(value) = (unsafe { meta_of(cfg, slot, key) }) else {
+            return -1;
+        };
+        let text = match index {
+            None => value.to_string(),
+            Some(i) => match usize::try_from(i).ok().and_then(|i| value.items().get(i)) {
+                Some(item) => item.to_string(),
+                None => return -1,
+            },
+        };
+        unsafe { write_cstr(&text, buf, cap) };
+        i32::try_from(text.len()).unwrap_or(i32::MAX)
+    }))
+    .unwrap_or(-1)
+}
+
+/// The number of items of a metadata value (1 for a word or a number), -1 when absent.
+///
+/// # Safety
+/// As [`meta_of`].
+unsafe fn meta_count(cfg: *const TwConfig, slot: Option<i32>, key: *const c_char) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { meta_of(cfg, slot, key) }
+            .map_or(-1, |v| i32::try_from(v.items().len()).unwrap_or(i32::MAX))
+    }))
+    .unwrap_or(-1)
+}
+
+/// Copies the host metadata value of `key` on slot `slot` (its marker's `with` clause; an entity
+/// slot exposes its kind marker's) into `buf`, NUL-terminated. A word as written, a number in its
+/// shortest decimal form (`0.10` reads `0.1`), a list as its items joined by `,` with no space
+/// (`kills,damage_dealt`; empty for `[]`).
+///
+/// Returns the length of the whole value excluding the NUL, EVEN WHEN `cap` was too small (like
+/// `snprintf`: a result `>= cap` means truncated, retry with `result + 1` bytes), or -1 when the
+/// key is absent, the slot unknown, the config has no domain, or `cfg` or `key` is null. `buf`
+/// may be null with `cap` 0 to measure. Whenever `buf` is non-null and `cap > 0` it is left
+/// NUL-terminated, the empty string on -1.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `key` null or a valid NUL-terminated C string;
+/// `buf` null or writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_slot_meta(
+    cfg: *const TwConfig,
+    slot: i32,
+    key: *const c_char,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    unsafe { meta_text(cfg, Some(slot), key, None, buf, cap) }
+}
+
+/// The number of items of the metadata value of `key` on slot `slot`: a list's length (0 for
+/// `[]`), 1 for a word or a number. -1 as [`tw_config_slot_meta`].
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `key` null or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_slot_meta_count(
+    cfg: *const TwConfig,
+    slot: i32,
+    key: *const c_char,
+) -> i32 {
+    unsafe { meta_count(cfg, Some(slot), key) }
+}
+
+/// Copies item `index` (from 0) of the metadata value of `key` on slot `slot` into `buf`: a list's
+/// element, or the value itself at index 0 for a word or a number. Same return and buffer contract
+/// as [`tw_config_slot_meta`]; -1 also when `index` is out of range.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `key` null or a valid NUL-terminated C string;
+/// `buf` null or writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_slot_meta_item(
+    cfg: *const TwConfig,
+    slot: i32,
+    key: *const c_char,
+    index: i32,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    unsafe { meta_text(cfg, Some(slot), key, Some(index), buf, cap) }
+}
+
+/// [`tw_config_slot_meta`] for the domain-level host metadata (`host <key> <value>`).
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `key` null or a valid NUL-terminated C string;
+/// `buf` null or writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_host_meta(
+    cfg: *const TwConfig,
+    key: *const c_char,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    unsafe { meta_text(cfg, None, key, None, buf, cap) }
+}
+
+/// [`tw_config_slot_meta_count`] for the domain-level host metadata.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `key` null or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_host_meta_count(
+    cfg: *const TwConfig,
+    key: *const c_char,
+) -> i32 {
+    unsafe { meta_count(cfg, None, key) }
+}
+
+/// [`tw_config_slot_meta_item`] for the domain-level host metadata.
+///
+/// # Safety
+/// `cfg` must be a valid config handle or null; `key` null or a valid NUL-terminated C string;
+/// `buf` null or writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_config_host_meta_item(
+    cfg: *const TwConfig,
+    key: *const c_char,
+    index: i32,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    unsafe { meta_text(cfg, None, key, Some(index), buf, cap) }
 }
 
 /// Frees a config. Null is accepted, like `free`.
@@ -1906,6 +2082,280 @@ rule wing_lost:
                 message.contains("needs a domain"),
                 "le message du coeur: {message}"
             );
+            tw_config_free(cfg);
+        }
+    }
+
+    // --- metadonnees de l'hote ---------------------------------------------------------------------
+
+    /// Slots: 0 kill-rate, 1 assault, 2 p1.hull, 3 p2.hull.
+    const HOSTED: &CStr = c"host cached-flags [scramble, converge, feint]
+host cached-directives []
+host retry 2
+
+marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
+                 window 4, full hits_per_second_full
+marker assault smoothed by 0.5, drift 0.02 1.0 no restart with from [kills, damage_dealt], as impulse
+
+kind pilot:
+  marker hull with from [hull_min], as raw
+entity p1 is pilot
+entity p2 is pilot
+";
+
+    unsafe fn hosted_config() -> *mut TwConfig {
+        unsafe {
+            let mut err = [0 as c_char; 256];
+            let cfg = tw_config_from_domain(HOSTED.as_ptr(), err.as_mut_ptr(), err.len());
+            assert!(
+                !cfg.is_null(),
+                "{}",
+                CStr::from_ptr(err.as_ptr()).to_str().unwrap()
+            );
+            cfg
+        }
+    }
+
+    /// The whole value as text, `None` for -1; checks the return is the text's length.
+    unsafe fn slot_meta(cfg: *const TwConfig, slot: i32, key: &CStr) -> Option<String> {
+        unsafe {
+            let mut buf = [0x7f as c_char; 128];
+            let n = tw_config_slot_meta(cfg, slot, key.as_ptr(), buf.as_mut_ptr(), buf.len());
+            let text = CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string();
+            if n < 0 {
+                assert_eq!(text, "", "absent: chaine vide");
+                return None;
+            }
+            assert_eq!(n as usize, text.len());
+            Some(text)
+        }
+    }
+
+    unsafe fn slot_item(cfg: *const TwConfig, slot: i32, key: &CStr, index: i32) -> Option<String> {
+        unsafe {
+            let mut buf = [0x7f as c_char; 128];
+            let n = tw_config_slot_meta_item(
+                cfg,
+                slot,
+                key.as_ptr(),
+                index,
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+            let text = CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string();
+            (n >= 0).then(|| {
+                assert_eq!(n as usize, text.len());
+                text
+            })
+        }
+    }
+
+    unsafe fn host_item(cfg: *const TwConfig, key: &CStr, index: i32) -> Option<String> {
+        unsafe {
+            let mut buf = [0x7f as c_char; 128];
+            let n = tw_config_host_meta_item(cfg, key.as_ptr(), index, buf.as_mut_ptr(), buf.len());
+            let text = CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string();
+            (n >= 0).then_some(text)
+        }
+    }
+
+    /// A slot's metadata reads as one string or item by item; an entity slot exposes its kind
+    /// marker's; the domain-level lines read the same way.
+    #[test]
+    fn host_metadata_reads_through_the_abi() {
+        unsafe {
+            let cfg = hosted_config();
+            let kill = tw_config_slot_index(cfg, c"kill-rate".as_ptr());
+            assert_eq!(
+                slot_meta(cfg, kill, c"from").as_deref(),
+                Some("damage_dealt_per_pilot")
+            );
+            assert_eq!(slot_meta(cfg, kill, c"as").as_deref(), Some("rate"));
+            assert_eq!(slot_meta(cfg, kill, c"window").as_deref(), Some("4"));
+            assert_eq!(
+                slot_meta(cfg, kill, c"full").as_deref(),
+                Some("hits_per_second_full")
+            );
+            assert_eq!(slot_meta(cfg, kill, c"smooth"), None);
+            assert_eq!(tw_config_slot_meta_count(cfg, kill, c"as".as_ptr()), 1);
+            assert_eq!(slot_item(cfg, kill, c"as", 0).as_deref(), Some("rate"));
+            assert_eq!(slot_item(cfg, kill, c"as", 1), None);
+
+            let assault = tw_config_slot_index(cfg, c"assault".as_ptr());
+            assert_eq!(
+                slot_meta(cfg, assault, c"from").as_deref(),
+                Some("kills,damage_dealt")
+            );
+            assert_eq!(tw_config_slot_meta_count(cfg, assault, c"from".as_ptr()), 2);
+            assert_eq!(
+                slot_item(cfg, assault, c"from", 0).as_deref(),
+                Some("kills")
+            );
+            assert_eq!(
+                slot_item(cfg, assault, c"from", 1).as_deref(),
+                Some("damage_dealt")
+            );
+            assert_eq!(slot_item(cfg, assault, c"from", 2), None);
+            assert_eq!(slot_item(cfg, assault, c"from", -1), None);
+            // `no restart` reaches the detector; the metadata does not.
+            let drift = (*cfg).inner.drift.expect("la derive est declaree");
+            assert_eq!(drift.marker, assault as usize);
+            assert!(!drift.restart_on_signal);
+
+            for name in [c"p1.hull", c"p2.hull"] {
+                let hull = tw_config_slot_index(cfg, name.as_ptr());
+                assert_eq!(slot_meta(cfg, hull, c"from").as_deref(), Some("hull_min"));
+                assert_eq!(tw_config_slot_meta_count(cfg, hull, c"from".as_ptr()), 1);
+                assert_eq!(slot_meta(cfg, hull, c"as").as_deref(), Some("raw"));
+            }
+
+            assert_eq!(tw_config_host_meta_count(cfg, c"cached-flags".as_ptr()), 3);
+            let flags: Vec<String> = (0..3)
+                .map(|i| host_item(cfg, c"cached-flags", i).unwrap())
+                .collect();
+            assert_eq!(flags, ["scramble", "converge", "feint"]);
+            assert_eq!(host_item(cfg, c"cached-flags", 3), None);
+            assert_eq!(
+                tw_config_host_meta_count(cfg, c"cached-directives".as_ptr()),
+                0
+            );
+            assert_eq!(host_item(cfg, c"cached-directives", 0), None);
+            let mut buf = [0x7f as c_char; 32];
+            assert_eq!(
+                tw_config_host_meta(cfg, c"cached-directives".as_ptr(), buf.as_mut_ptr(), 32),
+                0,
+                "une liste vide est presente, de longueur 0"
+            );
+            assert_eq!(buf[0], 0);
+            assert_eq!(
+                tw_config_host_meta(cfg, c"retry".as_ptr(), buf.as_mut_ptr(), 32),
+                1
+            );
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), "2");
+            assert_eq!(tw_config_host_meta_count(cfg, c"absent".as_ptr()), -1);
+
+            // The engine compiles and runs as without metadata.
+            let rules =
+                c"rule r:\n  when kill-rate high\n  then flag on scramble\n  because \"x\"\n";
+            let engine = tw_engine_create(cfg, rules.as_ptr(), std::ptr::null_mut(), 0);
+            assert!(!engine.is_null());
+            tw_engine_destroy(engine);
+            tw_config_free(cfg);
+        }
+    }
+
+    /// NULL, unknown slots, a config without a domain and a short buffer: -1 or a truncated,
+    /// terminated copy whose return still gives the full length.
+    #[test]
+    fn host_metadata_absorbs_bad_calls_and_truncates() {
+        unsafe {
+            let cfg = hosted_config();
+            let mut buf = [0x7f as c_char; 8];
+            let cap = buf.len();
+            let null = std::ptr::null::<TwConfig>();
+
+            assert_eq!(
+                tw_config_slot_meta(null, 0, c"as".as_ptr(), buf.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(buf[0], 0, "config NULL: chaine vide");
+            buf[0] = 0x7f;
+            assert_eq!(
+                tw_config_slot_meta(cfg, 0, std::ptr::null(), buf.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(buf[0], 0, "cle NULL: chaine vide");
+            assert_eq!(
+                tw_config_slot_meta(cfg, -1, c"as".as_ptr(), buf.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(
+                tw_config_slot_meta(cfg, 4, c"as".as_ptr(), buf.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(tw_config_slot_meta_count(null, 0, c"as".as_ptr()), -1);
+            assert_eq!(tw_config_slot_meta_count(cfg, 0, std::ptr::null()), -1);
+            assert_eq!(tw_config_slot_meta_count(cfg, 9, c"as".as_ptr()), -1);
+            assert_eq!(
+                tw_config_slot_meta_item(null, 0, c"as".as_ptr(), 0, buf.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(
+                tw_config_host_meta(null, c"retry".as_ptr(), buf.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(
+                tw_config_host_meta(cfg, std::ptr::null(), buf.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(tw_config_host_meta_count(null, c"retry".as_ptr()), -1);
+            assert_eq!(
+                tw_config_host_meta_item(cfg, std::ptr::null(), 0, buf.as_mut_ptr(), cap),
+                -1
+            );
+            let bad_utf8 = [0xffu8, 0];
+            assert_eq!(
+                tw_config_host_meta_count(cfg, bad_utf8.as_ptr() as *const c_char),
+                -1
+            );
+
+            // Truncated like snprintf: the return is the full length, the buffer terminated.
+            let mut tiny = [0x7f as c_char; 8];
+            let n = tw_config_slot_meta(cfg, 0, c"from".as_ptr(), tiny.as_mut_ptr(), tiny.len());
+            assert_eq!(n as usize, "damage_dealt_per_pilot".len());
+            assert_eq!(CStr::from_ptr(tiny.as_ptr()).to_str().unwrap(), "damage_");
+            // Measure with no buffer, then read.
+            let n = tw_config_host_meta(cfg, c"cached-flags".as_ptr(), std::ptr::null_mut(), 0);
+            assert_eq!(n as usize, "scramble,converge,feint".len());
+            let mut zero = [0x7f as c_char; 1];
+            assert_eq!(
+                tw_config_host_meta(cfg, c"cached-flags".as_ptr(), zero.as_mut_ptr(), 0),
+                n
+            );
+            assert_eq!(zero[0], 0x7f, "capacite 0: rien n'est ecrit");
+            tw_config_free(cfg);
+
+            // A hand-built config has no domain, so no metadata.
+            let hand = tw_config_new();
+            tw_config_add_marker(hand, c"rate".as_ptr());
+            assert_eq!(tw_config_slot_meta_count(hand, 0, c"as".as_ptr()), -1);
+            assert_eq!(tw_config_host_meta_count(hand, c"retry".as_ptr()), -1);
+            tw_config_free(hand);
+        }
+    }
+
+    /// Metadata lives on the config: an engine poisoned by a panic leaves it readable.
+    #[test]
+    fn host_metadata_survives_a_poisoned_engine() {
+        unsafe {
+            let cfg = hosted_config();
+            let rules =
+                c"rule r:\n  when kill-rate high\n  then flag on scramble\n  because \"x\"\n";
+            let engine = tw_engine_create(cfg, rules.as_ptr(), std::ptr::null_mut(), 0);
+            let values = [0.5, 1.0, 0.2, 0.3];
+            PANIC_AFTER_INGEST.with(|p| p.set(true));
+            assert!(!tw_engine_ingest(
+                engine,
+                c"s".as_ptr(),
+                0,
+                values.as_ptr(),
+                4,
+                std::ptr::null_mut()
+            ));
+            assert!(!tw_engine_ingest(
+                engine,
+                c"s".as_ptr(),
+                1,
+                values.as_ptr(),
+                4,
+                std::ptr::null_mut()
+            ));
+            assert_eq!(slot_meta(cfg, 0, c"as").as_deref(), Some("rate"));
+            assert_eq!(
+                host_item(cfg, c"cached-flags", 0).as_deref(),
+                Some("scramble")
+            );
+            tw_engine_destroy(engine);
             tw_config_free(cfg);
         }
     }

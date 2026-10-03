@@ -125,7 +125,9 @@ impl Config {
     /// marker with `smoothed by` is smoothed with that alpha, raw otherwise, and carries its
     /// `weight` (0 by default); a categorical marker is raw with weight 0, since its value is a
     /// code, not a magnitude. The slot declaring `drift` (the parser allows at most one) feeds the
-    /// drift detector, with the core's default policy (restart on signal). The domain-level
+    /// drift detector, restarting on signal unless the text says `no restart` (`restart`, or
+    /// nothing, keeps the core's default). Host metadata (`with`, `host`) stays in the spec and
+    /// changes nothing here: the core never reads it. The domain-level
     /// settings `window <ticks>` and `score smoothed by <alpha>` set [`Config::window_cap`] and
     /// [`Config::score_alpha`]; a text that does not declare them keeps the defaults (64 ticks,
     /// 0.25). The parser has already checked them, with the bounds the C setters apply, and the
@@ -145,7 +147,7 @@ impl Config {
                             marker: i,
                             delta: d.delta,
                             lambda: d.lambda,
-                            restart_on_signal: true,
+                            restart_on_signal: d.restart.unwrap_or(true),
                         });
                     }
                     match n.alpha {
@@ -787,6 +789,55 @@ rule spree:
                 .expect("le domaine doit se lire");
         let cfg = Config::from_domain(spec);
         assert_eq!((cfg.window_cap, cfg.score_alpha), (12, 0.6));
+    }
+
+    /// `drift ... restart` and `drift ... no restart` set the detector's policy; without either,
+    /// the core's default (restart) applies.
+    #[test]
+    fn a_domain_config_takes_its_drift_restart_policy() {
+        let policy = |clause: &str| {
+            let spec = tw_core::dsl::parse_domain(&format!("marker load drift 0.02 1.0{clause}\n"))
+                .expect("le domaine doit se lire");
+            Config::from_domain(spec)
+                .drift
+                .expect("la derive est declaree")
+                .restart_on_signal
+        };
+        assert!(policy(""), "le defaut du coeur");
+        assert!(policy(" restart"));
+        assert!(!policy(" no restart"));
+    }
+
+    /// Host metadata is inert: the same domain with and without `with` clauses and `host` lines
+    /// gives the same config and the same verdicts, tick for tick.
+    #[test]
+    fn host_metadata_changes_nothing_in_the_engine() {
+        let plain = "marker rate smoothed by 0.3 weight 1, drift 0.01 0.15\nmarker spike\n";
+        let annotated = "\
+host cached-flags [alarm, calm]
+marker rate smoothed by 0.3 weight 1, drift 0.01 0.15 with from [hits], as rate, window 4
+marker spike with as impulse
+host retry 2
+";
+        let run = |text: &str| {
+            let spec = tw_core::dsl::parse_domain(text).expect("le domaine doit se lire");
+            let domain =
+                MarkerDomain::new(Config::from_domain(spec), RULES).expect("le pack doit compiler");
+            let mut engine = Engine::new(domain);
+            (0..20)
+                .map(|ts| {
+                    let v = engine
+                        .ingest(Sample {
+                            subject: "s".into(),
+                            ts,
+                            raw: vec![if ts < 10 { 0.1 } else { 0.9 }, (ts % 3) as f64],
+                        })
+                        .expect("chaque tick rend un verdict");
+                    (v.score.to_bits(), v.drift, v.why)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(plain), run(annotated));
     }
 
     /// A config built from a `.domain` whose markers were edited in Rust so they no longer mirror

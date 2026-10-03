@@ -27,7 +27,13 @@ kind drone:
   # A NUMERIC marker, smoothed by the core: the host pushes the raw damage taken (0 intact, 1
   # wrecked) and the rules see an exponential moving average with alpha 0.3. Without `smoothed by`
   # a marker is raw (used as pushed). Without `weight` it only feeds the rules (weight 0).
-  marker damage smoothed by 0.3
+  #
+  # `with <key> <value>, ...` is HOST METADATA, always the last clause: data for YOUR code, stored
+  # as written and never read by Thalweg (it changes no slot and no score). Keys are names; a value
+  # is a word, a number or a [list]. Here the host notes which of its facts it derives the value
+  # from. Every entity of the kind exposes it (d1.damage, d2.damage, ...); read it back with
+  # DomainSpec::slot_meta, or tw_config_slot_meta from C.
+  marker damage smoothed by 0.3 with from [hull_lost], as raw
 
 # --- entities: the static table --------------------------------------------------------------
 #
@@ -43,9 +49,13 @@ entity d3 is drone
 #
 # `weight` is the marker's share of the base score (the weights here sum to 1, so a subject with
 # both markers at 1 has a base of 100). `drift <delta> <lambda>` points the Page-Hinkley detector
-# at this marker (at most one slot per domain): rules read it as `drift rising`. Commas between
-# clauses are optional.
-marker kill-rate smoothed by 0.25 weight 0.6, drift 0.02 0.3
+# at this marker (at most one slot per domain): rules read it as `drift rising`. After the two
+# numbers, `restart` (the default, written here to be explicit) re-bases the detector on the
+# regime it just found, so one break is one signal; `no restart` keeps the whole history as the
+# reference. Commas between clauses are optional. A `with` clause may continue on the next line,
+# indented to the right of `marker`.
+marker kill-rate smoothed by 0.25 weight 0.6, drift 0.02 0.3 restart
+  with from [kills, damage_dealt], as rate, window 4, full kills_per_second_full
 marker under-fire smoothed by 0.4 weight 0.4
 
 # --- domain-level settings (optional, each at most once) ---------------------------------------
@@ -56,6 +66,13 @@ marker under-fire smoothed by 0.4 weight 0.4
 window 32
 # `score smoothed by <alpha>`: how fast the fused score may move, in (0, 1]. Default 0.25.
 score smoothed by 0.5
+
+# --- domain-level host metadata (optional) -----------------------------------------------------
+#
+# `host <key> <value>`: one entry per line, keys unique. Like `with`, it is stored as written and
+# never read by Thalweg: here, the flags the host caches every tick. Read it back with
+# DomainSpec::host_meta, or tw_config_host_meta from C.
+host cached-flags [scout-contact, regroup, wiped]
 
 # --- the slot table: the contract with the host ------------------------------------------------
 #

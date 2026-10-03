@@ -90,6 +90,30 @@ static const char *SQUAD_RULES =
 	"  then flag on wing_lost\n"
 	"  because \"un hellblade est perdu\"\n";
 
+/*
+ * A domain annotated for its host: `with` clauses carry the host's own derivations, `host` lines
+ * its file-level lists, and `no restart` the drift policy. Slots: 0 kill-rate, 1 assault, 2 p1.hull,
+ * 3 p2.hull.
+ */
+static const char *HOSTED_DOMAIN =
+	"host cached-flags [scramble, converge, feint]\n"
+	"host cached-directives []\n"
+	"\n"
+	"marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,\n"
+	"                 window 4, full hits_per_second_full\n"
+	"marker assault smoothed by 0.5, drift 0.02 1.0 no restart with from [kills, damage_dealt], as impulse\n"
+	"\n"
+	"kind pilot:\n"
+	"  marker hull with from [hull_min], as raw\n"
+	"entity p1 is pilot\n"
+	"entity p2 is pilot\n";
+
+static const char *HOSTED_RULES =
+	"rule pressing:\n"
+	"  when kill-rate high and pilot(any) hull above 0.5\n"
+	"  then flag on scramble\n"
+	"  because \"le joueur presse l'essaim\"\n";
+
 int main(void)
 {
 	printf("Thalweg ABI C, version %s\n", tw_version());
@@ -345,6 +369,72 @@ int main(void)
 	check(tw_config_from_domain("kind", tiny_err, sizeof tiny_err) == NULL &&
 		      tiny_err[sizeof tiny_err - 1] == '\0',
 	      "petit tampon: tronque et termine");
+
+	/*
+	 * 14. Les METADONNEES DE L'HOTE: ses derivations (`from`, `as`, `window`, `full`) et ses listes
+	 * (`cached-flags`) vivent dans le .domain, a cote des marqueurs qu'elles alimentent. Le coeur
+	 * les garde telles quelles et ne les lit jamais; l'hote les relit ici, sans parseur a lui.
+	 */
+	printf("\n[14] metadonnees de l'hote\n");
+	TwConfig *hosted = tw_config_from_domain(HOSTED_DOMAIN, err, sizeof err);
+	check(hosted != NULL, "le domaine annote se lit");
+	int32_t kill_rate = tw_config_slot_index(hosted, "kill-rate");
+	char meta[64];
+	int32_t len = tw_config_slot_meta(hosted, kill_rate, "as", meta, sizeof meta);
+	check(len == 4 && strcmp(meta, "rate") == 0, "`as` se lit d'un appel");
+	tw_config_slot_meta(hosted, kill_rate, "window", meta, sizeof meta);
+	check(strcmp(meta, "4") == 0, "un nombre se lit sous sa forme courte");
+	tw_config_slot_meta(hosted, kill_rate, "full", meta, sizeof meta);
+	check(strcmp(meta, "hits_per_second_full") == 0, "`full` aussi");
+	printf("      kill-rate: as=rate window=4 full=%s\n", meta);
+	check(tw_config_slot_meta(hosted, kill_rate, "smooth", meta, sizeof meta) == -1 && meta[0] == '\0',
+	      "une cle absente: -1 et une chaine vide");
+
+	int32_t assault = tw_config_slot_index(hosted, "assault");
+	int32_t sources = tw_config_slot_meta_count(hosted, assault, "from");
+	check(sources == 2, "une liste se compte");
+	printf("      assault.from:");
+	for (int32_t i = 0; i < sources; i++) {
+		tw_config_slot_meta_item(hosted, assault, "from", i, meta, sizeof meta);
+		printf(" %s", meta);
+	}
+	printf("\n");
+	tw_config_slot_meta_item(hosted, assault, "from", 1, meta, sizeof meta);
+	check(strcmp(meta, "damage_dealt") == 0, "et se lit element par element, sans decoupage");
+	check(tw_config_slot_meta_item(hosted, assault, "from", 2, meta, sizeof meta) == -1,
+	      "un indice hors liste: -1");
+	tw_config_slot_meta(hosted, assault, "from", meta, sizeof meta);
+	check(strcmp(meta, "kills,damage_dealt") == 0, "ou d'un bloc, separee par des virgules");
+
+	int32_t p2_hull = tw_config_slot_index(hosted, "p2.hull");
+	tw_config_slot_meta(hosted, p2_hull, "as", meta, sizeof meta);
+	check(strcmp(meta, "raw") == 0, "une entite expose les metadonnees du marqueur de son type");
+
+	int32_t cached = tw_config_host_meta_count(hosted, "cached-flags");
+	check(cached == 3, "les listes de niveau domaine se comptent aussi");
+	printf("      cached-flags:");
+	for (int32_t i = 0; i < cached; i++) {
+		tw_config_host_meta_item(hosted, "cached-flags", i, meta, sizeof meta);
+		printf(" %s", meta);
+	}
+	printf("\n");
+	check(strcmp(meta, "feint") == 0, "le dernier flag est `feint`");
+	check(tw_config_host_meta_count(hosted, "cached-directives") == 0, "une liste vide compte 0");
+
+	char cut_meta[8];
+	memset(cut_meta, 'x', sizeof cut_meta);
+	int32_t whole = tw_config_slot_meta(hosted, kill_rate, "from", cut_meta, sizeof cut_meta);
+	check(whole == (int32_t)strlen("damage_dealt_per_pilot") && cut_meta[sizeof cut_meta - 1] == '\0',
+	      "petit tampon: tronque, termine, et le retour donne la longueur entiere");
+	check(tw_config_host_meta(hosted, "cached-flags", NULL, 0) == (int32_t)strlen("scramble,converge,feint"),
+	      "tampon NULL: on mesure");
+	check(tw_config_slot_meta(NULL, 0, "as", meta, sizeof meta) == -1, "config NULL: -1");
+	check(tw_config_host_meta_count(hosted, NULL) == -1, "cle NULL: -1");
+
+	TwEngine *hosted_engine = tw_engine_create(hosted, HOSTED_RULES, err, sizeof err);
+	check(hosted_engine != NULL, "les metadonnees ne genent pas la compilation");
+	tw_engine_destroy(hosted_engine);
+	tw_config_free(hosted);
 
 	printf("\n%s (%d echec%s)\n", failures ? "ECHEC" : "TOUT PASSE", failures,
 	       failures == 1 ? "" : "s");

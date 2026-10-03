@@ -33,7 +33,8 @@
  *   1. tw_selftest(12) > 0            -- proof of life, no handles, call this first
  *   2. tw_config_new                  -- declare markers, drift, window
  *      or tw_config_from_domain       -- the same from a .domain text, then resolve slot indices
- *                                        and categorical codes by name, once
+ *                                        and categorical codes by name, once, and read the host
+ *                                        metadata (tw_config_slot_meta, tw_config_host_meta)
  *   3. tw_engine_create               -- compile the .rules pack against those markers
  *   4. tw_engine_ingest per tick      -- push values, get a verdict
  *   5. tw_engine_why / has_flag       -- read the explanation and the decision hooks
@@ -150,7 +151,8 @@ TwConfig *tw_config_new(void);
  *
  * MAINTENANCE comes from the text: `smoothed by A` is a smoothed marker with alpha A, otherwise it
  * is raw; `weight W` is its share of the base score (0 when absent: it feeds rules only); `drift D L`
- * points the drift detector at that slot, restarting on signal. A categorical marker (`is one of`)
+ * points the drift detector at that slot, restarting on signal (`drift D L no restart` keeps the
+ * whole history instead; see tw_config_track_drift). A categorical marker (`is one of`)
  * is raw with weight 0: you push its value's CODE (tw_config_value_code) as a double. The window
  * and the score smoothing come from the text's `window N` (whole ticks, >= 1) and `score smoothed
  * by A` (A in (0, 1]) when it declares them, and keep their defaults (64 ticks, 0.25) otherwise:
@@ -189,6 +191,50 @@ int32_t tw_config_slot_index(const TwConfig *cfg, const char *name);
  * integral code of its set (2.5, -1, 3 above): such a value would match no value at all.
  */
 int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *value);
+
+/*
+ * HOST METADATA (tw-ffi 0.5.0). A .domain text may carry data the core stores VERBATIM and NEVER
+ * interprets: it changes no slot, no compilation, no score. It lets a host keep its own
+ * derivations next to the markers they feed, and read them back here instead of parsing a second
+ * file:
+ *
+ *     host cached-flags [scramble, converge, feint]
+ *     marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
+ *                      window 4, full hits_per_second_full
+ *     marker assault smoothed by 0.5 with from [kills, damage_dealt], as impulse
+ *
+ * A value is a word, a number or a list of them. Two ways to read one, so the host needs no
+ * parser:
+ *   - tw_config_slot_meta / tw_config_host_meta: the WHOLE value as one string. A word as
+ *     written; a number in its shortest decimal form (`0.10` reads "0.1", `4` reads "4"); a list
+ *     as its items joined by "," with no space ("kills,damage_dealt", "" for []). The natural call
+ *     for a scalar (`as`, `window`, `full`).
+ *   - *_count then *_item: a list item by item, no splitting. count is the list's length (0 for
+ *     []) or 1 for a word or a number; item `index` (from 0) is a list element, or the value itself
+ *     at index 0.
+ *
+ * An entity slot exposes the metadata of its KIND marker: every `p1.hull`, `p2.hull` reads the
+ * `with` clause of `marker hull` inside `kind pilot:`.
+ *
+ * RETURNS. The text functions return the length of the whole text, excluding the NUL, EVEN WHEN
+ * `cap` WAS TOO SMALL, like snprintf: a result >= cap means truncated, call again with result + 1
+ * bytes (`buf` NULL with `cap` 0 measures). The count functions return the count. All return -1
+ * when the key is absent, the slot unknown or negative, the index out of range, the config has
+ * no domain (tw_config_new), or `cfg` or `key` is NULL. A non-NULL `buf` with `cap` > 0 is ALWAYS
+ * left NUL-terminated: the empty string on -1. All are READS, like tw_config_slot_index, and the
+ * config stays readable whatever happens to an engine built from it.
+ */
+int32_t tw_config_slot_meta(const TwConfig *cfg, int32_t slot, const char *key, char *buf,
+                            size_t cap);
+int32_t tw_config_slot_meta_count(const TwConfig *cfg, int32_t slot, const char *key);
+int32_t tw_config_slot_meta_item(const TwConfig *cfg, int32_t slot, const char *key, int32_t index,
+                                 char *buf, size_t cap);
+
+/* The same for the domain-level lines `host <key> <value>`. */
+int32_t tw_config_host_meta(const TwConfig *cfg, const char *key, char *buf, size_t cap);
+int32_t tw_config_host_meta_count(const TwConfig *cfg, const char *key);
+int32_t tw_config_host_meta_item(const TwConfig *cfg, const char *key, int32_t index, char *buf,
+                                 size_t cap);
 
 /* Frees a config from tw_config_new or tw_config_from_domain. NULL is accepted, like free(). */
 void tw_config_free(TwConfig *cfg);
