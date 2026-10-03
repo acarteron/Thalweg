@@ -61,7 +61,7 @@ Option 2 is the best ratio, and it composes with option 1.
 
 *Found: 2026-07-27, same integration. Against commit `27fb7a4`.*
 
-## Gambling domain
+## Closed
 
 ### G1 - `first_flag_day` can be a padded day no assessment was emitted for
 
@@ -73,7 +73,7 @@ and the state will say so, while the stream of emitted assessments contains no d
 number. Forty calm days, one day with a loss of 300 on a baseline of 5, then three days of
 absence: day 41 closes under 45 (the EMA is still catching up), the padded day 42 crosses it on
 the strength of the windowed indicators, `first_flag_day` is 42 and no assessment carries 42.
-Pinned by `the_first_flag_day_may_be_a_padded_day_the_stream_did_not_emit` (tw-gambling).
+(Reproduced on the day it was found; the case is now the test named below.)
 
 **Why it is a defect.** `tw_eval` reads the flag from the state (`first_flag_time`, which feeds
 `default_confusion` and the leads) and the scores from the emitted assessments (`series`, which
@@ -94,7 +94,22 @@ studies repo were measured with the current behaviour.
 
 *Found: 2026-10-03, review of the whole tree. Against commit `ad4200d`.*
 
-## Closed
+**FIXED 2026-10-03**, by emitting the padded assessments, without touching the core: the
+`Domain::ingest` contract did not need to change after all. The padded days are no
+longer dropped: `close_missing_days` returns their assessments and the call reports them in the
+new `Assessment::gap_days` of the day they follow (or, after a flush or watermark close, of the
+first padded day). The core contract is unchanged, since what an assessment holds was always
+the domain's business: the problem of days stays in the domain that invented them. `tw_eval`
+gains `Outcome::followed_by`, empty by default (fraud and the marker domain do not implement
+it), and records those points, so its series has every day the state can name. The demo and
+the WASM build flatten them; a reader that ignores the field sees what it saw before.
+
+- The sparse-feed invariant holds and is now checked day for day, gap days included
+  (`a_watermark_close_still_pads_the_days_that_follow` compares both full series).
+- Tests: `a_first_flag_on_an_empty_day_is_a_day_the_output_shows` (the day-42 case, one
+  assessment per calendar day) and `empty_days_after_a_watermark_close_come_back_with_the_next_event`.
+- The figures in the studies repo need re-measuring: the AUC takes each subject's peak, which
+  can now land on an empty day. Rare (one acute day, then absence), so expected to move little.
 
 ### M1 - `window <duration>` cannot satisfy an `over the last` rule of the same duration
 

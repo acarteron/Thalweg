@@ -19,6 +19,9 @@ impl Outcome for Assessment {
     fn exposure(&self) -> f64 {
         self.exposure
     }
+    fn followed_by(&self) -> &[Self] {
+        &self.gap_days
+    }
 }
 
 impl Labeled for GamblingState {

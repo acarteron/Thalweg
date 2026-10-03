@@ -64,9 +64,32 @@ pub struct Assessment {
     /// the drift channel's message already carries the never-an-all-clear baseline; None as
     /// well once the account has self-excluded).
     pub exposure_message: Option<Message>,
+    /// Days without any event, closed in the same call AFTER this one, in day order: the gap
+    /// between this day and the event that closed it. The domain pads such days as zero-activity
+    /// days so every window advances one entry per calendar day; each is scored exactly as an
+    /// explicit empty day would be, and is reported here rather than dropped, so that a day the
+    /// state names (`first_flag_day` can be one) is a day the output shows. Empty on a day that
+    /// is followed directly by activity, and on the padded days themselves. [`Self::days`] and
+    /// [`Self::into_days`] read this day and its gap as one series.
+    pub gap_days: Vec<Assessment>,
 }
 
 impl Assessment {
+    /// This day, then the empty days closed after it in the same call ([`Self::gap_days`]), in day
+    /// order: one assessment per calendar day.
+    pub fn days(&self) -> impl Iterator<Item = &Assessment> {
+        std::iter::once(self).chain(self.gap_days.iter())
+    }
+
+    /// Owned [`Self::days`]: this day, then its gap, each with an empty `gap_days`.
+    pub fn into_days(mut self) -> Vec<Assessment> {
+        let gap = std::mem::take(&mut self.gap_days);
+        let mut out = Vec::with_capacity(1 + gap.len());
+        out.push(self);
+        out.extend(gap);
+        out
+    }
+
     /// Contributions sorted by their weight in the score, for the explanatory display.
     pub fn top_contributions(&self) -> Vec<Contribution> {
         let mut c = self.contributions.clone();

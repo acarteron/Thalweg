@@ -328,33 +328,65 @@ fn a_late_intervention_label_is_recorded_not_dropped() {
 }
 
 #[test]
-fn the_first_flag_day_may_be_a_padded_day_the_stream_did_not_emit() {
+fn a_first_flag_on_an_empty_day_is_a_day_the_output_shows() {
     // Forty calm days, one acute day (a loss of 300 on a baseline of 5), then nothing for three
     // days. The smoothing lags the spike, so day 41 closes under the actionable band while the
-    // windowed indicators keep the padded day 42 high enough to cross it: `first_flag_day` is a
-    // day the stream never emitted an assessment for. The sparse feed must agree with its
-    // densified twin (`sparse_feed_scores_like_its_densified_twin`), so this is the documented
-    // behaviour, not an accident; the open entry in docs/improvements.md says what it costs a
-    // reader of `first_flag_day`.
+    // windowed indicators keep the empty day 42 high enough to cross it: `first_flag_day` is 42,
+    // a day without any event. It must be a day the output shows: day 41 comes back with the
+    // empty days 42 and 43 as its `gap_days`, each scored, and day 42 is actionable there.
     let mut engine = Engine::new(Gambling::new());
-    let mut emitted = Vec::new();
-    let mut feed = |engine: &mut Engine<Gambling>, ev: PlayerEvent| {
-        if let Some(a) = engine.ingest(ev) {
-            emitted.push(a.day);
-        }
-    };
+    let mut days = Vec::new();
     for day in 1..=40 {
-        feed(&mut engine, daily(day, 10.0, 5.0, 2, 0, 1));
+        days.extend(engine.ingest(daily(day, 10.0, 5.0, 2, 0, 1)));
     }
-    feed(&mut engine, daily(41, 450.0, 300.0, 20, 0, 3));
-    feed(&mut engine, daily(44, 10.0, 5.0, 2, 0, 1));
-    if let Some(a) = engine.flush("t") {
-        emitted.push(a.day);
-    }
+    days.extend(engine.ingest(daily(41, 450.0, 300.0, 20, 0, 3)));
+    let closing = engine
+        .ingest(daily(44, 10.0, 5.0, 2, 0, 1))
+        .expect("day 41 closes on day 44");
+    assert_eq!(closing.day, 41);
+    let gap: Vec<i64> = closing.gap_days.iter().map(|a| a.day).collect();
+    assert_eq!(
+        gap,
+        vec![42, 43],
+        "the empty days follow the day they close after"
+    );
+    days.extend(closing.into_days());
+    days.extend(engine.flush("t"));
+
     let st = engine.state("t").unwrap();
     assert_eq!(st.first_flag_day, Some(42));
+    let flagged = days
+        .iter()
+        .find(|a| a.day == 42)
+        .expect("day 42 is in the output");
     assert!(
-        !emitted.contains(&42),
-        "day 42 was padded, no assessment was emitted for it: {emitted:?}"
+        flagged.level >= 2,
+        "and it is the actionable day: {}",
+        flagged.score
     );
+    let all: Vec<i64> = days.iter().map(|a| a.day).collect();
+    assert_eq!(
+        all,
+        (1..=44).collect::<Vec<_>>(),
+        "one assessment per calendar day"
+    );
+}
+
+#[test]
+fn empty_days_after_a_watermark_close_come_back_with_the_next_event() {
+    // Closed by a watermark on day 3, then nothing until day 6: no day with activity closes on
+    // the day-6 event, so the first empty day carries the others.
+    let mut engine = Engine::new(Gambling::new());
+    for day in 1..=3 {
+        engine.ingest(daily(day, 10.0, 5.0, 2, 0, 1));
+    }
+    let closed = engine
+        .advance_to("t", 4 * SECONDS_PER_DAY)
+        .expect("day 3 closes");
+    assert_eq!(closed.day, 3);
+    let gap = engine
+        .ingest(daily(6, 10.0, 5.0, 2, 0, 1))
+        .expect("the empty days 4 and 5 come back");
+    let days: Vec<i64> = gap.days().map(|a| a.day).collect();
+    assert_eq!(days, vec![4, 5]);
 }

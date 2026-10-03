@@ -99,7 +99,7 @@ What a reader can check in this repository, as of 2026-10-03.
   declared in the hand-written header and exercised by the C smoke test), `tw-gambling`,
   `tw-fraud`, `tw-eval`, `tw-connectors` (synthetic sources only), `tw-wasm` and `tw-demo`. Only
   `tw-ffi` carries a version.
-- **Tests.** 383 pass, 0 fail, run on this date, plus the C smoke test; clippy is clean with
+- **Tests.** 384 pass, 0 fail, run on this date, plus the C smoke test; clippy is clean with
   warnings as errors. Golden digests guard the evaluator (60 cases) and the engine path;
   `TW_BLESS=1` rewrites them.
 - **CI.** Format, clippy, tests, docs, the C smoke test against `libtw_ffi.a`, and a wasm32 build.
@@ -124,9 +124,9 @@ What a reader can check in this repository, as of 2026-10-03.
   the NaN paths a Rust caller could reach (a factor product, a NaN rule bonus, an unvalidated
   window span). Both domains' assessments now carry the steps from the contributions to the score
   (`base`, `bonus`, `smoothed`, `factor`), and a late intervention label is kept rather than
-  dropped. One finding is recorded, not fixed: `first_flag_day` can be a padded day
-  ([improvements.md](improvements.md), G1).
-- **Docs brought in step on this date.** [improvements.md](improvements.md) keeps E1 and G1 open;
+  dropped. A first-flag day could be an empty day no output showed (G1): the empty days the
+  gambling domain pads are now reported with the day they follow, with no change to the core.
+- **Docs brought in step on this date.** [improvements.md](improvements.md) keeps only E1 open;
   the README states the licence and the game hosts; the glossary defines the core's terms and
   links only to files that exist; `examples/domains/watch.domain` declares the five vessels its
   host now runs (its per-tick constants are kept on purpose, so the conversion reads against its
