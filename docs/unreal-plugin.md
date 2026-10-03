@@ -81,9 +81,10 @@ Two modules, in the plugin's own project:
 
 ## Prerequisites and risks
 
-- **ABI version.** `tw_config_from_domain` needs ABI 0.4.1; bp-integration vendors 0.3.0. Migrating
-  bp-integration to `.domain` ([analysis.md](analysis.md), stage 2) comes first and is what the
-  plugin is extracted from.
+- **tw-ffi version.** The plugin needs tw-ffi 0.6.0 or later: `tw_config_from_domain` (0.4.0), the
+  host metadata its generator writes (0.5.0) and the durations that free the tick cadence (0.6.0).
+  bp-integration vendors 0.3.0. Migrating bp-integration to `.domain` ([analysis.md](analysis.md),
+  stage 2) comes first and is what the plugin is extracted from.
 - **Library builds.** A distributable plugin needs `tw-ffi` built by CI for each platform, not on a
   workstation ([analysis.md](analysis.md), stage 1).
 - **Licence.** Thalweg is GPL-3.0-or-later. Distributing the plugin (Fab, or linked into a closed
@@ -93,7 +94,7 @@ Two modules, in the plugin's own project:
 
 ## Work items, in order
 
-1. Migrate bp-integration to `.domain` and ABI 0.4.1 (already planned).
+1. Migrate bp-integration to `.domain` and tw-ffi 0.6.0 or later (already planned).
 2. Create the plugin's own project and extract `ThalwegDirector` into it, generic over the game.
 3. The two components and the "Thalweg Pulse" node; the runtime sampler by reflection.
 4. The editor generator and its save-time validation.

@@ -169,8 +169,8 @@ Game-side limits:
   reacts up to a second late at 1 Hz) without retuning. The drift detector (Page-Hinkley) still
   accumulates per tick ([computed-markers.md](computed-markers.md), last section).
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
-  hand-written ABI header, desync is a real risk. The ABI is at 0.4.1 while bp-integration still
-  vendors 0.3.0.
+  hand-written ABI header, desync is a real risk. tw-ffi is at 0.6.0 while bp-integration still
+  vendors 0.3.0 (Thalweg revision 1e38768, 2026-09-24).
 - **Hosts not all migrated.** tw-scaphe runs its patrol domain from a `.domain` file on the
   generic domain (`tw-markers`); tw-space still writes its registry by hand, and bp-integration
   still parses its own RON domain file.
@@ -368,9 +368,9 @@ Gate A: licence decided, bwin baseline and challenger recorded, libraries vendor
 - [x] Static entities and categorical values, declared in a `.domain` file the Thalweg user writes,
   from a template Thalweg ships ([entities.md](entities.md)). Done when a host's pack can say
   `drone(any) state is engaged` and the explanation names the entity that matched. Done in #25 to #29
-  (ABI 0.4.1).
+  (tw-ffi 0.4.1).
 - [ ] Migrate the hosts to `.domain` files: tw-space's hand-written registry, bp-integration's own
-  RON parser (after vendoring ABI 0.4.1). tw-scaphe is done. Done when no host matches marker
+  RON parser (after vendoring tw-ffi 0.6.0 or later). tw-scaphe is done. Done when no host matches marker
   names or parses a domain file itself.
 - [ ] An Unreal plugin in its own project, extracted from bp-integration's `ThalwegDirector`, whose
   editor module generates the `.domain` from the Blueprints (kinds, enum states, attributes) and
