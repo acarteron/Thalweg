@@ -163,11 +163,11 @@ Game-side limits:
   and a product such as `threat = proximity x speed` would also be the game's. A host using the C
   ABI has no way to declare either. Computed markers in the domain are designed
   ([computed-markers.md](computed-markers.md)).
-- **Cadence is partly coupled to tuning.** Smoothing and the window can now be declared on the time
-  axis (`smoothed with half-life 2 seconds`, `window 96 seconds`, tw-ffi 0.6.0), so they no longer
-  depend on the push rate. The bonus of an edge rule and the drift detector still count ticks, so a
-  host that pushes faster to react sooner (tw-scaphe reacts up to a second late at 1 Hz) still
-  retunes those ([computed-markers.md](computed-markers.md), last section).
+- **Drift still counts ticks.** Smoothing, the window and the effect of an edge rule can now be
+  declared on the time axis (`smoothed with half-life 2 seconds`, `window 96 seconds`, `then add
+  20 points for 1 second`, tw-ffi 0.6.0), so a host can push faster to react sooner (tw-scaphe
+  reacts up to a second late at 1 Hz) without retuning. The drift detector (Page-Hinkley) still
+  accumulates per tick ([computed-markers.md](computed-markers.md), last section).
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
   hand-written ABI header, desync is a real risk. The ABI is at 0.4.1 while bp-integration still
   vendors 0.3.0.

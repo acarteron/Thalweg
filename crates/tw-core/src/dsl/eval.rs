@@ -85,6 +85,9 @@ pub struct CompiledRule {
     pub id: String,
     pub when: Trigger<Resolved>,
     pub then: Effect,
+    /// `for <duration>` ([`Rule::hold`]): how long, in timebase units, an event rule keeps firing
+    /// after its event.
+    pub hold: Option<u32>,
     pub because: String,
 }
 
@@ -237,7 +240,7 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
             (
                 Trigger::Level(Condition::Pred(Predicate::Marker { marker, cmp })),
                 Effect::Add(bonus),
-            ) if !matches!(cmp, Comparator::Below(_)) => {
+            ) if !matches!(cmp, Comparator::Below(_)) && r.hold.is_none() => {
                 simple.push(SimpleRule {
                     id: r.id.clone(),
                     marker: *marker,
@@ -250,6 +253,7 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
                 id: r.id.clone(),
                 when: r.when.clone(),
                 then: r.then.clone(),
+                hold: r.hold,
                 because: r.because.clone(),
             }),
         }
@@ -298,7 +302,11 @@ impl CompiledPack {
             }
         }
         for (i, r) in self.compiled.iter().enumerate() {
-            if eval_trigger(&r.when, ctx) {
+            let fires = match (&r.when, r.hold) {
+                (Trigger::Event(e), Some(hold)) => held_since(e, hold, ctx).is_some(),
+                _ => eval_trigger(&r.when, ctx),
+            };
+            if fires {
                 match &r.then {
                     Effect::Add(n) => bonus += n,
                     Effect::Dampen(f) => dampen *= f,
@@ -357,6 +365,26 @@ impl CompiledPack {
             }
             RuleRef::Compiled(i) => {
                 let r = &self.compiled[i];
+                // A held rule is explained as of the tick its event fired: that is where its
+                // branches matched, and the time worth naming.
+                if let (Trigger::Event(e), Some(hold)) = (&r.when, r.hold) {
+                    let w = ctx.window();
+                    if let Some(t) = held_since(e, hold, ctx) {
+                        let past = PrefixCtx { w, t, parent: ctx };
+                        return Explanation {
+                            id: &r.id,
+                            reason: &r.because,
+                            witness: Witness {
+                                detail: format!(
+                                    "{} held {hold}{}",
+                                    explain_trigger(&r.when, &past, self.vocab(&past)),
+                                    self.timebase.suffix()
+                                ),
+                                at_seconds: Some(w[t].seconds),
+                            },
+                        };
+                    }
+                }
                 Explanation {
                     id: &r.id,
                     reason: &r.because,
@@ -368,6 +396,36 @@ impl CompiledPack {
             }
         }
     }
+}
+
+/// The longest `for <duration>` of the pack, in timebase units: a window must cover it (plus the
+/// one tick before an edge) or a held effect is cut short.
+impl CompiledPack {
+    pub fn max_hold(&self) -> Option<u32> {
+        self.compiled.iter().filter_map(|r| r.hold).max()
+    }
+}
+
+/// The tick at which event `e` last fired less than `hold` timebase units before now, scanning the
+/// window back from now: `Some(now)` when it fires now. `None` if it did not fire in that span.
+///
+/// The OLDEST tick of the window is never taken for a past firing: its predecessor has been trimmed
+/// away, so an edge there cannot be told from a state that was already on (`becomes` would read it
+/// as an edge). A window should therefore cover the hold plus one tick.
+fn held_since(e: &EventExpr<Resolved>, hold: u32, ctx: &dyn EvalCtx) -> Option<usize> {
+    let w = ctx.window();
+    let now = w.len().checked_sub(1)?;
+    let now_s = w[now].seconds;
+    let tl = Timeline::new(w, ctx);
+    for t in (0..=now).rev() {
+        if now_s - w[t].seconds >= i64::from(hold) || (t == 0 && t < now) {
+            break;
+        }
+        if tl.event_at(e, t) {
+            return Some(t);
+        }
+    }
+    None
 }
 
 /// Evaluates a rule's trigger: a level condition (fires WHILE it holds) or a Maloya event
@@ -1365,6 +1423,95 @@ mod tests {
             window,
             ..Default::default()
         }
+    }
+
+    /// `a` turns high at 2000 ms and stays high, sampled `hz` times a second for five seconds: the
+    /// timestamps at which `p` adds its points.
+    fn add_ticks(p: &CompiledPack, hz: i64) -> Vec<i64> {
+        let ticks: Vec<Snapshot> = (0..=5 * hz)
+            .map(|i| {
+                let ms = i * 1000 / hz;
+                snap_s(ms, if ms >= 2000 { 0.9 } else { 0.0 }, 0.0, 0.0)
+            })
+            .collect();
+        (0..ticks.len())
+            .filter(|&n| p.evaluate(&win(ticks[..=n].to_vec())).bonus > 0.0)
+            .map(|n| ticks[n].seconds)
+            .collect()
+    }
+
+    const HELD: &str = "timebase milliseconds\n\
+        rule r:\n when becomes a high\n then add 20 points for 1 second\n because \"x\"\n";
+
+    /// `for <duration>` keeps an event rule's effect for a duration, not a tick: once at 1 Hz,
+    /// four times at 4 Hz, so the weight on the score does not depend on the cadence. Without it,
+    /// the edge adds its points on one tick at either rate.
+    #[test]
+    fn a_held_event_rule_fires_for_its_duration_whatever_the_cadence() {
+        let held = pack(HELD);
+        assert!(held.simple.is_empty());
+        assert_eq!(held.max_hold(), Some(1000));
+        assert_eq!(add_ticks(&held, 1), [2000]);
+        assert_eq!(add_ticks(&held, 4), [2000, 2250, 2500, 2750]);
+        let edge = pack(&HELD.replace(" for 1 second", ""));
+        assert_eq!(edge.max_hold(), None);
+        assert_eq!(add_ticks(&edge, 1), [2000]);
+        assert_eq!(add_ticks(&edge, 4), [2000]);
+    }
+
+    /// The oldest tick of a window has lost its predecessor: a state already on there is not an
+    /// edge, so a hold does not reach it. A first tick that is also now still fires, as it does
+    /// without a hold.
+    #[test]
+    fn a_hold_does_not_read_an_edge_at_the_oldest_tick() {
+        let p = pack(HELD);
+        let on = |ms| snap_s(ms, 0.9, 0.0, 0.0);
+        assert_eq!(p.evaluate(&win(vec![on(0), on(250)])).bonus, 0.0);
+        assert_eq!(p.evaluate(&win(vec![on(0)])).bonus, 20.0);
+    }
+
+    /// A held rule is explained as of the tick its event fired: the branch that matched then, at
+    /// that time, and the hold.
+    #[test]
+    fn a_held_rule_names_the_tick_its_event_fired() {
+        let p = pack(HELD);
+        let ctx = win(vec![
+            snap_s(1750, 0.0, 0.0, 0.0),
+            snap_s(2000, 0.9, 0.0, 0.0),
+            snap_s(2250, 0.9, 0.0, 0.0),
+            snap_s(2500, 0.9, 0.0, 0.0),
+        ]);
+        let out = p.evaluate(&ctx);
+        assert_eq!(out.fired.len(), 1);
+        let e = p.explain(&out.fired[0], &ctx);
+        assert_eq!(e.witness.at_seconds, Some(2000));
+        assert!(
+            e.witness.detail.starts_with("becomes a") && e.witness.detail.contains("held 1000"),
+            "{}",
+            e.witness.detail
+        );
+    }
+
+    /// `for` holds an EVENT's effect only, and must last.
+    #[test]
+    fn a_hold_needs_an_event_and_a_duration() {
+        let level =
+            parse("rule r:\n when a high\n then add 2 points for 1 second\n because \"x\"\n");
+        assert!(
+            level
+                .unwrap_err()
+                .to_string()
+                .contains("level rule already fires"),
+        );
+        let zero = parse(
+            "rule r:\n when becomes a high\n then add 2 points for 0 seconds\n because \"x\"\n",
+        );
+        assert!(zero.unwrap_err().to_string().contains("above 0"));
+        // Any effect may be held: a flag stays raised for the duration too.
+        let flag = pack(
+            "rule r:\n when becomes a high\n then flag on alarm for 2 seconds\n because \"x\"\n",
+        );
+        assert_eq!(flag.max_hold(), Some(2));
     }
 
     #[test]

@@ -140,9 +140,8 @@ Where it stands:
 - **Impulses: a host convention.** An impulse should last a duration, not a tick: push it on every
   tick of the second it stands for. With a half-life smoothing behind it, that keeps its weight
   whatever the cadence.
-- **Edge bonuses: next.** `then add 20 points for 1 second` would keep an edge rule's points for a
-  duration. It changes the rules parser and evaluator, so it waits for the `below` comparator PR
-  in the same files.
+- **Edge bonuses: done.** `then add 20 points for 1 second` keeps an edge rule's effect for a
+  duration: one tick at 1 Hz, four at 4 Hz ([rules-dsl.md](rules-dsl.md), "`for <duration>`").
 - **Still per tick:** the drift detector (Page-Hinkley accumulates per tick). A time-aware drift is
   not planned until a host needs both drift and a variable cadence.
 
@@ -165,4 +164,4 @@ Where it stands:
 4. Provenance of computed markers in the rendered explanation.
 5. C ABI (next minor): smoke test with a computed marker; template and `watch.domain` updated
    (`sweep` becomes `sum of ping over 20 seconds`), and tw-scaphe drops its `Sweep`.
-6. ~~Time-based smoothing~~: done (tw-ffi 0.6.0). Edge bonuses over a duration: next.
+6. ~~Time-based smoothing~~ and ~~edge bonuses over a duration~~: done (tw-ffi 0.6.0).

@@ -87,7 +87,8 @@ timebase   = "timebase" ( "seconds" | "milliseconds" ) ;   (* default: seconds *
 group      = "group" ident "=" "[" ident { "," ident } "]"
            | "group" ident "=" selector [ ident ] ;   (* domain only; not "none", no "where";
                                                          marker optional for a one-marker kind *)
-rule       = "rule" ident ":" "when" trigger "then" effect "because" string ;
+rule       = "rule" ident ":" "when" trigger "then" effect [ hold ] "because" string ;
+hold       = "for" number timeunit ;                  (* event rules only; above 0 *)
 channel    = "channel" ident ":" "weights" "{" weight { "," weight } "}"
                                  "actionable" "when" condition ;
 weight     = ident number ;
@@ -445,7 +446,9 @@ pub enum Filter { Test { marker: String, test: Test }, Not(Box<Filter>), All(Vec
 pub enum Pick { Any, All, None, Entity(String), Attribute { name: String, value: String } }
 pub enum Quantifier { Any, All, None }
 pub enum Test { Cmp(Comparator), Is(String) }          // resolved, Is carries the code
-pub struct Rule    { pub id: String, pub when: Trigger, pub then: Effect, pub because: String }
+pub struct Rule    { pub id: String, pub when: Trigger, pub then: Effect,
+                     pub hold: Option<u32>,           // `for <duration>`, timebase units
+                     pub because: String }
 pub struct Channel { pub id: String, pub weights: Vec<(String, f64)>, pub actionable: Condition }
 pub struct Alert   { pub channels: Vec<String>, pub present_separately: bool }
 
@@ -576,6 +579,35 @@ current hard-coded corroboration gate.
 `CompiledPack::evaluate` returns an `Outcome { bonus, dampen, fired, flags, directives }`: the
 capped bonus, the dampen product, the list of fired rules, the flag labels, and the directives. The
 caller composes steps 2-4 from `bonus` and `dampen`.
+
+### `for <duration>`: an edge whose effect lasts
+
+An event rule fires on the instant its event fires, so its effect lasts ONE TICK. That makes its
+weight depend on the push cadence: `becomes vessel(any) state is lost then add 20 points` leaves
+about 10 points on a score smoothed with alpha 0.5 at 1 Hz, and about 3 at 4 Hz with the equivalent
+smoothing. `for <duration>` fixes the effect's length in time instead:
+
+```
+rule loss_alarm:
+  when becomes vessel(any) state is lost
+  then add 20 points for 1 second
+  because "A vessel lost: the patrol knows it is under attack."
+```
+
+- The rule fires on every tick less than the duration after an instant its event fired: at 1 Hz,
+  `for 1 second` is exactly the one tick it was before; at 4 Hz it is four ticks. Any effect can be
+  held (`flag on reinforce for 2 seconds` keeps the flag raised).
+- Event rules only: a level rule already fires for as long as its condition holds, and `for` after
+  its effect is a parse error. The duration is above 0, in the units of the pack's `timebase` (a
+  whole number of them, like every temporal bound).
+- It is evaluated statelessly, like the rest of the language: each tick, the evaluator looks back
+  over the window for the event (`CompiledPack::max_hold` gives the longest hold). The OLDEST tick
+  of the window is never taken as a past firing, since its predecessor is gone and an edge there
+  cannot be told from a state that was already on. A window must therefore cover the hold plus a
+  tick: `tw-markers` refuses a `window <duration>` that does not; a window in ticks cannot be
+  checked without the cadence.
+- The provenance names the tick the event fired at, not now, and the hold: `loss_alarm[or#1(becomes
+  wing-1.state is lost) held 1s @ 42s]` on the ticks after 42 s that the hold covers.
 
 ### `set`: a named number, and what it is not
 

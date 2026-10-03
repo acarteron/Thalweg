@@ -443,6 +443,17 @@ impl MarkerDomain {
             tw_core::dsl::compile_str(rules_src, &registry).map_err(|e| e.to_string())?
         };
         let units_per_second = f64::from(pack.timebase.units_per_second());
+        // A held effect (`then ... for <duration>`) is cut short by a window that does not cover
+        // it. A window counted in ticks cannot be checked without the cadence; a span can.
+        if let (Some(span), Some(hold)) = (config.window_span, pack.max_hold())
+            && span * units_per_second <= f64::from(hold)
+        {
+            return Err(format!(
+                "la fenetre ({span} s) doit couvrir le plus long `for` du pack ({} s) et un tick \
+                 de plus",
+                f64::from(hold) / units_per_second
+            ));
+        }
         Ok(MarkerDomain {
             config,
             pack,
@@ -713,6 +724,25 @@ rule warm:
             );
         }
         assert!(gap(8) < gap(3) / 3.0, "{} then {}", gap(3), gap(8));
+    }
+
+    /// A held effect needs a window that covers it: a span shorter than the longest `for` of the
+    /// pack is refused at load rather than cutting the effect short.
+    #[test]
+    fn a_window_span_must_cover_the_longest_hold() {
+        let held = TIMED_RULES.replace(
+            "rule warm:",
+            "rule spike:\n  when becomes heat above 0.5\n  then add 5 points for 4 seconds\n  \
+             because \"spike\"\nrule warm:",
+        );
+        let load = |rules: &str| {
+            let spec = tw_core::dsl::parse_domain(TIMED_DOMAIN).unwrap();
+            MarkerDomain::new(Config::from_domain(spec), rules)
+        };
+        // TIMED_DOMAIN keeps 3 seconds.
+        let err = load(&held).err().expect("4 s of hold in a 3 s window");
+        assert!(err.contains("plus long `for`"), "{err}");
+        assert!(load(&held.replace("for 4 seconds", "for 2 seconds")).is_ok());
     }
 
     /// A window declared as a duration keeps the ticks younger than it, whatever their number.
