@@ -606,6 +606,11 @@ rule loss_alarm:
 - The rule fires on every tick less than the duration after an instant its event fired: at 1 Hz,
   `for 1 second` is exactly the one tick it was before; at 4 Hz it is four ticks. Any effect can be
   held (`flag on reinforce for 2 seconds` keeps the flag raised).
+- A held flag is raised on EVERY tick of the hold, so a host that acts on each verdict carrying it
+  acts that many times: `flag on reinforce for 2 seconds` at 4 Hz calls reinforcements eight times.
+  Hold a flag only where the host reads it as a level ("the patrol is converging"), not as a
+  trigger ("send a squad"); the reporting host holds its edge bonus (`add 20 points for 1 second`)
+  and leaves its flags unheld.
 - Event rules only: a level rule already fires for as long as its condition holds, and `for` after
   its effect is a parse error. The duration is above 0, in the units of the pack's `timebase` (a
   whole number of them, like every temporal bound).

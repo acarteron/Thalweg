@@ -71,6 +71,14 @@ impl<D: Domain> Engine<D> {
         self.accounts.get(account)
     }
 
+    /// The domain the engine runs. A host keeps needing it after `new` took it: to build the
+    /// events it pushes (a declared domain's slot table says where each value goes) or to read the
+    /// pack's timebase. Without this a host cloned what it needed out of the domain before handing
+    /// it over (reported by tw-scaphe, 2026-10-03).
+    pub fn domain(&self) -> &D {
+        &self.domain
+    }
+
     /// Drops everything the engine remembers about `account`; returns whether there was anything.
     /// The next event under that name starts a fresh series.
     ///
