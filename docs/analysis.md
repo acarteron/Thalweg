@@ -359,10 +359,12 @@ Gate A: licence decided, bwin baseline and challenger recorded, libraries vendor
 - [x] Move the generic marker-driven domain out of `tw-ffi` into its own crate, `tw-markers`, so a
   Rust host no longer depends on the C layer for it (reported by tw-scaphe). `tw-ffi` re-exports it.
 - [ ] Computed markers in the `.domain`: arithmetic between markers of one tick (`threat =
-  proximity * speed`) and windowed sums over a duration (`sweep = sum of ping over 20 seconds`),
-  declared next to smoothing and drift ([computed-markers.md](computed-markers.md)). Aggregation
-  stays out of the rules, as the DSL spec requires. Done when tw-scaphe declares `sweep` and drops
-  its Rust count.
+  proximity * speed`, `ping = pings > 0`) and sums over a duration (`sweep = sum of pings over 20
+  seconds`), declared next to smoothing and drift; the grammar in `tw-lang`, the sum primitive in
+  `tw-core`, the execution in `tw-markers` ([computed-markers.md](computed-markers.md)).
+  Aggregation stays out of the rules, as the DSL spec requires. tw-scaphe is the pilot: done when
+  it pushes raw counters only and drops its Rust `Sweep`; bp-integration follows as a step of its
+  own.
 - [ ] Check the C header's function signatures, not only the `TwVerdict` layout (e.g. cbindgen in
   check mode). Done when a changed parameter list fails CI.
 - [ ] Threshold reachability report on recorded sessions, reusing the scenario format. Done when an
