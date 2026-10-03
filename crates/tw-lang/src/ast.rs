@@ -605,14 +605,8 @@ impl Comparator {
 pub enum Effect {
     /// Add `n` points to the capped rule bonus.
     Add(f64),
-    /// Multiply the post-bonus score by `factor` (a corroboration dampener), on EVERY tick the rule
-    /// fires: its strength per second depends on the push cadence.
+    /// Multiply the post-bonus score by `factor` (a corroboration dampener).
     Dampen(f64),
-    /// `dampen with half-life <duration>`: the same dampener on the time axis. While the rule
-    /// fires, the score halves every `half_life` timebase units whatever the cadence: each tick
-    /// multiplies by `0.5 ^ (dt / half_life)`, `dt` being the time since the previous tick (the
-    /// first tick of a subject, with no previous one, dampens by nothing).
-    DampenHalfLife(u32),
     /// Route the subject to a named channel/label; does not touch the score.
     Flag(String),
     /// Publish a named NUMBER for the host to read; does not touch the score.

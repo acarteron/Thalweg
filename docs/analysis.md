@@ -94,7 +94,7 @@ What a reader can check in this repository, as of 2026-10-03.
 - **Ten crates.** `tw-core` (the substrate and the primitives, no dependency), `tw-lang` (the
   `.domain` and `.rules` languages, about 10,300 lines with their unit tests, apart from the core
   since #43; the core itself is about 1,000),
-  `tw-markers` (the generic domain declared in text), `tw-ffi` (0.9.0, 31 C functions, all
+  `tw-markers` (the generic domain declared in text), `tw-ffi` (0.7.0, 29 C functions, all
   declared in the hand-written header and exercised by the C smoke test), `tw-gambling`,
   `tw-fraud`, `tw-eval`, `tw-connectors` (synthetic sources only), `tw-wasm` and `tw-demo`. Only
   `tw-ffi` carries a version.
