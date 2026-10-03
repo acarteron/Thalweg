@@ -23,13 +23,31 @@ impl WindowSum {
     /// Records `value` at `now` and returns the sum of the values recorded in `(now - span, now]`,
     /// `span` in the axis units of `now`. A non-finite `value` is skipped, like a non-finite sample
     /// anywhere else in the core: it neither enters the sum nor poisons it, and the sum of what
-    /// remains is returned. Updates must come in non-decreasing `now` order (the engine requires
-    /// it per subject).
+    /// remains is returned.
+    ///
+    /// Updates must come in non-decreasing `now` order (the engine requires it per subject). The
+    /// sum does not check: an older `now` is recorded like any other and evicts nothing (no kept
+    /// item is `span` older than it), and it leaves only once every item recorded before it has
+    /// left, so it can outlive its span. A caller that can see a late sample drops it before
+    /// calling, as the shipped domains do.
     ///
     /// The sum is recomputed from the kept items in a fixed order, oldest first, instead of being
     /// nudged by additions and subtractions: a running total drifts in its last bits as items come
-    /// and go, and the same ticks must give the same sum bit for bit, on every target.
+    /// and go, and the same ticks must give the same sum bit for bit, on every target. It starts
+    /// from `+0.0`, so an empty window (or one holding only zeros) is `+0.0` and never the `-0.0`
+    /// that [`Iterator::sum`] starts from: the digests compare bits. Age is measured with
+    /// `saturating_sub`, so stamps at either end of `i64` evict without overflowing.
+    ///
+    /// # Panics
+    ///
+    /// If `span` is not finite and above 0, like [`crate::Ema`] on its alpha and
+    /// [`crate::PageHinkley`] on its parameters: a NaN span compares false and keeps everything
+    /// forever, a span at or below 0 evicts the item just recorded.
     pub fn update(&mut self, now: i64, value: f64, span: f64) -> f64 {
+        assert!(
+            span.is_finite() && span > 0.0,
+            "WindowSum span must be finite and > 0, got {span}"
+        );
         if value.is_finite() {
             self.items.push_back((now, value));
         }
@@ -40,7 +58,7 @@ impl WindowSum {
         {
             self.items.pop_front();
         }
-        self.items.iter().map(|(_, v)| v).sum()
+        self.items.iter().fold(0.0, |acc, (_, v)| acc + v)
     }
 
     /// How many updates the span currently holds.
@@ -104,5 +122,79 @@ mod tests {
         assert_eq!(s.update(1, f64::NAN, 10.0), 2.0);
         assert_eq!(s.update(2, f64::INFINITY, 10.0), 2.0);
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "span")]
+    fn a_nan_span_is_rejected() {
+        WindowSum::new().update(0, 1.0, f64::NAN);
+    }
+
+    #[test]
+    #[should_panic(expected = "span")]
+    fn a_zero_span_is_rejected() {
+        WindowSum::new().update(0, 1.0, 0.0);
+    }
+
+    /// `Iterator::sum` over no f64 is `-0.0`; `-0.0 == 0.0` hides it, `to_bits` does not, and the
+    /// golden digests are bits.
+    #[test]
+    fn an_empty_window_is_positive_zero() {
+        let mut s = WindowSum::new();
+        let sum = s.update(0, f64::NAN, 10.0);
+        assert!(s.is_empty());
+        assert_eq!(sum.to_bits(), 0.0f64.to_bits());
+        s.update(1, 1.0, 10.0);
+        let sum = s.update(20, f64::NAN, 10.0);
+        assert!(s.is_empty(), "the 1.0 at t=1 is 19 old: out");
+        assert_eq!(sum.to_bits(), 0.0f64.to_bits());
+        let sum = s.update(21, -0.0, 10.0);
+        assert_eq!(sum.to_bits(), 0.0f64.to_bits(), "nothing but zeros is +0.0");
+    }
+
+    /// `now - t` with `t = i64::MIN` overflows in plain arithmetic; the saturating difference is
+    /// `i64::MAX`, past any span, so the oldest stamp just leaves.
+    #[test]
+    fn stamps_at_the_ends_of_i64_evict_without_overflow() {
+        let mut s = WindowSum::new();
+        assert_eq!(s.update(i64::MIN, 1.0, 10.0), 1.0);
+        assert_eq!(
+            s.update(i64::MIN + 5, 2.0, 10.0),
+            3.0,
+            "5 apart: both inside"
+        );
+        assert_eq!(s.update(i64::MAX, 4.0, 10.0), 4.0, "the old ones are out");
+        assert_eq!(s.len(), 1);
+        assert_eq!(
+            s.update(i64::MAX, 0.5, f64::MAX),
+            4.5,
+            "a huge span keeps all"
+        );
+    }
+
+    /// Pins what the doc says about an older `now`: it enters the sum, evicts nothing, and stays
+    /// until the items recorded before it have left, even past its own span.
+    #[test]
+    fn an_older_now_enters_and_outlives_its_span() {
+        let mut s = WindowSum::new();
+        assert_eq!(s.update(0, 1.0, 10.0), 1.0);
+        assert_eq!(s.update(20, 2.0, 10.0), 2.0, "t=0 is out");
+        assert_eq!(
+            s.update(5, 3.0, 10.0),
+            5.0,
+            "the late 3.0 enters, nothing leaves"
+        );
+        assert_eq!(s.len(), 2);
+        assert_eq!(
+            s.update(29, 0.0, 10.0),
+            5.0,
+            "t=5 is 24 old but sits behind t=20, which is still inside"
+        );
+        assert_eq!(
+            s.update(30, 0.0, 10.0),
+            0.0,
+            "t=20 leaves and takes t=5 with it"
+        );
+        assert_eq!(s.len(), 2, "the zeros at 29 and 30");
     }
 }
