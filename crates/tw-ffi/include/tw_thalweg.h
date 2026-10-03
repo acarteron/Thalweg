@@ -149,15 +149,22 @@ TwConfig *tw_config_new(void);
  * 3 bravo.hull, 4 pressure. Hosts push every slot, every tick, in slot order. Resolve the indices
  * with tw_config_slot_index rather than hard-coding them.
  *
- * MAINTENANCE comes from the text: `smoothed by A` is a smoothed marker with alpha A, otherwise it
- * is raw; `weight W` is its share of the base score (0 when absent: it feeds rules only); `drift D L`
+ * MAINTENANCE comes from the text: `smoothed by A` is a smoothed marker with alpha A per tick,
+ * `smoothed with half-life 2 seconds` one smoothed on the TIME axis (its speed does not depend on
+ * how often you push), otherwise it is raw; `weight W` is its share of the base score (0 when absent: it feeds rules only); `drift D L`
  * points the drift detector at that slot, restarting on signal (`drift D L no restart` keeps the
  * whole history instead; see tw_config_track_drift). A categorical marker (`is one of`)
  * is raw with weight 0: you push its value's CODE (tw_config_value_code) as a double. The window
- * and the score smoothing come from the text's `window N` (whole ticks, >= 1) and `score smoothed
- * by A` (A in (0, 1]) when it declares them, and keep their defaults (64 ticks, 0.25) otherwise:
- * no setter call is needed. tw_config_set_window and tw_config_set_score_alpha still override
- * them.
+ * and the score smoothing come from the text's `window N` (whole ticks, >= 1) or `window 96
+ * seconds` (a duration), and `score smoothed by A` (A in (0, 1]) or `score smoothed with half-life
+ * 1 second`, when it declares them, and keep their defaults (64 ticks, 0.25) otherwise: no setter
+ * call is needed. tw_config_set_window and tw_config_set_score_alpha still override them, duration
+ * forms included. Durations are in the unit the pack declares with `timebase`: stamp your ticks in
+ * it (seconds by default, milliseconds with `timebase milliseconds`).
+ *
+ * CADENCE. With the duration forms (half-lives, `window <duration>`), the push rate is yours to
+ * change without retuning: the core decays by the time between ticks, not by their count. With
+ * `smoothed by` and `window N`, each tick counts, and a faster cadence moves everything faster.
  *
  * The config keeps the declaration, and tw_engine_create compiles the pack against it, so entity
  * selectors (`drone(any)`, `drone(all)`, `drone(bravo)`, `drone(role command)`) and
@@ -284,13 +291,13 @@ bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double la
 /*
  * How many ticks of history the windowed and temporal operators can see. MUST cover the widest
  * window any rule asks for, or those rules can never match. Default 64, or the `window` of the
- * .domain text (this call overrides it).
+ * .domain text (this call overrides it, a `window <duration>` included).
  */
 void tw_config_set_window(TwConfig *cfg, uint32_t ticks);
 
 /*
  * Smoothing of the fused score itself: how fast the verdict may move. Default 0.25, or the `score
- * smoothed by` of the .domain text (this call overrides it). Returns false, and keeps the previous
+ * smoothed` of the .domain text (this call overrides it, a half-life included). Returns false, and keeps the previous
  * value, if `alpha` is outside (0, 1]. (It used to return void; a host built against that older
  * declaration keeps working and simply ignores the result.)
  */

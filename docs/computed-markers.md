@@ -82,17 +82,25 @@ marker sweep = sum of ping over 20 seconds
 ## Windows and the time axis
 
 A windowed sum covers a **duration**, not a number of ticks, so that changing the push cadence does
-not change its meaning. Durations need the axis unit, and today only the pack declares it
-(`timebase` in `.rules`). Proposal:
-
-- `.domain` accepts the same `timebase seconds | milliseconds` setting, default seconds.
-- Compiling a pack against a domain fails when both declare a timebase and they differ, and a pack
-  without one inherits the domain's. The domain is the right owner (it describes what the host
-  stamps); the pack keeps the directive so existing packs keep compiling.
+not change its meaning. Durations are written in absolute units (`20 seconds`, `500
+milliseconds`), stored in seconds, and converted to the axis unit with the pack's `timebase` when
+`tw-markers` compiles the pair: the `.domain` needs no `timebase` of its own. This is how the
+half-life smoothing and `window <duration>` already work (shipped in tw-ffi 0.6.0, see below).
 
 The sum keeps its own history per subject (the operand's maintained values and timestamps within
-the window), separate from the rules' `window <ticks>`, and bounded by the duration. It is exact,
-not an approximation, and deterministic: the same ticks give the same sum.
+the window), separate from the rules' window, and bounded by the duration. It is exact, not an
+approximation, and deterministic: the same ticks give the same sum.
+
+**Young subjects.** A subject younger than the window sums what it has: the missing time counts as
+zero. That is the semantics bp-integration's host-side `as rate, window 4` uses today (a FIFO of
+the last 4 ticks, zero-filled, divided by 4 whatever the subject's age, then `clamp(mean /
+max(0.01, full), 0, 1)`), so its rate becomes two declarations:
+
+```
+marker kills
+marker kills-4s = sum of kills over 4 seconds
+marker kill-rate = min(1, max(0, kills-4s / 4 / 1.0)), smoothed by 0.10 weight 0.75
+```
 
 ## Explanation
 
@@ -107,14 +115,14 @@ No new function is needed: `tw_config_from_domain` compiles the computed markers
 `tw_config_slot_index` finds them by name at their index beyond the pushed slots, so
 `tw_engine_marker` reads their value for a debug display. One check changes: `tw_engine_ingest`
 today requires a value array as long as the marker count; it must require the pushed count
-instead, and the header must say so. A minor version bump (0.5.0), since a `.domain` that uses the
-new syntax does not load in 0.4.
+instead, and the header must say so. A minor version bump, since a `.domain` that uses the new
+syntax does not load in an older ABI.
 
-## Related: smoothing that does not depend on the cadence
+## Related: a cadence that does not change the tuning
 
 tw-scaphe pushes one sample per second and reacts up to a second late. Raising the cadence is the
-host's call, but today it changes three things the domain and the pack were tuned against, all
-counted in ticks:
+host's call, but before tw-ffi 0.6.0 it changed three things the domain and the pack were tuned
+against, all counted in ticks:
 
 - every `smoothed by` alpha, score smoothing included (an EMA step per tick);
 - the length of an impulse a host pushes for one tick;
@@ -122,12 +130,21 @@ counted in ticks:
   4 Hz with an equivalent score smoothing (alpha 0.5 per second is 0.16 per quarter second) its mark
   on the score falls from about 10 points to about 3.
 
-The first two have a host-side workaround (convert each alpha to `1 - (1 - a)^(1/n)`, hold impulses
-for n ticks); the third has none short of retuning the pack. A time-based form, `smoothed over 4
-seconds` (a half-life on the time axis, with the alpha derived from the gap since the previous tick),
-fixes the first; an edge bonus that lasts a duration, not a tick, would fix the third. Together they
-would make the cadence a free host choice. They belong with windowed sums, since all of them put
-the domain on the time axis instead of the tick count. Proposed as a separate, later item.
+Where it stands:
+
+- **Smoothing: done** (tw-ffi 0.6.0). `smoothed with half-life 2.4 seconds` on a marker and `score
+  smoothed with half-life 1 second` decay by the time between ticks, not their count;
+  `window 96 seconds` keeps a span of time. See [entities.md](entities.md), "Durations". A
+  `smoothed by a` tuned at 1 Hz converts to the half-life `ln 0.5 / ln (1 - a)` seconds (0.25 gives
+  2.41 s, 0.3 gives 1.94 s, 0.5 gives 1 s).
+- **Impulses: a host convention.** An impulse should last a duration, not a tick: push it on every
+  tick of the second it stands for. With a half-life smoothing behind it, that keeps its weight
+  whatever the cadence.
+- **Edge bonuses: next.** `then add 20 points for 1 second` would keep an edge rule's points for a
+  duration. It changes the rules parser and evaluator, so it waits for the `below` comparator PR
+  in the same files.
+- **Still per tick:** the drift detector (Page-Hinkley accumulates per tick). A time-aware drift is
+  not planned until a host needs both drift and a variable cadence.
 
 ## Non-goals
 
@@ -140,11 +157,12 @@ the domain on the time axis instead of the tick count. Proposed as a separate, l
 
 ## Work items, in order
 
-1. `timebase` in `.domain`, and the pack/domain agreement check.
+1. ~~`timebase` in `.domain`~~: not needed, durations are stored in seconds and converted with the
+   pack's timebase (done with the half-life smoothing).
 2. Arithmetic computed markers: grammar, operand resolution (declared above, numeric only),
    evaluation in `tw-markers` before smoothing of the computed marker, non-finite policy.
 3. Windowed sum: per-subject history bounded by duration, tests on irregular cadences.
 4. Provenance of computed markers in the rendered explanation.
-5. C ABI 0.5.0: smoke test with a computed marker; template and `watch.domain` updated (`sweep`
-   becomes `sum of ping over 20 seconds`), and tw-scaphe drops its `Sweep`.
-6. Later, separately: time-based smoothing.
+5. C ABI (next minor): smoke test with a computed marker; template and `watch.domain` updated
+   (`sweep` becomes `sum of ping over 20 seconds`), and tw-scaphe drops its `Sweep`.
+6. ~~Time-based smoothing~~: done (tw-ffi 0.6.0). Edge bonuses over a duration: next.

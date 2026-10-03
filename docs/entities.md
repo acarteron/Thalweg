@@ -87,14 +87,19 @@ entity      = "entity" name "is" name [ "with" attribute { "," attribute } ] ;
 attribute   = name name ;                              (* attribute name, then its value *)
 marker      = "marker" name { [ "," ] clause } [ [ "," ] metadata ] ;
 clause      = "is" "one" "of" "[" name { "," name } "]"   (* categorical *)
-            | "smoothed" "by" number                      (* alpha in (0, 1] *)
+            | "smoothed" smoothing                        (* per tick, or on the time axis *)
             | "weight" number                             (* share of the base score *)
             | "drift" number number [ restart ] ;         (* Page-Hinkley delta >= 0, lambda > 0 *)
 restart     = "restart" | "no" "restart" ;               (* default: restart *)
 metadata    = "with" entry { "," entry } ;            (* host metadata, the marker's last clause *)
 entry       = name value ;                             (* keys unique per marker *)
+smoothing   = "by" number                             (* alpha in (0, 1], per tick *)
+            | "with" "half-life" duration ;            (* above 0, on the time axis *)
+duration    = number unit ;
+unit        = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]" ;
 setting     = "window" number                         (* whole ticks, 1 .. 2^32-1 *)
-            | "score" "smoothed" "by" number ;           (* alpha in (0, 1] *)
+            | "window" duration                       (* a span of the time axis, above 0 *)
+            | "score" "smoothed" smoothing ;
 host        = "host" name value ;                      (* keys unique per file *)
 value       = scalar | "[" [ scalar { "," scalar } ] "]" ;
 scalar      = ident | [ "-" ] number ;                 (* an ident here may contain "." *)
@@ -108,6 +113,22 @@ name        = ident without "." ;
   stored as `DomainSpec::window` and `DomainSpec::score_alpha`; absent, the engine keeps its
   defaults (64 ticks, 0.25). `window` and `score` only open a declaration: a marker may still be
   called `window` (`marker window`).
+
+- **Durations** (tw-ffi 0.6.0). `smoothed with half-life <duration>`, `window <duration>` and
+  `score smoothed with half-life <duration>` put the smoothing and the window on the TIME axis, so
+  the push cadence stops being part of the tuning. A half-life is the time for an old value's
+  weight to halve: each tick blends with `1 - 0.5^(dt / half-life)`, where `dt` is the time since
+  the previous tick (`tw_core::half_life_alpha`, computed with `+ - * /` only so it stays bit-exact
+  natively and in WASM). A window span keeps the ticks of `(now - span, now]`, with a tick cap of
+  65 536 only to bound memory. The spec stores durations in seconds (`Numeric::half_life`,
+  `DomainSpec::window_span`, `DomainSpec::score_half_life`); `tw-markers` converts them with the
+  pack's `timebase` when it compiles, so the `.domain` needs no unit of its own. A unit is read
+  only right after the number (`window 96` then `marker seconds` is a tick window and a marker).
+  Each smoothing and each setting takes one form: `smoothed by` and `smoothed with` on one marker
+  is "declares 'smoothed' twice".
+- **What stays per tick.** The drift detector (Page-Hinkley) and the bonus of an edge rule
+  (`becomes ... then add N points` adds N for one tick) still count ticks; see
+  [computed-markers.md](computed-markers.md), last section.
 
 - **Where a kind ends.** The lexer is not indentation-sensitive, but it records each token's column,
   and the parser uses it at one place only: a `marker` belongs to the `kind` above it when the
