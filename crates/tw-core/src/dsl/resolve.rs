@@ -811,6 +811,7 @@ pub fn resolve(
             id: r.id.clone(),
             when,
             then: r.then.clone(),
+            hold: r.hold,
             because: r.because.clone(),
         });
     }
