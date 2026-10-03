@@ -637,12 +637,29 @@ impl Parser {
         let when = self.trigger()?;
         self.expect_word("then")?;
         let then = self.effect()?;
+        let hold = if self.at_word("for") {
+            self.pos += 1;
+            if matches!(when, Trigger::Level(_)) {
+                return self.err(
+                    "'for <duration>' holds the effect of an EVENT rule; a level rule already \
+                     fires for as long as its condition holds",
+                );
+            }
+            let units = self.secs()?;
+            if units == 0 {
+                return self.err("'for <duration>' must be above 0");
+            }
+            Some(units)
+        } else {
+            None
+        };
         self.expect_word("because")?;
         let because = self.string()?;
         Ok(Rule {
             id,
             when,
             then,
+            hold,
             because,
         })
     }

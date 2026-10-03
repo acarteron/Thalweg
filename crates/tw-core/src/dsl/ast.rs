@@ -228,13 +228,18 @@ pub struct Group {
     pub selector: Option<Selector>,
 }
 
-/// `rule <id>: when <trigger> then <effect> because "<text>"`. `when` is a [`Trigger`]: a level
-/// condition (classic) or a Maloya event expression (temporal).
+/// `rule <id>: when <trigger> then <effect> [for <duration>] because "<text>"`. `when` is a
+/// [`Trigger`]: a level condition (classic) or a Maloya event expression (temporal).
 #[derive(Clone, Debug)]
 pub struct Rule<N: Names> {
     pub id: String,
     pub when: Trigger<N>,
     pub then: Effect,
+    /// `for <duration>`, on an EVENT rule only, in timebase units (above 0): the rule keeps firing,
+    /// with its effect, on every tick less than this long after an instant its event fired. Without
+    /// it an event rule fires on that one tick, so its effect lasts one tick, whatever the cadence:
+    /// `then add 20 points for 1 second` keeps the same weight on the score at 1 Hz and at 4 Hz.
+    pub hold: Option<u32>,
     pub because: String,
 }
 
