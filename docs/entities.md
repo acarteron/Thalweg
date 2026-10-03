@@ -120,8 +120,9 @@ name        = ident without "." ;
   the push cadence stops being part of the tuning. A half-life is the time for an old value's
   weight to halve: each tick blends with `1 - 0.5^(dt / half-life)`, where `dt` is the time since
   the previous tick (`tw_core::half_life_alpha`, computed with `+ - * /` only so it stays bit-exact
-  natively and in WASM). A window span keeps the ticks of `(now - span, now]`, with a tick cap of
-  65 536 only to bound memory. The spec stores each length as an `AxisLength`: a real duration in
+  natively and in WASM). A window span keeps the ticks of `(now - span, now]` plus the newest tick
+  at or before `now - span` (so a rule window or a `for` as long as the span sees its whole length;
+  a longer one is refused when the pair compiles), with a tick cap of 65 536 only to bound memory. The spec stores each length as an `AxisLength`: a real duration in
   seconds (`2 seconds`, `500 milliseconds`), or a count of units (`3 units`) for an axis that is not
   time (`timebase units` in the pack: cycles, turns, transaction numbers). `tw-markers` converts them
   with the pack's `timebase` when it compiles, and refuses a mismatch (seconds on a units axis, or
@@ -129,9 +130,9 @@ name        = ident without "." ;
   only right after the number (`window 96` then `marker seconds` is a tick window and a marker).
   Each smoothing and each setting takes one form: `smoothed by` and `smoothed with` on one marker
   is "declares 'smoothed' twice".
-- **What stays per tick.** The drift detector (Page-Hinkley) and the bonus of an edge rule
-  (`becomes ... then add N points` adds N for one tick) still count ticks; see
-  [computed-markers.md](computed-markers.md), last section.
+- **What stays per tick.** The drift detector (Page-Hinkley) still counts ticks; see
+  [computed-markers.md](computed-markers.md), last section. The bonus of an edge rule, one tick by
+  default, is held for a duration with `for` ([rules-dsl.md](rules-dsl.md)).
 
 - **Where a kind ends.** The lexer is not indentation-sensitive, but it records each token's column,
   and the parser uses it at one place only: a `marker` belongs to the `kind` above it when the
@@ -549,6 +550,32 @@ director saw nothing, silently. It now declares five vessels instead of three (i
 have one or two), reuses the slot of a vessel whose loss has been pushed, and logs an overflow once
 per patrol. Its reinforcements were already their own subject (one account after the theme's
 patrols); one subject per squad would need dynamic patrols on the host side and is deferred.
+
+## Declare only what a rule reads
+
+The mirror case, from the Unreal host's migration (2026-10-03): its squads have pilots (three
+slots, each with a crew, a state and a rate) and drones (up to twenty-four slots, three markers
+each), and it declared and fed both, because both exist in the game. The pack reads the pilots
+(`pilot(any where crew is human and state is flying) rate below 0.35` is a condition its C++
+aggregates could not express) and reads no drone: the migration was "re-express only", so no rule
+names or selects one. The drone slots cost 72 values per squad per tick, pushed at 1 Hz for up to
+sixteen squads whether a squad has four drones or twenty, kept for the length of the window and
+written to every recording, and buy no verdict.
+
+- **An entity earns its slots with a rule.** "Many anonymous members are not entities" (above)
+  is not only about members that come and go: it also says that a member no rule reads is noise in
+  the window, however stable its identity. A kind should be declared when the first rule needs it,
+  and the twenty-four drone slots should go unless the next design pass writes a drone rule. The
+  pilots stay: three slots a rule already reads, with an explanation that names the pilot.
+- **The size of the table is a design question, not a data question.** A domain is not a schema
+  of the game state; it is the set of facts the director reasons on. The Unreal plugin's generator
+  ([unreal-plugin.md](unreal-plugin.md)) should therefore not emit a kind for every Blueprint it can
+  see, and a host that migrates an existing registry should not reproduce every aggregate as an
+  entity.
+- **What the C++ keeps.** The migration removed the host's domain parser (about 530 lines), not its
+  business logic: `crew-size`, the `full` constants and the derived values are still computed and
+  pushed by the host. Counts stay out of rules by design, and derivations are the subject of
+  [computed-markers.md](computed-markers.md), not yet shipped.
 
 ## Non-goals
 

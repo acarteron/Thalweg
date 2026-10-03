@@ -8,9 +8,14 @@
 #
 # What the conversion gains over the hand-written registry:
 # - No Rust for the domain. The registry, the Ema fields, the window VecDeque, the weights and the
-#   fusion are gone: the generic marker domain (tw-ffi's MarkerDomain, or tw_config_from_domain
+#   fusion are gone: the generic marker domain (tw-markers' MarkerDomain, or tw_config_from_domain
 #   from C) maintains what this text declares. The constants become the clauses below, editable
 #   without recompiling, and the pack is type-checked against them at load.
+#
+# This file keeps the source's per-tick constants so the conversion can be read against it. The
+# host has since moved its domain onto the time axis (`smoothed with half-life`, `window 96
+# seconds`, its edge bonus held `for 1 second`), which makes its cadence a host constant; see
+# entities.md ("Durations") for those forms.
 # - The vessels exist. The source only knew the patrol as a whole, so the vessels' combat state
 #   (tw-scaphe's CombatState: patrolling, searching, hunting) stayed in the game, invisible to the
 #   rules. Here each vessel is an entity with a categorical state, and rules can say
@@ -25,16 +30,22 @@
 # result, exactly as the source did.
 
 # A vessel of the patrol. Its state mirrors the game's combat state, plus `lost` once destroyed and
-# `absent` for a slot the patrol does not fill (a patrol of two pushes its third vessel as
+# `absent` for a slot the patrol does not fill (a patrol of two pushes its other three vessels as
 # `absent` on every tick). `patrolling` is first: an unpushed slot reads as patrolling.
 kind vessel:
   marker state is one of [patrolling, searching, hunting, lost, absent]
 
-# Entities are static: a patrol declares its largest size. The patrol leader carries an
-# attribute, so rules can single it out without naming it.
+# Entities are static: a patrol declares its largest size, with a margin. The host's patrols have
+# one or two vessels, but reinforcements land in the same patrol, so three slots overflowed in
+# silence (entities.md, "When the group is larger than the table"): five are declared, the unused
+# ones pushed as `absent`, the slot of a vessel whose loss has been pushed reused, and an overflow
+# logged by the host once per patrol. The patrol leader carries an attribute, so rules can single
+# it out without naming it.
 entity lead is vessel with role lead
 entity wing-1 is vessel with role wing
 entity wing-2 is vessel with role wing
+entity wing-3 is vessel with role wing
+entity wing-4 is vessel with role wing
 
 # Subject markers, one per patrol. Pushed values are the source's: 1.0 on the tick something
 # happened, 0.0 otherwise, except `sweep` (a count).
@@ -57,7 +68,8 @@ window 96
 score smoothed by 0.5
 
 # Slot order, the order the host pushes values in, every tick:
-#   0 lead.state  1 wing-1.state  2 wing-2.state  3 ping  4 exposure  5 strain  6 hit  7 sweep
+#   0 lead.state  1 wing-1.state  2 wing-2.state  3 wing-3.state  4 wing-4.state
+#   5 ping  6 exposure  7 strain  8 hit  9 sweep
 #
 # One behavioural difference with the source: there, a tick carrying only a hit left exposure and
 # strain untouched; here every smoothed marker is updated on every tick, so a host that wants that

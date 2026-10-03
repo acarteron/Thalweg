@@ -1,9 +1,15 @@
 # thalweg
 
-A bootable codebase for explainable risky-gambling detection. A single pure,
-deterministic, *domain-agnostic* detection core in Rust, with gambling plugged in as one
-domain, wrapped in several surfaces (operator service, on-device player app, backtest).
-Voicetastic pattern: one core, many clients.
+An explainable, deterministic detection core in Rust for escalation in a per-subject event
+stream. One pure, *domain-agnostic* core, with domains plugged in: responsible gambling (the
+reference domain, validated offline), payment fraud (a genericity proof), and game direction,
+where three game hosts on two engines (Bevy in native Rust, Unreal through the C ABI) steer
+enemy groups with it and are its most exercised use today. Surfaces: a Rust library, a C ABI
+for native hosts, a WASM build, a backtest harness. One core, many clients.
+
+Licence: GPL-3.0-or-later (see [LICENSE](LICENSE)). A closed-source host that links the
+library needs a commercial or dual licence from the copyright holder; that decision is open
+([docs/analysis.md](docs/analysis.md), plan, stage 1).
 
 The core knows nothing about bets, days, or indicators. It owns only what is universal to
 a per-subject, timestamped event stream: routing events to per-account state, and a small
@@ -44,7 +50,9 @@ engine in replay mode, so demo, quantified proof and production run the same log
 | [docs/glossary.md](docs/glossary.md) | Acronyms used across the docs (ANJ, RG, AUC, FPR, ROC, ...). |
 | [docs/improvements.md](docs/improvements.md) | Improvement backlog: defects found by *using* the core from a host, each with evidence, cause and the cost of fixing it. |
 | [docs/analysis.md](docs/analysis.md) | Analysis and positioning: principles, current and possible uses, advantages and limits, comparison with gambling, fraud, game AI and CEP tools, and the phased plan. |
-| [docs/entities.md](docs/entities.md) | Design note (implemented): static entities and categorical values in a subject, the `.domain` declaration and its grammar, and the template Thalweg ships. |
+| [docs/entities.md](docs/entities.md) | Design note (implemented): static entities and categorical values in a subject, the `.domain` declaration and its grammar, the template Thalweg ships, and what the game hosts' integrations taught. |
+| [docs/computed-markers.md](docs/computed-markers.md) | Design note (proposed): arithmetic and windowed sums declared in the `.domain`, so counts leave host code without entering the rules. |
+| [docs/bench-results.md](docs/bench-results.md) | Evaluator benchmarks: the baseline, each optimisation step and its measured effect. |
 | [docs/unreal-plugin.md](docs/unreal-plugin.md) | Design note (proposed): an Unreal plugin, in its own project, that generates the `.domain` from the artists' Blueprints and validates the pack in the editor. |
 
 The as-built indicator/rule reference, the real-data validation findings and the calibrated
@@ -116,8 +124,8 @@ explanation and graduated message, followed by the domain-parametric metrics.
 ### Web dashboard (mechanism showcase)
 
 `web/index.html` is currently a STUB: it loads the example `validation.json` (placeholder
-values) and documents the WASM entry point, but it does not import `web/pkg` yet, so no live
-risk scope runs in the browser today (see the TODO in the page). `tw-wasm` itself builds and
+values) and documents the WASM entry point, but it does not import `web/pkg`, so no live
+risk scope runs in the browser today (the page says so). `tw-wasm` itself builds and
 exposes `run_trajectory`; to build the package the scope will use, then serve `web/` (it must
 be served over HTTP, not opened as a file):
 

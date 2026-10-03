@@ -126,6 +126,8 @@ fn the_watch_conversion_compiles() {
             "lead.state",
             "wing-1.state",
             "wing-2.state",
+            "wing-3.state",
+            "wing-4.state",
             "ping",
             "exposure",
             "strain",
@@ -146,9 +148,13 @@ fn the_watch_conversion_replays() {
         numbers: &[("ping", 0.0)],
     };
     let script = [
-        // 1: on patrol; the third slot is empty for a patrol of two.
+        // 1: on patrol; the last three slots are empty for a patrol of two.
         Tick {
-            states: &[("wing-2.state", "absent")],
+            states: &[
+                ("wing-2.state", "absent"),
+                ("wing-3.state", "absent"),
+                ("wing-4.state", "absent"),
+            ],
             numbers: &[],
         },
         // 2: a ping heard.
