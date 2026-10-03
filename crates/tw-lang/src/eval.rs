@@ -405,10 +405,16 @@ impl CompiledPack {
         self.compiled.iter().filter_map(|r| r.hold).max()
     }
 
-    /// The longest duration window (`over the last <duration>`, `at least once over the last
-    /// <duration>`) any rule of the pack reads, in timebase units: the retained history must reach
-    /// that far back (plus the one tick at or before the cutoff) or the condition can never hold.
-    /// `None` when every window is counted in ticks or days. The pack's channels are not counted:
+    /// The furthest back in time any rule of the pack needs the history to reach, in timebase
+    /// units: the retained history must cover it (plus the one tick at or before the cutoff) or the
+    /// rule can never hold, or lies. Every duration-bearing construct counts, not only the
+    /// windows: a duration window (`over the last <duration>`, `at least once over the last
+    /// <duration>`), a state's run-length filter (`for at least t` needs a run that long to be
+    /// seen; `less than t` needs it to tell a short run from one the window trimmed) and an
+    /// operator's lower bound (`precedes by t`, `occurs for t while`, `overlapping for t`). An
+    /// upper bound (`within t`) asks for nothing: a gap or overlap the window cannot see fails it,
+    /// which is right. Holds are [`Self::max_hold`]. `None` when nothing reaches back by a
+    /// duration (a window counted in ticks or days does not). The pack's channels are not counted:
     /// they are not evaluated.
     pub fn max_units_span(&self) -> Option<u32> {
         self.compiled
@@ -436,8 +442,23 @@ fn cond_units_span(c: &Condition<Resolved>) -> Option<u32> {
     }
 }
 
+/// A state's reach: its run-length filter (either kind measures the run back to its onset), and
+/// whatever its condition reads.
 fn state_units_span(s: &StateExpr<Resolved>) -> Option<u32> {
-    cond_units_span(&s.cond)
+    let filter = match s.duration {
+        Some(Duration::AtLeast(t) | Duration::LessThan(t)) => Some(t),
+        None => None,
+    };
+    filter.max(cond_units_span(&s.cond))
+}
+
+/// A bound's reach: a lower bound needs a gap or an overlap that long in view, an upper bound
+/// needs nothing.
+fn bound_units_span(b: Option<Bound>) -> Option<u32> {
+    match b {
+        Some(Bound::AtLeast(t)) => Some(t),
+        Some(Bound::Within(_)) | None => None,
+    }
 }
 
 fn event_units_span(e: &EventExpr<Resolved>) -> Option<u32> {
@@ -449,13 +470,21 @@ fn event_units_span(e: &EventExpr<Resolved>) -> Option<u32> {
         | EventExpr::Absent { event, state } => {
             event_units_span(event).max(state_units_span(state))
         }
-        EventExpr::OccursState { first, second, .. }
-        | EventExpr::Overlapping { first, second, .. } => {
-            state_units_span(first).max(state_units_span(second))
+        EventExpr::OccursState {
+            first,
+            second,
+            bound,
         }
-        EventExpr::Precedes { first, then, .. } => {
-            event_units_span(first).max(event_units_span(then))
-        }
+        | EventExpr::Overlapping {
+            first,
+            second,
+            bound,
+        } => state_units_span(first)
+            .max(state_units_span(second))
+            .max(bound_units_span(*bound)),
+        EventExpr::Precedes { first, then, bound } => event_units_span(first)
+            .max(event_units_span(then))
+            .max(bound_units_span(*bound)),
         EventExpr::Or(v) | EventExpr::And(v) => v.iter().filter_map(event_units_span).max(),
     }
 }
@@ -1236,6 +1265,11 @@ fn eval_windowed(
             }
         }
         Span::Units(s) => {
+            // A zero-length span covers no tick, as `0 events` covers none: without this the ticks
+            // stamped `now` would be judged, and neither constant of the table above would hold.
+            if s == 0 {
+                return matches!(quantifier, WindowQuantifier::Each);
+            }
             let cutoff = ctx.now_seconds().saturating_sub(i64::from(s));
             let mut covered = (0..w.len()).filter(|&t| w[t].seconds >= cutoff).peekable();
             match quantifier {
@@ -1530,6 +1564,176 @@ mod tests {
         let ticks_only = "rule t:\n when a high over the last 10 events\n then add 1 points\n \
             because \"x\"\n";
         assert_eq!(pack(ticks_only).max_units_span(), None);
+    }
+
+    /// The reach of a pack is not only its windows: a run-length filter and a lower bound demand a
+    /// run or a gap that long, which a shorter window can never show (or, for `less than`, cannot
+    /// tell from a run it trimmed). An upper bound demands nothing. Without this a pack could ask
+    /// the domain for more history than its window keeps and stay false forever.
+    #[test]
+    fn the_reach_of_a_pack_counts_filters_and_lower_bounds() {
+        let reach = |when: &str| {
+            pack(&format!(
+                "rule r:\n when {when}\n then add 1 points\n because \"x\"\n"
+            ))
+            .max_units_span()
+        };
+        assert_eq!(
+            reach("becomes b high during a high for at least 40 seconds"),
+            Some(40)
+        );
+        assert_eq!(
+            reach("becomes b high during a high less than 30 seconds"),
+            Some(30)
+        );
+        assert_eq!(
+            reach("no becomes b high during a high for at least 25 seconds"),
+            Some(25)
+        );
+        assert_eq!(
+            reach("becomes a high precedes by 20 seconds becomes b high"),
+            Some(20)
+        );
+        assert_eq!(reach("a high occurs for 15 seconds while b high"), Some(15));
+        assert_eq!(reach("a high overlapping for 10 seconds b high"), Some(10));
+        // An upper bound asks for nothing the window must reach.
+        assert_eq!(
+            reach("becomes a high precedes within 50 seconds becomes b high"),
+            None
+        );
+        assert_eq!(reach("a high overlapping within 50 seconds b high"), None);
+        assert_eq!(reach("a high occurs within 50 seconds while b high"), None);
+        // The longest of all, wherever it sits in the tree.
+        assert_eq!(
+            reach(
+                "becomes a high for at least 8 seconds precedes by 3 seconds \
+                 becomes b high over the last 5 seconds"
+            ),
+            Some(8)
+        );
+        assert_eq!(
+            reach("{ becomes a high or becomes b high less than 12 seconds }"),
+            Some(12)
+        );
+    }
+
+    /// A zero-length span covers no tick whatever its unit: the universal reading is true over
+    /// nothing and the existential one false, as the documented table says. The duration form
+    /// used to judge the ticks stamped `now` instead, so it depended on the markers.
+    #[test]
+    fn a_zero_length_window_follows_its_quantifier_in_every_unit() {
+        let rule = |window: &str| {
+            pack(&format!(
+                "rule w:\n when a high {window}\n then add 5 points\n because \"x\"\n"
+            ))
+        };
+        let each_events = rule("over the last 0 events");
+        let once_events = rule("at least once over the last 0 events");
+        let each_secs = rule("over the last 0 seconds");
+        let once_secs = rule("at least once over the last 0 seconds");
+        // Whether the tick stamped now is high or low changes nothing.
+        for ctx in [win(vec![at(10, 0.1)]), win(vec![at(10, 0.9)])] {
+            assert_eq!(each_events.evaluate(&ctx).bonus, 5.0);
+            assert_eq!(each_secs.evaluate(&ctx).bonus, 5.0);
+            assert_eq!(once_events.evaluate(&ctx).bonus, 0.0);
+            assert_eq!(once_secs.evaluate(&ctx).bonus, 0.0);
+        }
+    }
+
+    /// `less than t` is the other run-length filter: the state holds only while its run is still
+    /// shorter than t, so an event inside a young run passes and one inside an older run does not.
+    #[test]
+    fn a_less_than_filter_admits_only_a_young_run() {
+        let p = pack(
+            "rule young:\n when becomes b high during a high less than 2 seconds\n then add 7 points\n because \"x\"\n",
+        );
+        // a has held 1 s when b edges: the run is younger than 2 s -> fires.
+        let ctx = win(vec![snap_s(0, 0.9, 0.0, 0.0), snap_s(1, 0.9, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 7.0);
+        // a has held 2 s: no longer younger than 2 s -> no fire.
+        let ctx = win(vec![
+            snap_s(0, 0.9, 0.0, 0.0),
+            snap_s(1, 0.9, 0.0, 0.0),
+            snap_s(2, 0.9, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+        // a starts with b: a run of 0 s is younger than anything.
+        let ctx = win(vec![snap_s(0, 0.0, 0.0, 0.0), snap_s(1, 0.9, 0.9, 0.0)]);
+        assert_eq!(p.evaluate(&ctx).bonus, 7.0);
+    }
+
+    /// A held flag is raised on EVERY tick of the hold, not only on the edge: a host that acts on
+    /// each verdict carrying it acts that many times, which is why the docs say to hold a flag
+    /// only where the host reads it as a level.
+    #[test]
+    fn a_held_flag_is_raised_on_every_tick_of_the_hold() {
+        let p = pack(
+            "timebase milliseconds\n\
+             rule r:\n when becomes a high\n then flag on alarm for 1 second\n because \"x\"\n",
+        );
+        // a turns high at 2000 ms, sampled at 4 Hz.
+        let ticks: Vec<Snapshot> = (0..=20)
+            .map(|i| {
+                let ms = i * 250;
+                snap_s(ms, if ms >= 2000 { 0.9 } else { 0.0 }, 0.0, 0.0)
+            })
+            .collect();
+        let raised: Vec<i64> = (0..ticks.len())
+            .filter(|&n| p.evaluate(&win(ticks[..=n].to_vec())).flags == ["alarm"])
+            .map(|n| ticks[n].seconds)
+            .collect();
+        assert_eq!(raised, [2000, 2250, 2500, 2750]);
+    }
+
+    /// Two fired dampeners multiply: the outcome carries their product, not the last or the
+    /// smallest, so the caller scales the score once by it.
+    #[test]
+    fn fired_dampen_factors_multiply() {
+        let p = pack(
+            "rule d1:\n when a high\n then dampen by 0.5\n because \"x\"\n\
+             rule d2:\n when b high\n then dampen by 0.8\n because \"y\"\n",
+        );
+        let both = Toy {
+            markers: vec![0.9, 0.9, 0.0],
+            ..Default::default()
+        };
+        let out = p.evaluate(&both);
+        assert_eq!(out.dampen, 0.5 * 0.8);
+        assert_eq!(out.fired.len(), 2);
+        let one = Toy {
+            markers: vec![0.9, 0.0, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(p.evaluate(&one).dampen, 0.5);
+    }
+
+    /// On a `timebase units` axis a hold is counted in the host's own counter: `for 3 units`
+    /// keeps firing while fewer than three units have passed since the edge, whatever the number
+    /// of ticks that takes.
+    #[test]
+    fn a_hold_in_units_counts_the_hosts_counter() {
+        let p = pack(
+            "timebase units\n\
+             rule r:\n when becomes a high\n then add 2 points for 3 units\n because \"x\"\n",
+        );
+        assert_eq!(p.max_hold(), Some(3));
+        assert_eq!(p.timebase, Timebase::Units);
+        let adds = |step: i64| {
+            // The edge at unit 10, the counter stepping by `step`.
+            let ticks: Vec<Snapshot> = (0..=6)
+                .map(|i| {
+                    let u = 8 + i * step;
+                    snap_s(u, if u >= 10 { 0.9 } else { 0.0 }, 0.0, 0.0)
+                })
+                .collect();
+            (0..ticks.len())
+                .filter(|&n| p.evaluate(&win(ticks[..=n].to_vec())).bonus > 0.0)
+                .map(|n| ticks[n].seconds)
+                .collect::<Vec<i64>>()
+        };
+        assert_eq!(adds(1), [10, 11, 12]);
+        // A counter that steps by two: the hold is units, not ticks.
+        assert_eq!(adds(2), [10, 12]);
     }
 
     /// The oldest tick of a window has lost its predecessor: a state already on there is not an
