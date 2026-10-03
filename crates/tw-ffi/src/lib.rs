@@ -564,7 +564,8 @@ pub unsafe extern "C" fn tw_config_track_drift(
 }
 
 /// Sets how many ticks of history the temporal operators can see. Must cover the widest window any
-/// rule asks for, or those rules can never match.
+/// rule asks for, or those rules can never match. It replaces a window the `.domain` declared as a
+/// duration (`window 96 seconds`): the last setting wins, as for every setter.
 ///
 /// # Safety
 /// `cfg` must be a valid config handle or null.
@@ -574,13 +575,15 @@ pub unsafe extern "C" fn tw_config_set_window(cfg: *mut TwConfig, ticks: u32) {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        unsafe { &mut *cfg }.inner.window_cap = ticks as usize;
+        let inner = &mut unsafe { &mut *cfg }.inner;
+        inner.window_cap = ticks as usize;
+        inner.window_span = None;
     }));
 }
 
 /// Sets the smoothing of the fused score itself (how fast the verdict may move). Default 0.25.
 /// Returns false, and keeps the previous value, if `alpha` is outside `(0, 1]` or the handle is
-/// null.
+/// null. It replaces a half-life the `.domain` declared (`score smoothed with half-life ...`).
 ///
 /// The return value was added after the first release (the function returned nothing). That is
 /// binary compatible: a host built against the old header simply ignores it.
@@ -593,7 +596,9 @@ pub unsafe extern "C" fn tw_config_set_score_alpha(cfg: *mut TwConfig, alpha: f6
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        unsafe { &mut *cfg }.inner.score_alpha = alpha;
+        let inner = &mut unsafe { &mut *cfg }.inner;
+        inner.score_alpha = alpha;
+        inner.score_half_life = None;
         true
     }))
     .unwrap_or(false)
@@ -996,6 +1001,8 @@ pub extern "C" fn tw_selftest(ticks: u32) -> f64 {
             drift: None,
             window_cap: 16,
             score_alpha: 0.5,
+            score_half_life: None,
+            window_span: None,
             domain: None,
         };
         let rules = "rule hot:\n  when rate high\n  then add 10 points\n  because \"autotest\"\n";
@@ -1889,6 +1896,43 @@ rule wing_lost:
                 message.contains("window") && message.contains("line 3"),
                 "{message}"
             );
+        }
+    }
+
+    /// The duration forms reach a C host through `tw_config_from_domain` with no new function: a
+    /// half-life marker, a window span and a score half-life. The per-tick setters replace them,
+    /// the last setting winning as for every setter.
+    #[test]
+    fn a_domain_declares_durations_and_the_setters_replace_them() {
+        unsafe {
+            let mut err = [0 as c_char; 256];
+            let cfg = tw_config_from_domain(
+                c"marker load smoothed with half-life 2 seconds weight 1\n\
+                  window 30 seconds\nscore smoothed with half-life 500 milliseconds\n"
+                    .as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(!cfg.is_null());
+            let inner = &(*cfg).inner;
+            assert_eq!(
+                inner.markers[0].smoothing,
+                Smoothing::HalfLife { seconds: 2.0 }
+            );
+            assert_eq!(
+                (inner.window_span, inner.window_cap, inner.score_half_life),
+                (Some(30.0), tw_markers::SPAN_TICK_CAP, Some(0.5))
+            );
+            tw_config_set_window(cfg, 40);
+            assert!(tw_config_set_score_alpha(cfg, 0.3));
+            let inner = &(*cfg).inner;
+            assert_eq!(
+                (inner.window_span, inner.window_cap),
+                (None, 40),
+                "the tick window replaces the span"
+            );
+            assert_eq!((inner.score_half_life, inner.score_alpha), (None, 0.3));
+            tw_config_free(cfg);
         }
     }
 

@@ -24,7 +24,7 @@ pub mod stats;
 pub use config::{level_label, level_of};
 pub use domain::{Domain, Event};
 pub use drift::PageHinkley;
-pub use ema::Ema;
+pub use ema::{Ema, half_life_alpha};
 pub use engine::Engine;
 pub use fusion::{Fused, Part, fuse, fuse_parts};
 pub use rules::{Rule, RulePack, RuleTrigger};
