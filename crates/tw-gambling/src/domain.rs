@@ -136,9 +136,16 @@ struct DslCtx<'a> {
     drift_rising: bool,
     window: &'a [Snapshot],
     seconds: i64,
+    /// Whether `window` still holds every closed day: false once `DSL_WINDOW_CAP` has trimmed
+    /// it, so the evaluator does not read a state holding on the oldest retained day as an edge
+    /// (see `EvalCtx::window_is_complete`).
+    complete: bool,
 }
 
 impl EvalCtx for DslCtx<'_> {
+    fn window_is_complete(&self) -> bool {
+        self.complete
+    }
     fn marker(&self, idx: usize) -> f64 {
         self.markers.get(idx).copied().unwrap_or(0.0)
     }
@@ -192,6 +199,9 @@ pub struct GamblingState {
     /// Recent per-day indicator snapshots, for the DSL's windowed rules. Only populated when the
     /// domain is DSL-driven; the hand-written path does not use it.
     dsl_window: VecDeque<Snapshot>,
+    /// Set once `dsl_window` has dropped its oldest day: from then on its first entry has a
+    /// predecessor the evaluator cannot see, and must not be read as an edge.
+    dsl_window_trimmed: bool,
     /// Events dropped because their day was already closed or older than the open one. The day
     /// a late event belongs to has either been assessed (its drift and smoothing updates cannot
     /// be undone) or was skipped, and folding it into the open day would misattribute it, so it
@@ -479,6 +489,7 @@ impl Gambling {
                 });
                 while st.dsl_window.len() > DSL_WINDOW_CAP {
                     st.dsl_window.pop_front();
+                    st.dsl_window_trimmed = true;
                 }
                 let window: Vec<Snapshot> = st.dsl_window.iter().cloned().collect();
                 let ctx = DslCtx {
@@ -486,6 +497,7 @@ impl Gambling {
                     drift_rising,
                     window: &window,
                     seconds,
+                    complete: !st.dsl_window_trimmed,
                 };
                 let out = pack.evaluate(&ctx);
                 // Same formula as the hand-written path, with the pack's bonus and dampener.

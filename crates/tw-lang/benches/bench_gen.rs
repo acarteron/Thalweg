@@ -237,6 +237,10 @@ pub fn gen_stream(k: usize, l: usize, dist: Dist, seed: u64) -> Vec<Snapshot> {
 /// there, not here.)
 pub struct BenchCtx<'a> {
     window: &'a [Snapshot],
+    /// Whether `window` starts at the stream's first tick, as a host counting its ticks would
+    /// know: once the rolling window has slid, the ticks before its oldest one are gone and a
+    /// state on there is no edge (`EvalCtx::window_is_complete`).
+    complete: bool,
 }
 
 impl EvalCtx for BenchCtx<'_> {
@@ -255,6 +259,9 @@ impl EvalCtx for BenchCtx<'_> {
     fn now_seconds(&self) -> i64 {
         self.window.last().map_or(0, |s| s.seconds)
     }
+    fn window_is_complete(&self) -> bool {
+        self.complete
+    }
 }
 
 /// A borrowing context at tick `i` of `stream` with a retained window of up to `w` snapshots: the
@@ -265,6 +272,7 @@ pub fn ctx_at(stream: &[Snapshot], i: usize, w: usize) -> BenchCtx<'_> {
     let start = i + 1 - w.min(i + 1);
     BenchCtx {
         window: &stream[start..=i],
+        complete: start == 0,
     }
 }
 

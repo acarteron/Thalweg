@@ -57,6 +57,21 @@ pub trait EvalCtx {
     fn now_seconds(&self) -> i64 {
         0
     }
+    /// Whether [`EvalCtx::window`] holds the subject's WHOLE history, nothing having been trimmed
+    /// before its oldest tick. It decides whether a state already on at the oldest tick is an edge
+    /// there (the rule is stated once, at `eval_becomes`): with the whole history in view that
+    /// tick is the first observation, hence an edge; with a trimmed window it cannot be told from
+    /// a state that was on before the window, and reading it as an edge made it rise again on
+    /// every tick.
+    ///
+    /// `true` by default, which is what every operator assumed before this method existed. A host
+    /// that caps or trims its window MUST override it (`tw-markers`: its tick count against the
+    /// window length), or every `becomes` of a plateau older than the window fires again at the
+    /// window's edge once the real edge has slid out, and the gaps, overlaps and absences built on
+    /// it are wrong.
+    fn window_is_complete(&self) -> bool {
+        true
+    }
     /// A channel's banded score (for `score >= N` predicates). 0 unless the domain supplies it.
     fn score(&self) -> f64 {
         0.0
@@ -492,17 +507,17 @@ fn event_units_span(e: &EventExpr<Resolved>) -> Option<u32> {
 /// The tick at which event `e` last fired less than `hold` timebase units before now, scanning the
 /// window back from now: `Some(now)` when it fires now. `None` if it did not fire in that span.
 ///
-/// The OLDEST tick of the window is never taken for a past firing: its predecessor has been trimmed
-/// away, so an edge there cannot be told from a state that was already on (`becomes` would read it
-/// as an edge). A window must therefore cover the hold plus one tick; `tw-markers` keeps that tick
-/// when its window is a duration, and refuses a span shorter than the hold.
+/// The edge at the oldest tick follows the one rule of [`eval_becomes`]: in a trimmed window it is
+/// none, so a window must cover the hold plus one tick for a hold to reach its whole span;
+/// `tw-markers` keeps that tick when its window is a duration, and refuses a span shorter than the
+/// hold.
 fn held_since(e: &EventExpr<Resolved>, hold: u32, ctx: &dyn EvalCtx) -> Option<usize> {
     let w = ctx.window();
     let now = w.len().checked_sub(1)?;
     let now_s = w[now].seconds;
     let tl = Timeline::new(w, ctx);
     for t in (0..=now).rev() {
-        if now_s.saturating_sub(w[t].seconds) >= i64::from(hold) || (t == 0 && t < now) {
+        if now_s.saturating_sub(w[t].seconds) >= i64::from(hold) {
             break;
         }
         if tl.event_at(e, t) {
@@ -858,6 +873,10 @@ impl EvalCtx for PrefixCtx<'_> {
     fn now_seconds(&self) -> i64 {
         self.w[self.t].seconds
     }
+    // A prefix keeps the window's oldest tick, so it is as complete as the whole window.
+    fn window_is_complete(&self) -> bool {
+        self.parent.window_is_complete()
+    }
     fn score(&self) -> f64 {
         self.parent.score()
     }
@@ -887,6 +906,9 @@ impl EvalCtx for PrefixCtx<'_> {
 struct Timeline<'a> {
     w: &'a [Snapshot],
     root: &'a dyn EvalCtx,
+    /// Whether `w` is the whole history ([`EvalCtx::window_is_complete`]), read once: it decides
+    /// the edge at index 0 (see [`eval_becomes`]).
+    complete: bool,
     events: RefCell<Memo>,
     states: RefCell<Memo>,
 }
@@ -911,6 +933,7 @@ impl<'a> Timeline<'a> {
         Timeline {
             w,
             root,
+            complete: root.window_is_complete(),
             events: RefCell::default(),
             states: RefCell::default(),
         }
@@ -1018,10 +1041,22 @@ fn bound_ok(bound: Option<Bound>, dur_secs: i64) -> bool {
 }
 
 /// `becomes state`: the rising edge. True iff `state` holds at the current tick (the last snapshot)
-/// and did NOT hold at the previous tick. With a single snapshot (no predecessor) a holding `state`
-/// counts as an edge (undefined -> true). Empty window -> false. The window is most-recent-last, as
+/// and did NOT hold at the previous tick. Empty window -> false. The window is most-recent-last, as
 /// the domain builds it (the current tick is its last entry, matching `eval_windowed`).
+///
+/// THE RULE AT THE OLDEST TICK, stated here because every operator takes its edges from here
+/// (`precedes`, `occurs`, `no .. during`, `{ and }` ask for sub-events at past ticks, and
+/// [`held_since`] scans back for one): a tick with no predecessor in the window is an edge only
+/// when the window holds the whole history ([`EvalCtx::window_is_complete`]), where it is the
+/// first observation (undefined -> true). When the window was trimmed, the predecessor existed and
+/// is gone, so a state on at that tick cannot be told from one that was already on: it is no
+/// edge. Reading it as one made a plateau older than the window "rise" again at index 0 on every
+/// tick, so `precedes` measured its gap from there, `no .. during` broke on it and `occurs` found
+/// it first.
 fn eval_becomes(state: &StateExpr<Resolved>, tl: &Timeline, now: usize) -> bool {
+    if now == 0 && !tl.complete {
+        return false;
+    }
     let holds_now = tl.state_at(state, now);
     let holds_prev = now > 0 && tl.state_at(state, now - 1);
     holds_now && !holds_prev
@@ -1132,8 +1167,11 @@ fn eval_overlapping(
     }
     let t1 = tl.state_run_start(first, now - 1); // first ran [t1, now-1]
     let t2 = tl.state_run_start(second, now); // second runs [t2, now]
-    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and during it.
-    if t2 <= t1 {
+    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and DURING it: the two
+    // co-hold for at least one tick, so `second` started by `now - 1`. A `second` that starts on
+    // the tick `first` ends is Allen "meets", not "overlaps", and its overlap [t2, now-1] would
+    // have a negative length (which an absent or `for` bound reads as satisfied).
+    if t2 <= t1 || t2 == now {
         return false;
     }
     // Overlap = [t2, now-1]; its length in seconds.
@@ -1294,6 +1332,8 @@ mod tests {
         window: Vec<Snapshot>,
         drift: bool,
         score: f64,
+        /// Whether `window` is the whole history (the default) or a host's trimmed view of it.
+        complete: bool,
     }
     impl Default for Toy {
         fn default() -> Self {
@@ -1302,6 +1342,7 @@ mod tests {
                 window: Vec::new(),
                 drift: false,
                 score: 0.0,
+                complete: true,
             }
         }
     }
@@ -1319,8 +1360,20 @@ mod tests {
         fn now_seconds(&self) -> i64 {
             self.window.last().map(|s| s.seconds).unwrap_or(0)
         }
+        fn window_is_complete(&self) -> bool {
+            self.complete
+        }
         fn score(&self) -> f64 {
             self.score
+        }
+    }
+
+    /// A host's trimmed view: `window` lost the ticks before its oldest one.
+    fn trimmed(window: Vec<Snapshot>) -> Toy {
+        Toy {
+            window,
+            complete: false,
+            ..Default::default()
         }
     }
     struct Reg;
@@ -1736,15 +1789,61 @@ mod tests {
         assert_eq!(adds(2), [10, 12]);
     }
 
-    /// The oldest tick of a window has lost its predecessor: a state already on there is not an
-    /// edge, so a hold does not reach it. A first tick that is also now still fires, as it does
-    /// without a hold.
+    /// A hold takes its edges from the same rule as every operator: at the oldest tick of a
+    /// trimmed window a state already on is no edge, so the hold does not reach it; as the whole
+    /// history, that tick is the first observation and the hold runs from it.
     #[test]
-    fn a_hold_does_not_read_an_edge_at_the_oldest_tick() {
+    fn a_hold_reads_an_edge_at_the_oldest_tick_of_a_whole_history_only() {
         let p = pack(HELD);
         let on = |ms| snap_s(ms, 0.9, 0.0, 0.0);
-        assert_eq!(p.evaluate(&win(vec![on(0), on(250)])).bonus, 0.0);
+        assert_eq!(p.evaluate(&trimmed(vec![on(0), on(250)])).bonus, 0.0);
+        assert_eq!(p.evaluate(&trimmed(vec![on(0)])).bonus, 0.0);
+        assert_eq!(p.evaluate(&win(vec![on(0), on(250)])).bonus, 20.0);
         assert_eq!(p.evaluate(&win(vec![on(0)])).bonus, 20.0);
+    }
+
+    /// A window that lost its older ticks cannot show an edge at its oldest one: a plateau older
+    /// than the window is not a rise, however many times the window slides over it. The same ticks
+    /// read as the whole history do show one, since the state's first observation is its edge.
+    #[test]
+    fn a_trimmed_window_has_no_edge_at_its_oldest_tick() {
+        // `a` on at the oldest tick, `b` rises now: a 1 s gap in the window, a 10 s gap in truth.
+        let p = pack(
+            "rule pr:\n when becomes a high precedes within 1 second becomes b high\n then add 6 points\n because \"x\"\n",
+        );
+        let truth: Vec<Snapshot> = (0..=10)
+            .map(|s| snap_s(s, 0.9, if s == 10 { 0.9 } else { 0.0 }, 0.0))
+            .collect();
+        assert_eq!(p.evaluate(&win(truth.clone())).bonus, 0.0);
+        // The host caps its window at 2 ticks: the phantom edge of `a` at 9 s must not fire it.
+        assert_eq!(p.evaluate(&trimmed(truth[9..].to_vec())).bonus, 0.0);
+        // The same two ticks as the whole history: `a` rose at 9 s, the gap is 1 s.
+        assert_eq!(p.evaluate(&win(truth[9..].to_vec())).bonus, 6.0);
+
+        // `b`'s old plateau slides to the oldest tick: an edge there would break the absence.
+        let p = pack(
+            "rule s:\n when no becomes b high during a high\n then add 3 points\n because \"clean\"\n",
+        );
+        let slid = vec![
+            snap_s(3, 0.9, 0.9, 0.0),
+            snap_s(4, 0.9, 0.0, 0.0),
+            snap_s(5, 0.9, 0.0, 0.0),
+        ];
+        assert_eq!(p.evaluate(&trimmed(slid.clone())).bonus, 3.0);
+        // As the whole history, b's first observation IS its edge, inside a's run: broken.
+        assert_eq!(p.evaluate(&win(slid)).bonus, 0.0);
+
+        // ...and would make a real edge later in the run "not the first".
+        let p = pack(
+            "rule o:\n when becomes b high occurs while a high\n then add 5 points\n because \"x\"\n",
+        );
+        let again = vec![
+            snap_s(3, 0.9, 0.9, 0.0),
+            snap_s(4, 0.9, 0.0, 0.0),
+            snap_s(5, 0.9, 0.9, 0.0),
+        ];
+        assert_eq!(p.evaluate(&trimmed(again.clone())).bonus, 5.0);
+        assert_eq!(p.evaluate(&win(again)).bonus, 0.0);
     }
 
     /// A held rule is explained as of the tick its event fired: the branch that matched then, at
@@ -1858,6 +1957,40 @@ mod tests {
             snap3(0.9, 0.9, 0.0),
             snap3(0.9, 0.9, 0.0),
             snap3(0.0, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+    }
+
+    /// `overlapping` needs the two states to co-hold for a tick. A `second` that starts on the
+    /// tick `first` ends is Allen "meets", not "overlaps": it used to fire, the overlap `[t2,
+    /// now-1]` being empty and its negative length passing an absent bound.
+    #[test]
+    fn overlapping_needs_a_tick_of_co_holding() {
+        let p =
+            pack("rule ov:\n when a high overlapping b high\n then add 5 points\n because \"x\"\n");
+        // a runs [0,1], b starts at 2 as a ends: meets, no overlap.
+        let ctx = win(vec![
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.0, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 0.0);
+        // b starts at 1 while a still holds, a ends at 3: overlaps.
+        let ctx = win(vec![
+            snap3(0.9, 0.0, 0.0),
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.9, 0.9, 0.0),
+            snap3(0.0, 0.9, 0.0),
+        ]);
+        assert_eq!(p.evaluate(&ctx).bonus, 5.0);
+        // With a lower bound, the empty overlap must not pass it either.
+        let p = pack(
+            "rule ov:\n when a high overlapping for 1 second b high\n then add 5 points\n because \"x\"\n",
+        );
+        let ctx = win(vec![
+            snap_s(0, 0.9, 0.0, 0.0),
+            snap_s(1, 0.9, 0.0, 0.0),
+            snap_s(2, 0.0, 0.9, 0.0),
         ]);
         assert_eq!(p.evaluate(&ctx).bonus, 0.0);
     }
@@ -2078,6 +2211,8 @@ mod tests {
         // first ever observation already high: undefined -> true counts as an edge.
         ctx.window = vec![snap3(0.9, 0.0, 0.0)];
         assert_eq!(p.evaluate(&ctx).bonus, 3.0);
+        // ...but not when the host trimmed the ticks before it: it may have been on all along.
+        assert_eq!(p.evaluate(&trimmed(vec![snap3(0.9, 0.0, 0.0)])).bonus, 0.0);
         // empty window: nothing to compare, no edge.
         ctx.window = vec![];
         assert_eq!(p.evaluate(&ctx).bonus, 0.0);
