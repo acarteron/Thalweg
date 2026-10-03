@@ -203,6 +203,10 @@ tick). Where it stands:
 - **Impulses: solved by computed markers.** Today an impulse lasts a tick and a host wanting a
   duration must repeat it; derived from a counter summed over a duration (`sum of pings over 1
   second > 0`) it lasts that duration whatever the cadence.
+- **Dampeners: done** (tw-ffi 0.9.0). `dampen by F` multiplies on every tick the rule fires, so
+  its strength per second followed the cadence; `then dampen with half-life 4.3 seconds` halves
+  the score every 4.3 s while the rule fires, whatever the cadence ([rules-dsl.md](rules-dsl.md),
+  "Effect composition"). `dampen by 0.85` at 1 Hz is the half-life `ln 0.5 / ln 0.85 = 4.27 s`.
 - **Still per tick:** the drift detector (Page-Hinkley accumulates per tick). A time-aware drift is
   not planned until a host needs both drift and a variable cadence.
 
