@@ -1,7 +1,9 @@
 # Computed markers: design note
 
-Status: proposed, 2026-10-03, plan adjusted the same day after the host survey (tw-scaphe's
-remaining Rust, bp-integration's derivation verbs). Nothing here is implemented yet.
+Status: built, 2026-10-03 (tw-ffi 0.8.0), after the host survey of the same day (tw-scaphe's
+remaining Rust, bp-integration's derivation verbs). The as-built reference is
+[entities.md](entities.md), "Computed markers"; this note keeps the reasoning and the plan for the
+hosts.
 
 A `.domain` can declare a marker the host does **not** push: the domain computes it each tick,
 either from markers of the same tick (`threat = proximity * speed`, `ping = pings > 0`) or from one
@@ -206,7 +208,10 @@ tick). Where it stands:
 
 ## Work items, in order
 
-1. **Thalweg, one PR (tw-ffi 0.7.0).**
+1. **Thalweg, one PR (tw-ffi 0.8.0): done.** As planned, with two additions: `tw_config_slot_count`
+   and `tw_config_slot_name` (asked by bp-integration's migration, which counted slots itself),
+   and a `.domain` may name a marker inside a `kind` (each entity computes its own). The template
+   and the `watch.domain` example use the forms; the C smoke test covers the pushed count.
    1. `tw-lang`: grammar, resolution (unknown operand, operand declared below, categorical operand,
       duration not matching the axis, each an error with its line), pure evaluation of an
       expression, tests.

@@ -33,8 +33,10 @@
 pub mod ast;
 pub mod domain_spec;
 pub mod eval;
+pub mod formula;
 pub mod lexer;
 pub mod parser;
+pub mod refs;
 pub mod resolve;
 
 pub use ast::{
@@ -42,14 +44,16 @@ pub use ast::{
     Program, Quantifier, Selector, Span, StateExpr, Test, Timebase, Trigger, WindowQuantifier,
 };
 pub use domain_spec::{
-    DomainError, DomainSpec, Drift, EntityDecl, KindDecl, MarkerDecl, MarkerType, Meta, MetaValue,
-    Numeric, Slot, parse_domain,
+    ComputedSlot, DomainError, DomainSpec, Drift, EntityDecl, KindDecl, MarkerDecl, MarkerType,
+    Meta, MetaValue, Numeric, Slot, parse_domain,
 };
 pub use eval::{
     CompileWarning, CompiledPack, CompiledRule, EvalCtx, Explanation, Fired, Outcome, RuleRef,
     SimpleRule, Snapshot, Witness, compile,
 };
+pub use formula::{Expr, Formula, eval_expr, render_expr, render_formula};
 pub use parser::{ParseError, parse};
+pub use refs::trigger_markers;
 pub use resolve::{CompileError, IndicatorRegistry, resolve};
 
 /// Parse + resolve + compile in one step against a registry. The common entry point for a domain

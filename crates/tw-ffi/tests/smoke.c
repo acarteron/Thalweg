@@ -74,6 +74,24 @@ static const char *SQUAD_DOMAIN =
 	"\n"
 	"marker threat smoothed by 0.3 weight 0.25, drift 0.01 0.15\n";
 
+/* Un domaine dont l'hote pousse deux compteurs; le reste est calcule. */
+static const char *SONAR_DOMAIN =
+	"marker pings\n"
+	"marker losses\n"
+	"marker ping = pings > 0\n"
+	"marker strain = losses > 0, smoothed with half-life 2 seconds weight 0.4\n"
+	"marker sweep = sum of pings over 20 seconds\n";
+
+static const char *SONAR_RULES =
+	"rule heard:\n"
+	"  when ping above 0.5\n"
+	"  then add 25 points\n"
+	"  because \"ping\"\n"
+	"rule converge:\n"
+	"  when becomes sweep above 1.5\n"
+	"  then flag on converge\n"
+	"  because \"converge\"\n";
+
 static const char *SQUAD_RULES =
 	"rule contact:\n"
 	"  when drone(any) state is engaged\n"
@@ -435,6 +453,56 @@ int main(void)
 	check(hosted_engine != NULL, "les metadonnees ne genent pas la compilation");
 	tw_engine_destroy(hosted_engine);
 	tw_config_free(hosted);
+
+	/*
+	 * 15. Les MARQUEURS CALCULES: l'hote pousse ses compteurs bruts, le domaine derive le reste
+	 * (une impulsion `> 0`, un compte sur une duree). Ils ne sont pas des emplacements: le tableau
+	 * pousse a la taille de tw_config_slot_count, et leurs indices suivent.
+	 */
+	printf("\n[15] marqueurs calcules\n");
+	TwConfig *sonar = tw_config_from_domain(SONAR_DOMAIN, err, sizeof err);
+	check(sonar != NULL, "le domaine calcule se lit");
+	int32_t pushed = tw_config_slot_count(sonar);
+	check(pushed == 2, "deux emplacements pousses (pings, losses)");
+	int32_t ping = tw_config_slot_index(sonar, "ping");
+	int32_t sweep = tw_config_slot_index(sonar, "sweep");
+	check(ping == 2 && sweep == 4, "les marqueurs calcules suivent les emplacements pousses");
+	char name[32];
+	check(tw_config_slot_name(sonar, 0, name, sizeof name) == 5 && strcmp(name, "pings") == 0,
+	      "le nom d'un emplacement pousse");
+	check(tw_config_slot_name(sonar, sweep, name, sizeof name) == 5 && strcmp(name, "sweep") == 0,
+	      "et celui d'un marqueur calcule");
+	int32_t total = 0;
+	while (tw_config_slot_name(sonar, total, NULL, 0) >= 0) total++;
+	check(total == 5, "de 0 a -1, on enumere tous les marqueurs");
+	check(tw_config_slot_name(sonar, 99, name, sizeof name) == -1 && name[0] == '\0',
+	      "indice hors domaine: -1 et une chaine vide");
+	check(tw_config_slot_count(NULL) == -1, "config NULL: -1");
+	TwEngine *sonar_engine = tw_engine_create(sonar, SONAR_RULES, err, sizeof err);
+	check(sonar_engine != NULL, "le pack lit les marqueurs calcules comme les autres");
+	double two_pings[2] = {2.0, 0.0};
+	double none[2] = {0.0, 0.0};
+	double five[5] = {0, 0, 0, 0, 0};
+	check(!tw_engine_ingest(sonar_engine, "patrol", 1, five, 5, NULL),
+	      "un tableau de la taille de tous les marqueurs est refuse");
+	check(tw_engine_ingest(sonar_engine, "patrol", 1, none, 2, NULL), "deux valeurs: accepte");
+	check(tw_engine_marker(sonar_engine, "patrol", ping) == 0.0, "sans ping, ping = pings > 0 vaut 0");
+	TwVerdict sonar_v = { 0 };
+	check(tw_engine_ingest(sonar_engine, "patrol", 2, two_pings, 2, &sonar_v), "deux pings");
+	printf("      ping=%.0f sweep=%.0f score=%.1f\n", tw_engine_marker(sonar_engine, "patrol", ping),
+	       tw_engine_marker(sonar_engine, "patrol", sweep), sonar_v.score);
+	check(tw_engine_marker(sonar_engine, "patrol", ping) == 1.0, "ping = pings > 0 vaut 1");
+	check(tw_engine_marker(sonar_engine, "patrol", sweep) == 2.0, "sweep compte les deux pings");
+	check(tw_engine_has_flag(sonar_engine, "patrol", "converge"), "deux pings en 20 s: converge (front)");
+	n = tw_engine_why(sonar_engine, "patrol", why, sizeof why);
+	printf("      why: %s\n", why);
+	check(n > 0 && strstr(why, "sweep = sum of pings over 20 seconds = 2") != NULL,
+	      "l'explication imprime la derivation lue");
+	check(tw_engine_ingest(sonar_engine, "patrol", 3, two_pings, 2, NULL), "deux pings de plus");
+	check(tw_engine_marker(sonar_engine, "patrol", sweep) == 4.0, "sweep compte les quatre pings");
+	check(!tw_engine_has_flag(sonar_engine, "patrol", "converge"), "pas de nouveau front");
+	tw_engine_destroy(sonar_engine);
+	tw_config_free(sonar);
 
 	printf("\n%s (%d echec%s)\n", failures ? "ECHEC" : "TOUT PASSE", failures,
 	       failures == 1 ? "" : "s");

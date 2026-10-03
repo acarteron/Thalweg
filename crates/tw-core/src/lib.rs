@@ -20,6 +20,7 @@ pub mod fusion;
 pub mod rules;
 pub mod source;
 pub mod stats;
+pub mod window_sum;
 
 pub use config::{level_label, level_of};
 pub use domain::{Domain, Event};
@@ -29,3 +30,4 @@ pub use engine::Engine;
 pub use fusion::{Fused, Part, fuse, fuse_parts};
 pub use rules::{Rule, RulePack, RuleTrigger};
 pub use source::EventSource;
+pub use window_sum::WindowSum;

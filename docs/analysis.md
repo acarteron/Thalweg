@@ -225,13 +225,12 @@ Game-side limits:
 
 - **Threshold reachability.** The Unreal host notes a threshold that was unreachable at the game's
   real pace for months; nothing checks this automatically.
-- **Counts and arithmetic need code.** Aggregation is a deliberate non-goal of the DSL ("all
-  aggregation lives in the domain indicators", [rules-dsl.md](rules-dsl.md)), and the generic domain
-  computes nothing between markers, so tw-scaphe computes `sweep` (pings in the last 20 s) in Rust,
-  bp-integration keeps `crew-size`, its `full` constants and its derived values in C++, and a
-  product such as `threat = proximity x speed` would also be the game's. A host using the C ABI has
-  no way to declare either. Computed markers in the domain are designed, not shipped
-  ([computed-markers.md](computed-markers.md)).
+- **Hosts still derive by hand.** Aggregation is a deliberate non-goal of the DSL ("all
+  aggregation lives in the domain indicators", [rules-dsl.md](rules-dsl.md)); since tw-ffi 0.8.0 a
+  `.domain` computes its own markers instead (`ping = pings > 0`, `sweep = sum of pings over 20
+  seconds`, [entities.md](entities.md), "Computed markers"), but no host uses them yet: tw-scaphe
+  still counts `sweep` in Rust, bp-integration keeps its derivation verbs and `full` constants in
+  C++ ([computed-markers.md](computed-markers.md)).
 - **An entity earns its slots with a rule.** The Unreal migration declared and fed twenty-four drone
   slots per squad that no rule reads: 72 values per squad per tick, kept for the window and written
   to every recording, for no verdict. The guidance is in [entities.md](entities.md): declare a kind
@@ -470,13 +469,14 @@ from a CI release.
 - [x] Move the generic marker-driven domain out of `tw-ffi` into its own crate, `tw-markers`, so a
   Rust host no longer depends on the C layer for it (reported by tw-scaphe). `tw-ffi` re-exports it.
   Done in #35.
-- [ ] Computed markers in the `.domain`: arithmetic between markers of one tick (`threat =
+- [x] Computed markers in the `.domain`: arithmetic between markers of one tick (`threat =
   proximity * speed`, `ping = pings > 0`) and sums over a duration (`sweep = sum of pings over 20
   seconds`), declared next to smoothing and drift; the grammar in `tw-lang`, the sum primitive in
-  `tw-core`, the execution in `tw-markers` ([computed-markers.md](computed-markers.md)).
-  Aggregation stays out of the rules, as the DSL spec requires. tw-scaphe is the pilot: done when
-  it pushes raw counters only and drops its Rust `Sweep`; bp-integration follows as a step of its
-  own, dropping `crew-size` and its derived values from its C++.
+  `tw-core`, the execution in `tw-markers` ([computed-markers.md](computed-markers.md)). Shipped in
+  tw-ffi 0.8.0, with `tw_config_slot_count` and `tw_config_slot_name`.
+- [ ] Hosts adopt computed markers. tw-scaphe is the pilot: done when it pushes raw counters only
+  and drops its Rust `Sweep`; bp-integration follows as a step of its own, dropping `crew-size`
+  and its derived values from its C++.
 - [ ] Check the C header's function signatures, not only the symbols and the `TwVerdict` layout
   (e.g. cbindgen in check mode). Done when a changed parameter list fails CI.
 - [ ] Threshold reachability report on recorded sessions, reusing the scenario format. Done when an

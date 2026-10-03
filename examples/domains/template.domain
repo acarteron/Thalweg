@@ -61,6 +61,16 @@ marker kill-rate smoothed by 0.25 weight 0.6, drift 0.02 0.3 restart
   with from [kills, damage_dealt], as rate, window 4, full kills_per_second_full
 marker under-fire smoothed by 0.4 weight 0.4
 
+# --- computed markers: derived by the domain, never pushed ------------------------------------
+#
+# `marker <name> = <formula>` reads markers declared ABOVE it (numeric, of the same subject) and
+# takes clauses like any other marker. Operations: + - * /, min(a, b), max(a, b), one comparison
+# `a > b` (1 or 0), parentheses, numbers, and `sum of <marker> over <duration>`. A computed marker
+# is NOT a slot: the host does not push it, and its index comes after every pushed slot (the pack
+# and tw_engine_marker still find it by name). When a rule that read it fires, the explanation
+# prints its derivation (`pressure = min(1, kill-rate + under-fire) = 0.7`).
+marker pressure = min(1, kill-rate + under-fire)
+
 # --- domain-level settings (optional, each at most once) ---------------------------------------
 #
 # `window <ticks>`: how many ticks of history the windowed and temporal rules can see. It must
