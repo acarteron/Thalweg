@@ -11,8 +11,8 @@
 //! pushes numbers.
 //!
 //! It is a domain like `tw-gambling` and `tw-fraud`, so it sits next to them on top of `tw-core`,
-//! not inside it: the core keeps the stream, the primitives and the language (the `.domain` parser
-//! included), this crate wires them from a declaration. A Rust host depends on it directly; a C or
+//! not inside it: the core keeps the stream and the primitives, `tw-lang` the languages (the
+//! `.domain` parser included), and this crate wires them from a declaration. A Rust host depends on it directly; a C or
 //! C++ host reaches the same code through `tw-ffi`, which re-exports it as `tw_ffi::domain`.
 //!
 //! What stays in the core, and this is the point: the PRIMITIVES. Smoothing, drift detection,
@@ -26,11 +26,11 @@
 
 use std::collections::HashMap;
 
-use tw_core::dsl::{
+use tw_core::{Domain, Ema, Event, PageHinkley, fuse_parts, half_life_alpha};
+use tw_lang::{
     AxisLength, CompiledPack, DomainSpec, EvalCtx, IndicatorRegistry, MarkerType, Snapshot,
     Timebase,
 };
-use tw_core::{Domain, Ema, Event, PageHinkley, fuse_parts, half_life_alpha};
 
 /// How the core maintains one marker across the stream.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -445,7 +445,7 @@ impl MarkerDomain {
         config.validate()?;
         let pack = {
             let registry = Registry(&config);
-            tw_core::dsl::compile_str(rules_src, &registry).map_err(|e| e.to_string())?
+            tw_lang::compile_str(rules_src, &registry).map_err(|e| e.to_string())?
         };
         // The lengths of the config are written in seconds or in units; the pack says which axis
         // the host stamps. Converted once here, and a mismatch (seconds on a `units` axis, or the
@@ -699,7 +699,7 @@ rule warm:
     /// second 1, pushed `hz` times a second. A pushed value stands for the interval since the
     /// previous tick, so the step is `ts > 1000`: both cadences then see heat 1 over (1 s, 2 s].
     fn timed_run(hz: i64, seconds: i64) -> Vec<(f64, f64)> {
-        let spec = tw_core::dsl::parse_domain(TIMED_DOMAIN).unwrap();
+        let spec = tw_lang::parse_domain(TIMED_DOMAIN).unwrap();
         let domain = MarkerDomain::new(Config::from_domain(spec), TIMED_RULES).unwrap();
         let mut engine = Engine::new(domain);
         let mut out = Vec::new();
@@ -767,7 +767,7 @@ rule warm:
              because \"spike\"\nrule warm:",
         );
         let load = |rules: &str| {
-            let spec = tw_core::dsl::parse_domain(TIMED_DOMAIN).unwrap();
+            let spec = tw_lang::parse_domain(TIMED_DOMAIN).unwrap();
             MarkerDomain::new(Config::from_domain(spec), rules)
         };
         // TIMED_DOMAIN keeps 3 seconds.
@@ -794,7 +794,7 @@ rule worn:
   because \"worn\"
 ";
         let load = |domain: &str, rules: &str| {
-            let spec = tw_core::dsl::parse_domain(domain).unwrap();
+            let spec = tw_lang::parse_domain(domain).unwrap();
             MarkerDomain::new(Config::from_domain(spec), rules)
         };
         let domain = load(CYCLES, RULES).expect("units with units");
@@ -846,7 +846,7 @@ rule worn:
     /// A window declared as a duration keeps the ticks younger than it, whatever their number.
     #[test]
     fn a_window_span_keeps_a_duration_of_ticks() {
-        let spec = tw_core::dsl::parse_domain(TIMED_DOMAIN).unwrap();
+        let spec = tw_lang::parse_domain(TIMED_DOMAIN).unwrap();
         let config = Config::from_domain(spec);
         assert_eq!(
             (config.window_span, config.window_cap),
@@ -1099,12 +1099,11 @@ rule spree:
     #[test]
     fn a_domain_config_takes_its_window_and_score_smoothing() {
         let plain = "kind drone:\n  marker state is one of [idle, busy]\nentity d1 is drone\n";
-        let spec = tw_core::dsl::parse_domain(plain).expect("le domaine doit se lire");
+        let spec = tw_lang::parse_domain(plain).expect("le domaine doit se lire");
         let cfg = Config::from_domain(spec);
         assert_eq!((cfg.window_cap, cfg.score_alpha), (64, 0.25));
-        let spec =
-            tw_core::dsl::parse_domain(&format!("{plain}window 12\nscore smoothed by 0.6\n"))
-                .expect("le domaine doit se lire");
+        let spec = tw_lang::parse_domain(&format!("{plain}window 12\nscore smoothed by 0.6\n"))
+            .expect("le domaine doit se lire");
         let cfg = Config::from_domain(spec);
         assert_eq!((cfg.window_cap, cfg.score_alpha), (12, 0.6));
     }
@@ -1114,7 +1113,7 @@ rule spree:
     #[test]
     fn a_domain_config_takes_its_drift_restart_policy() {
         let policy = |clause: &str| {
-            let spec = tw_core::dsl::parse_domain(&format!("marker load drift 0.02 1.0{clause}\n"))
+            let spec = tw_lang::parse_domain(&format!("marker load drift 0.02 1.0{clause}\n"))
                 .expect("le domaine doit se lire");
             Config::from_domain(spec)
                 .drift
@@ -1138,7 +1137,7 @@ marker spike with as impulse
 host retry 2
 ";
         let run = |text: &str| {
-            let spec = tw_core::dsl::parse_domain(text).expect("le domaine doit se lire");
+            let spec = tw_lang::parse_domain(text).expect("le domaine doit se lire");
             let domain =
                 MarkerDomain::new(Config::from_domain(spec), RULES).expect("le pack doit compiler");
             let mut engine = Engine::new(domain);
@@ -1163,7 +1162,7 @@ host retry 2
     /// pack would otherwise compile against one table while the host pushes another.
     #[test]
     fn a_domain_config_must_mirror_its_slots() {
-        let spec = tw_core::dsl::parse_domain(
+        let spec = tw_lang::parse_domain(
             "kind drone:\n  marker state is one of [idle, busy]\nentity d1 is drone\nmarker load\n",
         )
         .expect("le domaine doit se lire");

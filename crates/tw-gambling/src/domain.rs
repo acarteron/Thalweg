@@ -10,8 +10,8 @@ use crate::features::DailyFeatures;
 use crate::indicators::{self, Indicator, IndicatorVector};
 use crate::{messages, rules};
 use std::collections::VecDeque;
-use tw_core::dsl::{CompiledPack, EvalCtx, Snapshot};
 use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
+use tw_lang::{CompiledPack, EvalCtx, Snapshot};
 
 /// Calendar days of per-day features kept. The history holds ONE entry per calendar day (days
 /// without any event are padded in as zero-activity days, see `Domain::ingest`), so every window
@@ -297,11 +297,8 @@ impl Gambling {
 
     /// Compiles DSL source against the gambling indicator registry and builds a DSL-driven domain.
     /// This is the runtime rule-loading entry point: hand it rule text read at runtime.
-    pub fn from_dsl_str(
-        cfg: GamblingConfig,
-        src: &str,
-    ) -> Result<Self, tw_core::dsl::CompileDslError> {
-        let pack = tw_core::dsl::compile_str(src, &rules::GamblingRegistry)?;
+    pub fn from_dsl_str(cfg: GamblingConfig, src: &str) -> Result<Self, tw_lang::CompileDslError> {
+        let pack = tw_lang::compile_str(src, &rules::GamblingRegistry)?;
         Ok(Self::from_dsl(cfg, pack))
     }
 
@@ -811,7 +808,7 @@ mod tests {
         // corroboration gate exactly: the same multiplier on the same indicator vectors. This is
         // the "gate re-expressed in the DSL, verified equal" proof.
         use crate::rules::{DSL_SOURCE, GamblingRegistry};
-        use tw_core::dsl::{EvalCtx, compile_str};
+        use tw_lang::{EvalCtx, compile_str};
 
         struct VecCtx([f64; 10]);
         impl EvalCtx for VecCtx {

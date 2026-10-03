@@ -14,4 +14,5 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 tw-core = { path = "../tw-core" }
+tw-lang = { path = "../tw-lang" }
 tw-markers = { path = "../tw-markers" }

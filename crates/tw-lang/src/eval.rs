@@ -14,7 +14,7 @@
 //!   4. band.
 //!
 //! [`Outcome`] returns the bonus and the dampen product so the caller composes steps 2-4, with
-//! [`crate::fuse_parts`] then [`crate::Fused::scale`] (the same formula `fuse` uses). A
+//! `tw_core::fuse_parts` then `tw_core::Fused::scale` (the same formula `fuse` uses). A
 //! `Flag` does not touch the score; it appears in [`Outcome::flags`].
 
 use super::ast::*;
@@ -101,11 +101,11 @@ pub struct CompiledPack {
     /// Carried so a HOST can check that what it stamps its events with is what the pack was
     /// written against, and so provenance renders in the unit the author wrote.
     pub timebase: Timebase,
-    /// Marker names by index (see [`crate::dsl::ast::Program::marker_names`]), used only to render
+    /// Marker names by index (see [`crate::ast::Program::marker_names`]), used only to render
     /// provenance. Carried from the resolver so [`CompiledPack::explain`] can name what matched.
     pub marker_names: Vec<String>,
     /// The value set of each categorical marker (see
-    /// [`crate::dsl::ast::Program::marker_values`]), used only to render provenance: a witness
+    /// [`crate::ast::Program::marker_values`]), used only to render provenance: a witness
     /// reads `state is engaged`, not the code.
     pub marker_values: Vec<Vec<String>>,
     /// What the pack declares that [`compile`] validated but [`CompiledPack::evaluate`] does not
@@ -1196,7 +1196,7 @@ fn eval_windowed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{parser::parse, resolve::*};
+    use crate::{parser::parse, resolve::*};
 
     struct Toy {
         markers: Vec<f64>,

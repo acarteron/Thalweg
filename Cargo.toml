@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/tw-core",
+    "crates/tw-lang",
     "crates/tw-eval",
     "crates/tw-gambling",
     "crates/tw-fraud",

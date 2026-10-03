@@ -1,0 +1,18 @@
+[package]
+name = "tw-lang"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "The Thalweg languages: .domain (what exists in a subject) and .rules (what to decide). Pure, deterministic, no I/O, no dependency."
+# `benches/bench_gen.rs` is a shared module included by the bench, the golden test and the latency
+# example, NOT a bench target of its own. Disable auto-discovery so cargo does not build it as one.
+autobenches = false
+
+[dependencies]
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "eval"
+harness = false

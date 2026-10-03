@@ -9,7 +9,7 @@
 //! lets the golden test assert an optimisation reproduces the reference `Outcome` bit for bit.
 #![allow(dead_code)] // Each includer (bench / test) uses a different subset of these helpers.
 
-use tw_core::dsl::{CompiledPack, EvalCtx, IndicatorRegistry, Outcome, Snapshot, compile_str};
+use tw_lang::{CompiledPack, EvalCtx, IndicatorRegistry, Outcome, Snapshot, compile_str};
 
 // ---- PRNG -------------------------------------------------------------------------------------
 

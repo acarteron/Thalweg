@@ -52,7 +52,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tw_core::Engine;
 
 use domain::{Config, DriftSpec, MarkerDomain, MarkerSpec, Sample, Smoothing, Verdict};
-use tw_core::dsl::{MetaValue, parse_domain};
+use tw_lang::{MetaValue, parse_domain};
 
 /// A domain under construction. Built up call by call, consumed by [`tw_engine_create`].
 pub struct TwConfig {
@@ -1055,7 +1055,7 @@ unsafe fn clear_cstr(buf: *mut c_char, cap: usize) {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use tw_core::dsl::AxisLength;
+    use tw_lang::AxisLength;
 
     thread_local! {
         /// Makes the next `tw_engine_ingest` on this thread panic AFTER the core has updated the

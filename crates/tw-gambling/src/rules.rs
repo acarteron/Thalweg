@@ -2,14 +2,14 @@
 //! config. Each rule maps an indicator threshold to a named trigger and a score bonus.
 //!
 //! [`default_pack`] is the hand-written form. The equivalent declarative form lives in
-//! `rules/gambling.rules` and compiles, via [`tw_core::dsl`], to exactly these rules (plus a
+//! `rules/gambling.rules` and compiles, via [`tw_lang`], to exactly these rules (plus a
 //! compound tail the hand-written pack does not carry). [`GamblingRegistry`] is the name->index
 //! bridge the DSL resolves against, and the tests below prove the compiled simple rules and the
 //! bonus cap match this pack byte for byte - i.e. the hand-written vector is now redundant.
 
 use crate::indicators::Indicator;
-use tw_core::dsl::IndicatorRegistry;
 use tw_core::{Rule, RulePack};
+use tw_lang::IndicatorRegistry;
 
 /// Maps the DSL's kebab-case marker names to the gambling indicator indices. This is the only
 /// gambling-specific glue the rules DSL needs; everything else is domain-agnostic in the core.
@@ -92,7 +92,7 @@ pub const DSL_SOURCE: &str = include_str!("../../../examples/rules/gambling.rule
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tw_core::dsl::compile_str;
+    use tw_lang::compile_str;
 
     #[test]
     fn dsl_parses_and_resolves() {
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn dsl_channel_weights_match_runtime() {
         use crate::GamblingConfig;
-        use tw_core::dsl::{parse, resolve};
+        use tw_lang::{parse, resolve};
 
         let prog = resolve(&parse(DSL_SOURCE).unwrap(), &GamblingRegistry).unwrap();
 

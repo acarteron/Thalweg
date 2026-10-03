@@ -1,28 +1,28 @@
-# tw-core evaluator: benchmark baselines
+# tw-lang evaluator: benchmark baselines
 
 Baselines for `CompiledPack::evaluate`. Two complementary views, both CEP-style (Flink / Esper /
 NEXMark report the same pair) - never a single-call time, which at these sizes is tens of
 nanoseconds, at/below the noise floor on a laptop and not significant:
 
-- **throughput** (events/second) - `crates/tw-core/benches/eval.rs` (criterion). Each measured
+- **throughput** (events/second) - `crates/tw-lang/benches/eval.rs` (criterion). Each measured
   iteration replays a whole `L`-tick stream, so every point is millisecond-scale and robust.
-- **latency tail** (p50 / p99 / p99.9 / max, per event) - `crates/tw-core/examples/latency.rs`.
+- **latency tail** (p50 / p99 / p99.9 / max, per event) - `crates/tw-lang/examples/latency.rs`.
 
 Fill these in from a clean `main` BEFORE any optimisation, then re-measure per step. The determinism
-gate (`crates/tw-core/tests/determinism_golden.rs`) must stay green at every step.
+gate (`crates/tw-lang/tests/determinism_golden.rs`) must stay green at every step.
 
 ## How to run
 
 ```sh
 # Throughput baseline (archives JSON/HTML under target/criterion/):
-cargo bench -p tw-core --bench eval
-cargo bench -p tw-core --bench eval -- "throughput/simple"   # one group, faster
+cargo bench -p tw-lang --bench eval
+cargo bench -p tw-lang --bench eval -- "throughput/simple"   # one group, faster
 
 # Latency + throughput tail (CEP-style p50/p99/p99.9), release:
-cargo run  -p tw-core --release --example latency
+cargo run  -p tw-lang --release --example latency
 
 # Determinism gate (must pass after every change):
-cargo test -p tw-core --test determinism_golden
+cargo test -p tw-lang --test determinism_golden
 ```
 
 ## Why stream replay, not single calls

@@ -1116,7 +1116,7 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{CompileDslError, EvalCtx, Snapshot, compile_str, compile_with_domain};
+    use crate::{CompileDslError, EvalCtx, Snapshot, compile_str, compile_with_domain};
 
     /// The design note's example, verbatim.
     const SQUAD: &str = "\

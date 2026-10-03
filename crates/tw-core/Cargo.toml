@@ -3,16 +3,6 @@ name = "tw-core"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
-description = "Explainable risky-gambling detection core. Pure, deterministic, no I/O."
-# `benches/bench_gen.rs` is a shared module included by the bench and the golden test, NOT a
-# bench target of its own. Disable auto-discovery so cargo does not try to build it as one.
-autobenches = false
+description = "Generic per-subject event-stream core: Engine, Domain, detection primitives. Pure, deterministic, no I/O."
 
 [dependencies]
-
-[dev-dependencies]
-criterion = "0.8.2"
-
-[[bench]]
-name = "eval"
-harness = false

@@ -239,9 +239,9 @@ degrades exactly as the pack grows: with six markers you can decode `m4`; with t
 **Cause.** `resolve` replaces marker names with registry indices at compile time, and nothing
 carries the names forward, so the renderer has only the number left:
 
-- `crates/tw-core/src/dsl/eval.rs:235` - `detail: format!("m{} >= {:.2}", r.marker, r.threshold)`
-- `crates/tw-core/src/dsl/eval.rs:397` - `Predicate::Marker { .. } => format!("m{marker}{}", ...)`
-- `crates/tw-core/src/dsl/eval.rs:402` - `AbovePopQuantile { .. } => format!("m{marker}>quantile{q}")`
+- `crates/tw-lang/src/eval.rs:235` - `detail: format!("m{} >= {:.2}", r.marker, r.threshold)`
+- `crates/tw-lang/src/eval.rs:397` - `Predicate::Marker { .. } => format!("m{marker}{}", ...)`
+- `crates/tw-lang/src/eval.rs:402` - `AbovePopQuantile { .. } => format!("m{marker}>quantile{q}")`
 
 **Fix.** Carry the name table into `CompiledPack` at resolve time (a `Box<[String]>` indexed the
 same way the registry indexes markers) and have the renderers look names up, falling back to

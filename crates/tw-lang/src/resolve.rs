@@ -1269,7 +1269,7 @@ fn resolve_predicate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::parser::parse;
+    use crate::parser::parse;
 
     /// A toy two-marker registry: `a` -> 0, `b` -> 1.
     struct Toy;
@@ -1606,8 +1606,8 @@ entity p2 is presence with location hall
 marker kill-rate
 ";
 
-    fn fleet() -> crate::dsl::DomainSpec {
-        crate::dsl::parse_domain(FLEET).unwrap()
+    fn fleet() -> crate::DomainSpec {
+        crate::parse_domain(FLEET).unwrap()
     }
 
     fn on_fleet(src: &str) -> Result<Program<Resolved>, CompileError> {
@@ -2060,7 +2060,7 @@ rule c:
     /// categorical group `is high` is the value, as on one marker.
     #[test]
     fn a_value_named_high_is_a_value_on_a_categorical_group() {
-        let spec = crate::dsl::parse_domain(
+        let spec = crate::parse_domain(
             "kind gauge:\n  marker band is one of [low, high]\nentity g1 is gauge\nentity g2 is gauge\n",
         )
         .unwrap();
