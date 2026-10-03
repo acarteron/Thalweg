@@ -6,8 +6,9 @@
 //! [`parse_domain`] turns the text into a [`DomainSpec`]: the declarations as written, plus a
 //! flattened SLOT table, one slot per subject marker and per (entity, kind marker), in declaration
 //! order. That order is the order a host pushes values in. Two optional domain-level settings,
-//! `window <ticks>` and `score smoothed by <alpha>`, say how much history the engine keeps and how
-//! fast the verdict moves. The spec implements
+//! `window` and `score smoothed`, say how much history the engine keeps and how fast the verdict
+//! moves, each either per tick (`window 96`, `score smoothed by 0.5`) or on the time axis
+//! (`window 96 seconds`, `score smoothed with half-life 1 second`). The spec implements
 //! [`IndicatorRegistry`], so a pack compiles against it directly ([`super::compile_with_domain`]).
 //!
 //! The text may also carry HOST METADATA: a `with` clause on a marker (`with from damage_dealt, as
@@ -112,9 +113,13 @@ fn meta_get<'a>(meta: &'a Meta, key: &str) -> Option<&'a MetaValue> {
 /// their own indicators); a configured engine (the C ABI) applies them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Numeric {
-    /// `smoothed by <alpha>`: an exponential moving average with this factor, in `(0, 1]`.
-    /// `None` is a raw marker, used as pushed.
+    /// `smoothed by <alpha>`: an exponential moving average with this factor per TICK, in
+    /// `(0, 1]`. `None` (with no `half_life`) is a raw marker, used as pushed.
     pub alpha: Option<f64>,
+    /// `smoothed with half-life <duration>`: an exponential moving average on the TIME axis, in
+    /// seconds, finite and `> 0`. The weight of a value halves every `half_life` seconds whatever
+    /// the push cadence. At most one of `alpha` and `half_life` is set.
+    pub half_life: Option<f64>,
     /// `weight <w>`: the marker's share of the base score. `0.0` (the default) feeds rules only.
     pub weight: f64,
     /// `drift <delta> <lambda>`: the drift detector watches this marker. At most one slot of a
@@ -222,10 +227,17 @@ pub struct DomainSpec {
     /// an integer in `1 ..= u32::MAX`. `None` when the text does not say, and the engine keeps its
     /// default.
     pub window: Option<usize>,
+    /// `window <duration>` (`window 96 seconds`): how much TIME of history the windowed and
+    /// temporal operators can see, in seconds, finite and `> 0`. At most one of `window` and
+    /// `window_span` is set.
+    pub window_span: Option<f64>,
     /// `score smoothed by <alpha>`: the smoothing of the fused score itself (how fast the verdict
-    /// may move), in `(0, 1]`. `None` when the text does not say, and the engine keeps its
+    /// may move), in `(0, 1]` per tick. `None` when the text does not say, and the engine keeps its
     /// default.
     pub score_alpha: Option<f64>,
+    /// `score smoothed with half-life <duration>`: the same smoothing on the time axis, in seconds,
+    /// finite and `> 0`. At most one of `score_alpha` and `score_half_life` is set.
+    pub score_half_life: Option<f64>,
     /// `host <key> <value>` lines: domain-level host metadata, in file order, keys unique. Stored
     /// verbatim, never interpreted.
     pub host: Meta,
@@ -332,10 +344,37 @@ pub fn parse_domain(src: &str) -> Result<DomainSpec, DomainError> {
 /// The domain-level settings, each declared at most once, with the line that declared it.
 #[derive(Default)]
 struct Settings {
-    window: Option<(usize, usize)>,
-    score_alpha: Option<(f64, usize)>,
+    window: Option<(Window, usize)>,
+    score_alpha: Option<(Smoothing, usize)>,
     /// `host` lines: key, value, line.
     host: Vec<(String, MetaValue, usize)>,
+}
+
+/// A `window` setting: a count of ticks, or a duration in seconds.
+#[derive(Clone, Copy)]
+enum Window {
+    Ticks(usize),
+    Seconds(f64),
+}
+
+/// A smoothing clause: a factor per tick (`smoothed by`), or a half-life in seconds (`smoothed
+/// with half-life`).
+#[derive(Clone, Copy)]
+enum Smoothing {
+    Alpha(f64),
+    HalfLife(f64),
+}
+
+/// How many seconds one unit of a duration is. Singular and plural, as in the rules (`for at least 1
+/// second`, `within 20 seconds`).
+fn unit_seconds(word: &str) -> Option<f64> {
+    match word {
+        "millisecond" | "milliseconds" => Some(0.001),
+        "second" | "seconds" => Some(1.0),
+        "minute" | "minutes" => Some(60.0),
+        "hour" | "hours" => Some(3600.0),
+        _ => None,
+    }
 }
 
 /// A top-level declaration, kept in file order for the slot table.
@@ -502,7 +541,8 @@ impl Parser {
     }
 
     /// `window <ticks>`: an integer of ticks, at least 1, at most `u32::MAX` (what the C setter
-    /// `tw_config_set_window` takes). Declared at most once.
+    /// `tw_config_set_window` takes). Or `window <duration>` (`window 96 seconds`): a span of the
+    /// time axis, whatever the push cadence. Declared at most once.
     fn window(&mut self) -> Result<(), DomainError> {
         let line = self.line();
         self.expect_word("window")?;
@@ -513,6 +553,14 @@ impl Parser {
             );
         }
         let n = self.number("a window length in ticks")?;
+        if let Some(unit) = self.peek_word().and_then(unit_seconds) {
+            self.pos += 1;
+            if n <= 0.0 {
+                return err_at(line, format!("window {n} is not a duration above 0"));
+            }
+            self.settings.window = Some((Window::Seconds(n * unit), line));
+            return Ok(());
+        }
         if n.fract() != 0.0 || n < 1.0 || n > f64::from(u32::MAX) {
             return err_at(
                 line,
@@ -522,35 +570,66 @@ impl Parser {
                 ),
             );
         }
-        self.settings.window = Some((n as usize, line));
+        self.settings.window = Some((Window::Ticks(n as usize), line));
         Ok(())
     }
 
     /// `score smoothed by <alpha>`: the smoothing of the fused score, in `(0, 1]` (what the C
-    /// setter `tw_config_set_score_alpha` accepts). Declared at most once.
+    /// setter `tw_config_set_score_alpha` accepts). Or `score smoothed with half-life <duration>`,
+    /// on the time axis. Declared at most once.
     fn score(&mut self) -> Result<(), DomainError> {
         let line = self.line();
         self.expect_word("score")?;
         self.expect_word("smoothed")?;
-        self.expect_word("by")?;
         if let Some((_, at)) = self.settings.score_alpha {
             return err_at(
                 line,
-                format!("'score smoothed by' is declared twice (first at line {at})"),
+                format!("'score smoothed' is declared twice (first at line {at})"),
             );
         }
-        let a = self.number("a smoothing factor")?;
-        if !(a > 0.0 && a <= 1.0) {
-            return err_at(
-                line,
-                format!(
-                    "score smoothing factor {a} is outside (0, 1] (0 freezes the score, above 1 \
-                     it overshoots)"
-                ),
-            );
-        }
-        self.settings.score_alpha = Some((a, line));
+        let smoothing = self.smoothing("score ")?;
+        self.settings.score_alpha = Some((smoothing, line));
         Ok(())
+    }
+
+    /// What follows `smoothed`: `by <alpha>`, an alpha in `(0, 1]` per tick, or `with half-life
+    /// <duration>`, a half-life above 0 on the time axis. `what` prefixes the errors (`score `,
+    /// `marker 'm': `).
+    fn smoothing(&mut self, what: &str) -> Result<Smoothing, DomainError> {
+        let line = self.line();
+        if self.eat_word("by") {
+            let a = self.number("a smoothing factor")?;
+            if !(a > 0.0 && a <= 1.0) {
+                return err_at(
+                    line,
+                    format!(
+                        "{what}smoothing factor {a} is outside (0, 1] (0 freezes the average, \
+                         above 1 it overshoots)"
+                    ),
+                );
+            }
+            return Ok(Smoothing::Alpha(a));
+        }
+        if self.eat_word("with") {
+            self.expect_word("half-life")?;
+            let n = self.number("a half-life")?;
+            let Some(unit) = self.peek_word().and_then(unit_seconds) else {
+                return self.err(format!(
+                    "expected a time unit after the half-life (milliseconds / seconds / minutes / \
+                     hours), found {}",
+                    self.describe()
+                ));
+            };
+            self.pos += 1;
+            if n <= 0.0 {
+                return err_at(line, format!("{what}half-life {n} is not above 0"));
+            }
+            return Ok(Smoothing::HalfLife(n * unit));
+        }
+        self.err(format!(
+            "expected 'by <factor>' or 'with half-life <duration>' after 'smoothed', found {}",
+            self.describe()
+        ))
     }
 
     /// `host <key> <value>`: one domain-level host metadata entry. Keys are unique across the
@@ -749,21 +828,10 @@ impl Parser {
                 }
                 "smoothed" => {
                     self.pos += 1;
-                    self.expect_word("by")?;
                     if alpha.is_some() {
                         return err_at(at, twice());
                     }
-                    let a = self.number("a smoothing factor")?;
-                    if !(a > 0.0 && a <= 1.0) {
-                        return err_at(
-                            at,
-                            format!(
-                                "marker '{name}': smoothing factor {a} is outside (0, 1] \
-                                 (0 freezes the average, above 1 it overshoots)"
-                            ),
-                        );
-                    }
-                    alpha = Some(a);
+                    alpha = Some(self.smoothing(&format!("marker '{name}': "))?);
                     maintenance.get_or_insert(("smoothed", at));
                 }
                 "with" => {
@@ -835,7 +903,14 @@ impl Parser {
                 MarkerType::Categorical(values)
             }
             None => MarkerType::Numeric(Numeric {
-                alpha,
+                alpha: match alpha {
+                    Some(Smoothing::Alpha(a)) => Some(a),
+                    _ => None,
+                },
+                half_life: match alpha {
+                    Some(Smoothing::HalfLife(h)) => Some(h),
+                    _ => None,
+                },
                 weight: weight.unwrap_or(0.0),
                 drift,
             }),
@@ -1013,8 +1088,22 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
         kinds,
         entities,
         markers,
-        window: settings.window.map(|(n, _)| n),
-        score_alpha: settings.score_alpha.map(|(a, _)| a),
+        window: match settings.window {
+            Some((Window::Ticks(n), _)) => Some(n),
+            _ => None,
+        },
+        window_span: match settings.window {
+            Some((Window::Seconds(s), _)) => Some(s),
+            _ => None,
+        },
+        score_alpha: match settings.score_alpha {
+            Some((Smoothing::Alpha(a), _)) => Some(a),
+            _ => None,
+        },
+        score_half_life: match settings.score_alpha {
+            Some((Smoothing::HalfLife(h), _)) => Some(h),
+            _ => None,
+        },
         host: settings.host.into_iter().map(|(k, v, _)| (k, v)).collect(),
         slots,
         by_name,
@@ -1066,6 +1155,7 @@ marker under-fire smoothed by 0.4 weight 0.4
     fn numeric(alpha: Option<f64>, weight: f64, drift: Option<(f64, f64)>) -> MarkerType {
         MarkerType::Numeric(Numeric {
             alpha,
+            half_life: None,
             weight,
             drift: drift.map(|(delta, lambda)| Drift {
                 delta,
@@ -1397,6 +1487,68 @@ marker under-fire smoothed by 0.4 weight 0.4
         );
     }
 
+    /// Durations put the smoothing and the window on the time axis: a half-life or a span, stored
+    /// in seconds whatever the unit written. A number alone after `window` still counts ticks.
+    #[test]
+    fn half_lives_and_window_spans_are_durations() {
+        let d = parse_domain(
+            "marker a smoothed with half-life 2.5 seconds weight 1\n\
+             marker b smoothed with half-life 500 milliseconds\n\
+             window 2 minutes\n\
+             score smoothed with half-life 1 second\n",
+        )
+        .unwrap();
+        let numeric = |i: usize| match &d.markers[i].ty {
+            MarkerType::Numeric(n) => *n,
+            MarkerType::Categorical(_) => panic!("numeric"),
+        };
+        assert_eq!(
+            (numeric(0).alpha, numeric(0).half_life, numeric(0).weight),
+            (None, Some(2.5), 1.0)
+        );
+        assert_eq!(numeric(1).half_life, Some(0.5));
+        assert_eq!((d.window, d.window_span), (None, Some(120.0)));
+        assert_eq!((d.score_alpha, d.score_half_life), (None, Some(1.0)));
+
+        // A unit only reads as one right after the number: a marker called `seconds` stays one.
+        let d = parse_domain("window 96\nmarker seconds\n").unwrap();
+        assert_eq!((d.window, d.window_span), (Some(96), None));
+        assert_eq!(slot_names(&d), ["seconds"]);
+
+        assert_fails(
+            "marker a smoothed with half-life 0 seconds\n",
+            1,
+            "half-life 0 is not above 0",
+        );
+        assert_fails(
+            "marker a smoothed with half-life 2\n",
+            1,
+            "expected a time unit",
+        );
+        assert_fails("marker a smoothed with from x\n", 1, "expected 'half-life'");
+        assert_fails(
+            "marker a smoothed by 0.5 smoothed with half-life 1 second\n",
+            1,
+            "declares 'smoothed' twice",
+        );
+        assert_fails(
+            "marker s is one of [x, y] smoothed with half-life 1 second\n",
+            1,
+            "cannot take 'smoothed'",
+        );
+        assert_fails("window 0 seconds\n", 1, "is not a duration above 0");
+        assert_fails(
+            "window 4 seconds\nwindow 8\n",
+            2,
+            "'window' is declared twice (first at line 1)",
+        );
+        assert_fails(
+            "score smoothed with half-life 0 seconds\n",
+            1,
+            "score half-life 0 is not above 0",
+        );
+    }
+
     #[test]
     fn window_and_score_smoothing_are_optional_settings() {
         // Absent: the engine keeps its defaults.
@@ -1445,7 +1597,7 @@ marker under-fire smoothed by 0.4 weight 0.4
         assert_fails(
             "score smoothed by 0.5\nscore smoothed by 0.5\n",
             2,
-            "'score smoothed by' is declared twice (first at line 1)",
+            "'score smoothed' is declared twice (first at line 1)",
         );
         // A marker may still be called `window` or `score`: the keyword only opens a declaration.
         let d = parse_domain("marker window\nmarker score weight 1\n").unwrap();

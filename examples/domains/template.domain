@@ -27,6 +27,9 @@ kind drone:
   # A NUMERIC marker, smoothed by the core: the host pushes the raw damage taken (0 intact, 1
   # wrecked) and the rules see an exponential moving average with alpha 0.3. Without `smoothed by`
   # a marker is raw (used as pushed). Without `weight` it only feeds the rules (weight 0).
+  # The alpha is per TICK: push twice as often and the average moves twice as fast. To keep its
+  # speed whatever your push rate, declare a half-life on the time axis instead:
+  # `smoothed with half-life 2 seconds` (the weight of an old value halves every 2 seconds).
   #
   # `with <key> <value>, ...` is HOST METADATA, always the last clause: data for YOUR code, stored
   # as written and never read by Thalweg (it changes no slot and no score). Keys are names; a value
@@ -62,9 +65,10 @@ marker under-fire smoothed by 0.4 weight 0.4
 #
 # `window <ticks>`: how many ticks of history the windowed and temporal rules can see. It must
 # cover the widest window of the pack (`over the last 3 seconds` at one tick per second needs 3).
-# Default 64.
+# Default 64. Or a duration, `window 32 seconds`, which holds whatever your push rate.
 window 32
-# `score smoothed by <alpha>`: how fast the fused score may move, in (0, 1]. Default 0.25.
+# `score smoothed by <alpha>`: how fast the fused score may move, in (0, 1] per tick. Default 0.25.
+# Or on the time axis: `score smoothed with half-life 1 second`.
 score smoothed by 0.5
 
 # --- domain-level host metadata (optional) -----------------------------------------------------
