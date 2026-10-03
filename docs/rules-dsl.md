@@ -83,7 +83,7 @@ adoption of a general CEP runtime.
 
 ```ebnf
 program    = [ timebase ] { "bonus" "cap" number | group | rule | channel | alert } ;
-timebase   = "timebase" ( "seconds" | "milliseconds" ) ;   (* default: seconds *)
+timebase   = "timebase" ( "seconds" | "milliseconds" | "units" ) ;   (* default: seconds *)
 group      = "group" ident "=" "[" ident { "," ident } "]"
            | "group" ident "=" selector [ ident ] ;   (* domain only; not "none", no "where";
                                                          marker optional for a one-marker kind *)
@@ -375,6 +375,15 @@ also in the singular); the directive only says how to count them out on the host
 `timebase milliseconds`, `within 2 seconds` compiles to `2000`, and the host is expected to stamp
 milliseconds. Seconds is the default and the
 identity, so a pack that says nothing behaves exactly as packs did before the directive existed.
+
+**An axis that is not time: `timebase units`.** Some hosts stamp a counter that is not time: a
+machine cycle, a game turn, a transaction number, a sample index. Writing `within 3 seconds` there
+would mean "3 cycles" while saying something else. With `timebase units`, durations are written in
+`units` (`within 3 units`, `for at least 2 units`, `over the last 10 units`, `then add 5 points for 3
+units`) and kept as written; a real unit is a compile error ("this pack's timebase is `units`, which
+is not time"), and `units` on a time axis is one too. The two can never mix in silence. Witnesses
+read `@ 42u`, and `tw_engine_units_per_second` returns -1 (there is no second to convert to). This
+is distinct from `over the last N events`, which counts ticks on any axis.
 
 The authored value is scaled first and only then required to be a whole number of axis units, so
 `within 0.5 seconds` is `500` under `timebase milliseconds` but a compile error under seconds, and

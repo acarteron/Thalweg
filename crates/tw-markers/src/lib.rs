@@ -27,7 +27,8 @@
 use std::collections::HashMap;
 
 use tw_core::dsl::{
-    CompiledPack, DomainSpec, EvalCtx, IndicatorRegistry, MarkerType, Snapshot, Timebase,
+    AxisLength, CompiledPack, DomainSpec, EvalCtx, IndicatorRegistry, MarkerType, Snapshot,
+    Timebase,
 };
 use tw_core::{Domain, Ema, Event, PageHinkley, fuse_parts, half_life_alpha};
 
@@ -42,10 +43,11 @@ pub enum Smoothing {
     /// an interval operator can reason about. The alpha is per TICK, so its speed depends on the
     /// push cadence.
     Ema { alpha: f64 },
-    /// An [`Ema`] on the TIME axis: the weight of a value halves every `seconds`, whatever the push
+    /// An [`Ema`] on the host's AXIS: the weight of a value halves every `half_life` (seconds, or
+    /// units on a `timebase units` axis), whatever the push
     /// cadence (the alpha of each tick comes from the time since the previous one,
     /// [`half_life_alpha`]). A host can change its cadence without retuning the marker.
-    HalfLife { seconds: f64 },
+    HalfLife { half_life: AxisLength },
 }
 
 /// One declared marker: the name the `.rules` pack refers to, how it is maintained, and its share
@@ -113,12 +115,12 @@ pub struct Config {
     pub window_cap: usize,
     /// Smoothing of the fused score itself: how fast the verdict is allowed to move, per tick.
     pub score_alpha: f64,
-    /// The same smoothing on the time axis, in seconds: when set, it replaces `score_alpha`.
-    pub score_half_life: Option<f64>,
-    /// How much TIME of history the windowed and temporal operators can see, in seconds: when set,
+    /// The same smoothing on the host's axis: when set, it replaces `score_alpha`.
+    pub score_half_life: Option<AxisLength>,
+    /// How much of the host's axis the windowed and temporal operators can see: when set,
     /// a tick leaves the window once it is that old, and `window_cap` only bounds memory (a host
     /// pushing far faster than expected cannot grow the window without limit).
-    pub window_span: Option<f64>,
+    pub window_span: Option<AxisLength>,
     /// The `.domain` declaration this config was built from ([`Config::from_domain`]), or `None`
     /// for a config declared marker by marker. When present, `markers` mirrors its slot table one
     /// for one, the pack is compiled against it (so selectors such as `drone(any) state` and
@@ -177,7 +179,7 @@ impl Config {
                     }
                     let smoothing = match (n.alpha, n.half_life) {
                         (Some(alpha), _) => Smoothing::Ema { alpha },
-                        (None, Some(seconds)) => Smoothing::HalfLife { seconds },
+                        (None, Some(half_life)) => Smoothing::HalfLife { half_life },
                         (None, None) => Smoothing::Raw,
                     };
                     MarkerSpec {
@@ -229,17 +231,17 @@ impl Config {
             ));
         }
         if let Some(h) = self.score_half_life
-            && !duration_ok(h)
+            && !duration_ok(h.value())
         {
             return Err(format!(
-                "la demi-vie du score doit etre finie et > 0, recu {h}"
+                "la demi-vie du score doit etre finie et > 0, recu {h:?}"
             ));
         }
         if let Some(w) = self.window_span
-            && !duration_ok(w)
+            && !duration_ok(w.value())
         {
             return Err(format!(
-                "la duree de la fenetre doit etre finie et > 0, recu {w}"
+                "la duree de la fenetre doit etre finie et > 0, recu {w:?}"
             ));
         }
         for m in &self.markers {
@@ -250,9 +252,9 @@ impl Config {
                         m.name
                     ));
                 }
-                Smoothing::HalfLife { seconds } if !duration_ok(seconds) => {
+                Smoothing::HalfLife { half_life } if !duration_ok(half_life.value()) => {
                     return Err(format!(
-                        "la demi-vie du marqueur {} doit etre finie et > 0, recu {seconds}",
+                        "la demi-vie du marqueur {} doit etre finie et > 0, recu {half_life:?}",
                         m.name
                     ));
                 }
@@ -426,9 +428,12 @@ impl EvalCtx for Ctx<'_> {
 pub struct MarkerDomain {
     config: Config,
     pack: CompiledPack,
-    /// Axis units per second, from the pack's `timebase`: what turns the durations of the config
-    /// (half-lives, window span), declared in seconds, into the unit the host stamps.
-    units_per_second: f64,
+    /// Each marker's half-life in the units the host stamps (from the pack's `timebase`), `None`
+    /// for a marker not smoothed on the axis.
+    half_lives: Vec<Option<f64>>,
+    /// The window span and the score half-life, in the units the host stamps.
+    span: Option<f64>,
+    score_half_life: Option<f64>,
 }
 
 impl MarkerDomain {
@@ -442,22 +447,43 @@ impl MarkerDomain {
             let registry = Registry(&config);
             tw_core::dsl::compile_str(rules_src, &registry).map_err(|e| e.to_string())?
         };
-        let units_per_second = f64::from(pack.timebase.units_per_second());
+        // The lengths of the config are written in seconds or in units; the pack says which axis
+        // the host stamps. Converted once here, and a mismatch (seconds on a `units` axis, or the
+        // reverse) is refused rather than read as something nobody wrote.
+        let tb = pack.timebase;
+        let axis = |l: Option<AxisLength>, what: &str| {
+            l.map(|l| l.in_axis_units(tb).map_err(|e| format!("{what} : {e}")))
+                .transpose()
+        };
+        let half_lives = config
+            .markers
+            .iter()
+            .map(|m| match m.smoothing {
+                Smoothing::HalfLife { half_life } => {
+                    axis(Some(half_life), &format!("demi-vie de {}", m.name))
+                }
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let span = axis(config.window_span, "fenetre")?;
+        let score_half_life = axis(config.score_half_life, "demi-vie du score")?;
         // A held effect (`then ... for <duration>`) is cut short by a window that does not cover
         // it. A window counted in ticks cannot be checked without the cadence; a span can.
-        if let (Some(span), Some(hold)) = (config.window_span, pack.max_hold())
-            && span * units_per_second <= f64::from(hold)
+        if let (Some(span), Some(hold)) = (span, pack.max_hold())
+            && span <= f64::from(hold)
         {
+            let unit = tb.suffix();
             return Err(format!(
-                "la fenetre ({span} s) doit couvrir le plus long `for` du pack ({} s) et un tick \
-                 de plus",
-                f64::from(hold) / units_per_second
+                "la fenetre ({span}{unit}) doit couvrir le plus long `for` du pack ({hold}{unit}) \
+                 et un tick de plus"
             ));
         }
         Ok(MarkerDomain {
             config,
             pack,
-            units_per_second,
+            half_lives,
+            span,
+            score_half_life,
         })
     }
 
@@ -498,7 +524,6 @@ impl Domain for MarkerDomain {
         // smoothing only seeds on it, whatever alpha it gets.
         let dt = st.last_ts.map_or(0.0, |prev| (ev.ts - prev) as f64);
         st.last_ts = Some(ev.ts);
-        let ups = self.units_per_second;
 
         // 1. Maintain every marker. This is the part a host must not do for itself: the smoothing
         // state is what makes the series comparable across ticks, and it has to live somewhere
@@ -508,8 +533,9 @@ impl Domain for MarkerDomain {
             st.values[i] = match spec.smoothing {
                 Smoothing::Raw => raw,
                 Smoothing::Ema { alpha } => st.emas[i].update(raw, alpha),
-                Smoothing::HalfLife { seconds } => {
-                    st.emas[i].update(raw, half_life_alpha(dt, seconds * ups))
+                Smoothing::HalfLife { .. } => {
+                    let h = self.half_lives[i].expect("convertie au chargement");
+                    st.emas[i].update(raw, half_life_alpha(dt, h))
                 }
             };
         }
@@ -530,9 +556,9 @@ impl Domain for MarkerDomain {
             drift_rising: drift,
         });
         let mut excess = st.window.len().saturating_sub(self.config.window_cap);
-        if let Some(span) = self.config.window_span {
+        if let Some(span) = self.span {
             // A tick stays while it is younger than the span: the window covers (now - span, now].
-            let horizon = ev.ts as f64 - span * ups;
+            let horizon = ev.ts as f64 - span;
             let old = st.window.partition_point(|s| (s.seconds as f64) <= horizon);
             excess = excess.max(old);
         }
@@ -556,7 +582,12 @@ impl Domain for MarkerDomain {
                 .map(|f| {
                     let e = self.pack.explain(f, &ctx);
                     match e.witness.at_seconds {
-                        Some(s) => format!("{}[{} @ {s}s]", e.id, e.witness.detail),
+                        Some(s) => format!(
+                            "{}[{} @ {s}{}]",
+                            e.id,
+                            e.witness.detail,
+                            self.pack.timebase.suffix()
+                        ),
                         None => format!("{}[{}]", e.id, e.witness.detail),
                     }
                 })
@@ -569,8 +600,8 @@ impl Domain for MarkerDomain {
         // 5. Fuse, through the formula every domain shares (`tw_core::fusion`): weighted base
         // scaled to 0..100, plus the pack's capped bonus, clamped, smoothed, then dampened,
         // clamped again and banded.
-        let score_alpha = match self.config.score_half_life {
-            Some(seconds) => half_life_alpha(dt, seconds * ups),
+        let score_alpha = match self.score_half_life {
+            Some(h) => half_life_alpha(dt, h),
             None => self.config.score_alpha,
         };
         let mut fused = fuse_parts(
@@ -745,6 +776,73 @@ rule warm:
         assert!(load(&held.replace("for 4 seconds", "for 2 seconds")).is_ok());
     }
 
+    /// On an axis that is not time (`timebase units`: cycles, turns), the `.domain` writes its
+    /// lengths in units. The pair must agree: seconds on a units axis, or units on a time axis, are
+    /// refused at load. The witness reads in units.
+    #[test]
+    fn lengths_follow_the_axis_of_the_pack() {
+        const CYCLES: &str = "\
+marker wear smoothed with half-life 4 units weight 1
+window 20 units
+score smoothed with half-life 2 units
+";
+        const RULES: &str = "\
+timebase units
+rule worn:
+  when becomes wear above 0.5
+  then add 10 points for 3 units
+  because \"worn\"
+";
+        let load = |domain: &str, rules: &str| {
+            let spec = tw_core::dsl::parse_domain(domain).unwrap();
+            MarkerDomain::new(Config::from_domain(spec), rules)
+        };
+        let domain = load(CYCLES, RULES).expect("units with units");
+        let mut engine = Engine::new(domain);
+        let mut last = Verdict::default();
+        for cycle in 0..12 {
+            last = engine
+                .ingest(Sample {
+                    subject: "pump".into(),
+                    ts: cycle,
+                    raw: vec![1.0],
+                })
+                .unwrap();
+        }
+        // Four half-lives in, wear is high; the edge fired at the first cycle above 0.5.
+        assert!(engine.state("pump").unwrap().values[0] > 0.5);
+        assert!(last.score > 0.0);
+
+        let err = load(
+            CYCLES,
+            "rule r:\n  when wear high\n  then add 1 points\n  because \"x\"\n",
+        )
+        .err()
+        .expect("units on a time axis");
+        assert!(err.contains("needs `timebase units`"), "{err}");
+        let err = load(&CYCLES.replace("4 units", "4 seconds"), RULES)
+            .err()
+            .expect("seconds on a units axis");
+        assert!(err.contains("write the length in units"), "{err}");
+
+        // The witness of a held rule reads in units. Wear steps to 1 at cycle 2: with a half-life
+        // of 4 units it passes 0.5 after five cycles, at cycle 6, and the hold covers 6, 7 and 8.
+        let domain = load(CYCLES, RULES).unwrap();
+        let mut engine = Engine::new(domain);
+        let mut why = String::new();
+        for cycle in 0..=8 {
+            why = engine
+                .ingest(Sample {
+                    subject: "pump".into(),
+                    ts: cycle,
+                    raw: vec![if cycle >= 2 { 1.0 } else { 0.0 }],
+                })
+                .unwrap()
+                .why;
+        }
+        assert!(why.contains("held 3u @ 6u"), "{why}");
+    }
+
     /// A window declared as a duration keeps the ticks younger than it, whatever their number.
     #[test]
     fn a_window_span_keeps_a_duration_of_ticks() {
@@ -752,7 +850,7 @@ rule warm:
         let config = Config::from_domain(spec);
         assert_eq!(
             (config.window_span, config.window_cap),
-            (Some(3.0), SPAN_TICK_CAP)
+            (Some(AxisLength::Seconds(3.0)), SPAN_TICK_CAP)
         );
         let domain = MarkerDomain::new(config, TIMED_RULES).unwrap();
         let mut engine = Engine::new(domain);

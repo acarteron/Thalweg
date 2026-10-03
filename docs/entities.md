@@ -94,9 +94,10 @@ restart     = "restart" | "no" "restart" ;               (* default: restart *)
 metadata    = "with" entry { "," entry } ;            (* host metadata, the marker's last clause *)
 entry       = name value ;                             (* keys unique per marker *)
 smoothing   = "by" number                             (* alpha in (0, 1], per tick *)
-            | "with" "half-life" duration ;            (* above 0, on the time axis *)
+            | "with" "half-life" duration ;            (* above 0, on the host's axis *)
 duration    = number unit ;
-unit        = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]" ;
+unit        = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]"
+            | "unit[s]" ;                              (* only with `timebase units` *)
 setting     = "window" number                         (* whole ticks, 1 .. 2^32-1 *)
             | "window" duration                       (* a span of the time axis, above 0 *)
             | "score" "smoothed" smoothing ;
@@ -120,9 +121,11 @@ name        = ident without "." ;
   weight to halve: each tick blends with `1 - 0.5^(dt / half-life)`, where `dt` is the time since
   the previous tick (`tw_core::half_life_alpha`, computed with `+ - * /` only so it stays bit-exact
   natively and in WASM). A window span keeps the ticks of `(now - span, now]`, with a tick cap of
-  65 536 only to bound memory. The spec stores durations in seconds (`Numeric::half_life`,
-  `DomainSpec::window_span`, `DomainSpec::score_half_life`); `tw-markers` converts them with the
-  pack's `timebase` when it compiles, so the `.domain` needs no unit of its own. A unit is read
+  65 536 only to bound memory. The spec stores each length as an `AxisLength`: a real duration in
+  seconds (`2 seconds`, `500 milliseconds`), or a count of units (`3 units`) for an axis that is not
+  time (`timebase units` in the pack: cycles, turns, transaction numbers). `tw-markers` converts them
+  with the pack's `timebase` when it compiles, and refuses a mismatch (seconds on a units axis, or
+  units on a time axis), so the `.domain` needs no axis of its own. A unit is read
   only right after the number (`window 96` then `marker seconds` is a tick window and a marker).
   Each smoothing and each setting takes one form: `smoothed by` and `smoothed with` on one marker
   is "declares 'smoothed' twice".

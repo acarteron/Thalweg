@@ -359,7 +359,8 @@ bool tw_engine_forget(TwEngine *handle, const char *subject);
 
 /*
  * How many `ts` units make one second, as the pack's `timebase` directive declares: 1 for the
- * default (seconds), 1000 for milliseconds. 0 if the handle is NULL.
+ * default (seconds), 1000 for milliseconds, -1 for `timebase units` (an axis that is not time: a
+ * cycle, a turn, a transaction number, with durations written in units). 0 if the handle is NULL.
  *
  * CHECK THIS AGAINST YOUR OWN CLOCK AT STARTUP. The pack writes its bounds in seconds and you stamp
  * whatever you stamp; nothing else here can notice when the two stop agreeing, and the symptom is

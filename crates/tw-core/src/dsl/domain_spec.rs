@@ -19,6 +19,7 @@
 //!
 //! See `docs/entities.md` for the grammar (EBNF), the slot order and the checks.
 
+use super::ast::AxisLength;
 use super::lexer::{Tok, Token, lex};
 use super::resolve::IndicatorRegistry;
 use std::collections::HashMap;
@@ -116,10 +117,10 @@ pub struct Numeric {
     /// `smoothed by <alpha>`: an exponential moving average with this factor per TICK, in
     /// `(0, 1]`. `None` (with no `half_life`) is a raw marker, used as pushed.
     pub alpha: Option<f64>,
-    /// `smoothed with half-life <duration>`: an exponential moving average on the TIME axis, in
-    /// seconds, finite and `> 0`. The weight of a value halves every `half_life` seconds whatever
-    /// the push cadence. At most one of `alpha` and `half_life` is set.
-    pub half_life: Option<f64>,
+    /// `smoothed with half-life <length>`: an exponential moving average on the host's AXIS
+    /// (seconds, or units under `timebase units`), finite and `> 0`. The weight of a value halves
+    /// every `half_life` whatever the push cadence. At most one of `alpha` and `half_life` is set.
+    pub half_life: Option<AxisLength>,
     /// `weight <w>`: the marker's share of the base score. `0.0` (the default) feeds rules only.
     pub weight: f64,
     /// `drift <delta> <lambda>`: the drift detector watches this marker. At most one slot of a
@@ -227,17 +228,17 @@ pub struct DomainSpec {
     /// an integer in `1 ..= u32::MAX`. `None` when the text does not say, and the engine keeps its
     /// default.
     pub window: Option<usize>,
-    /// `window <duration>` (`window 96 seconds`): how much TIME of history the windowed and
-    /// temporal operators can see, in seconds, finite and `> 0`. At most one of `window` and
+    /// `window <length>` (`window 96 seconds`, `window 40 units`): how much of the host's axis the
+    /// windowed and temporal operators can see, finite and `> 0`. At most one of `window` and
     /// `window_span` is set.
-    pub window_span: Option<f64>,
+    pub window_span: Option<AxisLength>,
     /// `score smoothed by <alpha>`: the smoothing of the fused score itself (how fast the verdict
     /// may move), in `(0, 1]` per tick. `None` when the text does not say, and the engine keeps its
     /// default.
     pub score_alpha: Option<f64>,
-    /// `score smoothed with half-life <duration>`: the same smoothing on the time axis, in seconds,
-    /// finite and `> 0`. At most one of `score_alpha` and `score_half_life` is set.
-    pub score_half_life: Option<f64>,
+    /// `score smoothed with half-life <length>`: the same smoothing on the host's axis, finite and
+    /// `> 0`. At most one of `score_alpha` and `score_half_life` is set.
+    pub score_half_life: Option<AxisLength>,
     /// `host <key> <value>` lines: domain-level host metadata, in file order, keys unique. Stored
     /// verbatim, never interpreted.
     pub host: Meta,
@@ -350,29 +351,31 @@ struct Settings {
     host: Vec<(String, MetaValue, usize)>,
 }
 
-/// A `window` setting: a count of ticks, or a duration in seconds.
+/// A `window` setting: a count of ticks, or a length of the axis.
 #[derive(Clone, Copy)]
 enum Window {
     Ticks(usize),
-    Seconds(f64),
+    Span(AxisLength),
 }
 
-/// A smoothing clause: a factor per tick (`smoothed by`), or a half-life in seconds (`smoothed
+/// A smoothing clause: a factor per tick (`smoothed by`), or a half-life on the axis (`smoothed
 /// with half-life`).
 #[derive(Clone, Copy)]
 enum Smoothing {
     Alpha(f64),
-    HalfLife(f64),
+    HalfLife(AxisLength),
 }
 
-/// How many seconds one unit of a duration is. Singular and plural, as in the rules (`for at least 1
-/// second`, `within 20 seconds`).
-fn unit_seconds(word: &str) -> Option<f64> {
+/// `n` of the unit `word` as an [`AxisLength`]: a time unit in seconds, or `units` as they are.
+/// Singular and plural, as in the rules (`for at least 1 second`, `within 20 seconds`, `3 units`).
+fn axis_length(n: f64, word: &str) -> Option<AxisLength> {
+    let seconds = |per: f64| Some(AxisLength::Seconds(n * per));
     match word {
-        "millisecond" | "milliseconds" => Some(0.001),
-        "second" | "seconds" => Some(1.0),
-        "minute" | "minutes" => Some(60.0),
-        "hour" | "hours" => Some(3600.0),
+        "millisecond" | "milliseconds" => seconds(0.001),
+        "second" | "seconds" => seconds(1.0),
+        "minute" | "minutes" => seconds(60.0),
+        "hour" | "hours" => seconds(3600.0),
+        "unit" | "units" => Some(AxisLength::Units(n)),
         _ => None,
     }
 }
@@ -553,12 +556,12 @@ impl Parser {
             );
         }
         let n = self.number("a window length in ticks")?;
-        if let Some(unit) = self.peek_word().and_then(unit_seconds) {
+        if let Some(length) = self.peek_word().and_then(|w| axis_length(n, w)) {
             self.pos += 1;
             if n <= 0.0 {
                 return err_at(line, format!("window {n} is not a duration above 0"));
             }
-            self.settings.window = Some((Window::Seconds(n * unit), line));
+            self.settings.window = Some((Window::Span(length), line));
             return Ok(());
         }
         if n.fract() != 0.0 || n < 1.0 || n > f64::from(u32::MAX) {
@@ -613,10 +616,10 @@ impl Parser {
         if self.eat_word("with") {
             self.expect_word("half-life")?;
             let n = self.number("a half-life")?;
-            let Some(unit) = self.peek_word().and_then(unit_seconds) else {
+            let Some(length) = self.peek_word().and_then(|w| axis_length(n, w)) else {
                 return self.err(format!(
                     "expected a time unit after the half-life (milliseconds / seconds / minutes / \
-                     hours), found {}",
+                     hours, or units), found {}",
                     self.describe()
                 ));
             };
@@ -624,7 +627,7 @@ impl Parser {
             if n <= 0.0 {
                 return err_at(line, format!("{what}half-life {n} is not above 0"));
             }
-            return Ok(Smoothing::HalfLife(n * unit));
+            return Ok(Smoothing::HalfLife(length));
         }
         self.err(format!(
             "expected 'by <factor>' or 'with half-life <duration>' after 'smoothed', found {}",
@@ -1093,7 +1096,7 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
             _ => None,
         },
         window_span: match settings.window {
-            Some((Window::Seconds(s), _)) => Some(s),
+            Some((Window::Span(s), _)) => Some(s),
             _ => None,
         },
         score_alpha: match settings.score_alpha {
@@ -1489,6 +1492,13 @@ marker under-fire smoothed by 0.4 weight 0.4
 
     /// Durations put the smoothing and the window on the time axis: a half-life or a span, stored
     /// in seconds whatever the unit written. A number alone after `window` still counts ticks.
+    fn numeric_of(d: &DomainSpec, i: usize) -> Numeric {
+        match &d.markers[i].ty {
+            MarkerType::Numeric(n) => *n,
+            MarkerType::Categorical(_) => panic!("numeric"),
+        }
+    }
+
     #[test]
     fn half_lives_and_window_spans_are_durations() {
         let d = parse_domain(
@@ -1504,11 +1514,22 @@ marker under-fire smoothed by 0.4 weight 0.4
         };
         assert_eq!(
             (numeric(0).alpha, numeric(0).half_life, numeric(0).weight),
-            (None, Some(2.5), 1.0)
+            (None, Some(AxisLength::Seconds(2.5)), 1.0)
         );
-        assert_eq!(numeric(1).half_life, Some(0.5));
-        assert_eq!((d.window, d.window_span), (None, Some(120.0)));
-        assert_eq!((d.score_alpha, d.score_half_life), (None, Some(1.0)));
+        assert_eq!(numeric(1).half_life, Some(AxisLength::Seconds(0.5)));
+        assert_eq!(
+            (d.window, d.window_span),
+            (None, Some(AxisLength::Seconds(120.0)))
+        );
+        assert_eq!(
+            (d.score_alpha, d.score_half_life),
+            (None, Some(AxisLength::Seconds(1.0)))
+        );
+        // On an axis that is not time, lengths are units, kept as written.
+        let d =
+            parse_domain("marker a smoothed with half-life 3 units\nwindow 40 units\n").unwrap();
+        assert_eq!(numeric_of(&d, 0).half_life, Some(AxisLength::Units(3.0)));
+        assert_eq!(d.window_span, Some(AxisLength::Units(40.0)));
 
         // A unit only reads as one right after the number: a marker called `seconds` stays one.
         let d = parse_domain("window 96\nmarker seconds\n").unwrap();
