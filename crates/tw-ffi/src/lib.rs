@@ -1665,34 +1665,34 @@ mod tests {
 
     // --- configuration depuis un .domain ---------------------------------------------------------
 
-    /// Three hellblades (a categorical state, a smoothed hull), one of them the leader, and a
+    /// Three drones (a categorical state, a smoothed hull), one of them the leader, and a
     /// subject-level pressure watched by the drift detector. Slots: 0 alpha.state, 1 alpha.hull,
     /// 2 bravo.state, 3 bravo.hull, 4 charlie.state, 5 charlie.hull, 6 pressure.
-    const SQUAD: &CStr = c"kind hellblade:
+    const SQUAD: &CStr = c"kind drone:
   marker state is one of [patrolling, engaged, destroyed]
   marker hull smoothed by 0.5 weight 0.25
 
-entity alpha is hellblade with role command
-entity bravo is hellblade
-entity charlie is hellblade
+entity alpha is drone with role command
+entity bravo is drone
+entity charlie is drone
 
 marker pressure smoothed by 0.3 weight 0.25, drift 0.01 0.15
 ";
 
     const SQUAD_RULES: &CStr = c"rule contact:
-  when hellblade(any) state is engaged
+  when drone(any) state is engaged
   then add 10 points
-  because \"un hellblade est engage\"
+  because \"un drone est engage\"
 
 rule leader_down:
-  when becomes hellblade(role command) state is destroyed
+  when becomes drone(role command) state is destroyed
   then flag on regroup
   because \"le chef est tombe\"
 
 rule wing_lost:
-  when becomes hellblade(any) state is destroyed
+  when becomes drone(any) state is destroyed
   then flag on wing_lost
-  because \"un hellblade est perdu\"
+  because \"un drone est perdu\"
 ";
 
     unsafe fn squad_config() -> *mut TwConfig {
@@ -2089,12 +2089,12 @@ rule wing_lost:
     // --- metadonnees de l'hote ---------------------------------------------------------------------
 
     /// Slots: 0 kill-rate, 1 assault, 2 p1.hull, 3 p2.hull.
-    const HOSTED: &CStr = c"host cached-flags [scramble, converge, feint]
+    const HOSTED: &CStr = c"host cached-flags [regroup, withdraw, flank]
 host cached-directives []
 host retry 2
 
-marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
-                 window 4, full hits_per_second_full
+marker kill-rate smoothed by 0.10 weight 0.75 with from damage_per_player, as rate,
+                 window 4, full max_hits_per_second
 marker assault smoothed by 0.5, drift 0.02 1.0 no restart with from [kills, damage_dealt], as impulse
 
 kind pilot:
@@ -2168,13 +2168,13 @@ entity p2 is pilot
             let kill = tw_config_slot_index(cfg, c"kill-rate".as_ptr());
             assert_eq!(
                 slot_meta(cfg, kill, c"from").as_deref(),
-                Some("damage_dealt_per_pilot")
+                Some("damage_per_player")
             );
             assert_eq!(slot_meta(cfg, kill, c"as").as_deref(), Some("rate"));
             assert_eq!(slot_meta(cfg, kill, c"window").as_deref(), Some("4"));
             assert_eq!(
                 slot_meta(cfg, kill, c"full").as_deref(),
-                Some("hits_per_second_full")
+                Some("max_hits_per_second")
             );
             assert_eq!(slot_meta(cfg, kill, c"smooth"), None);
             assert_eq!(tw_config_slot_meta_count(cfg, kill, c"as".as_ptr()), 1);
@@ -2213,7 +2213,7 @@ entity p2 is pilot
             let flags: Vec<String> = (0..3)
                 .map(|i| host_item(cfg, c"cached-flags", i).unwrap())
                 .collect();
-            assert_eq!(flags, ["scramble", "converge", "feint"]);
+            assert_eq!(flags, ["regroup", "withdraw", "flank"]);
             assert_eq!(host_item(cfg, c"cached-flags", 3), None);
             assert_eq!(
                 tw_config_host_meta_count(cfg, c"cached-directives".as_ptr()),
@@ -2236,7 +2236,7 @@ entity p2 is pilot
 
             // The engine compiles and runs as without metadata.
             let rules =
-                c"rule r:\n  when kill-rate high\n  then flag on scramble\n  because \"x\"\n";
+                c"rule r:\n  when kill-rate high\n  then flag on regroup\n  because \"x\"\n";
             let engine = tw_engine_create(cfg, rules.as_ptr(), std::ptr::null_mut(), 0);
             assert!(!engine.is_null());
             tw_engine_destroy(engine);
@@ -2302,11 +2302,11 @@ entity p2 is pilot
             // Truncated like snprintf: the return is the full length, the buffer terminated.
             let mut tiny = [0x7f as c_char; 8];
             let n = tw_config_slot_meta(cfg, 0, c"from".as_ptr(), tiny.as_mut_ptr(), tiny.len());
-            assert_eq!(n as usize, "damage_dealt_per_pilot".len());
+            assert_eq!(n as usize, "damage_per_player".len());
             assert_eq!(CStr::from_ptr(tiny.as_ptr()).to_str().unwrap(), "damage_");
             // Measure with no buffer, then read.
             let n = tw_config_host_meta(cfg, c"cached-flags".as_ptr(), std::ptr::null_mut(), 0);
-            assert_eq!(n as usize, "scramble,converge,feint".len());
+            assert_eq!(n as usize, "regroup,withdraw,flank".len());
             let mut zero = [0x7f as c_char; 1];
             assert_eq!(
                 tw_config_host_meta(cfg, c"cached-flags".as_ptr(), zero.as_mut_ptr(), 0),
@@ -2330,7 +2330,7 @@ entity p2 is pilot
         unsafe {
             let cfg = hosted_config();
             let rules =
-                c"rule r:\n  when kill-rate high\n  then flag on scramble\n  because \"x\"\n";
+                c"rule r:\n  when kill-rate high\n  then flag on regroup\n  because \"x\"\n";
             let engine = tw_engine_create(cfg, rules.as_ptr(), std::ptr::null_mut(), 0);
             let values = [0.5, 1.0, 0.2, 0.3];
             PANIC_AFTER_INGEST.with(|p| p.set(true));
@@ -2353,7 +2353,7 @@ entity p2 is pilot
             assert_eq!(slot_meta(cfg, 0, c"as").as_deref(), Some("rate"));
             assert_eq!(
                 host_item(cfg, c"cached-flags", 0).as_deref(),
-                Some("scramble")
+                Some("regroup")
             );
             tw_engine_destroy(engine);
             tw_config_free(cfg);

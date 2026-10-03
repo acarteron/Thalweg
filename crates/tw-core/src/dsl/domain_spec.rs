@@ -11,8 +11,8 @@
 //! [`IndicatorRegistry`], so a pack compiles against it directly ([`super::compile_with_domain`]).
 //!
 //! The text may also carry HOST METADATA: a `with` clause on a marker (`with from damage_dealt, as
-//! rate, window 4`) and `host <key> <value>` lines at top level (`host cached-flags [scramble,
-//! converge]`). The core stores them as written ([`MetaValue`]) and never interprets them: they
+//! rate, window 4`) and `host <key> <value>` lines at top level (`host cached-flags [regroup,
+//! withdraw]`). The core stores them as written ([`MetaValue`]) and never interprets them: they
 //! have no effect on slots, compilation or scoring, and exist so a host can keep its own
 //! derivations next to the markers they feed instead of in a second file with its own parser.
 //!
@@ -59,7 +59,7 @@ pub struct Drift {
 /// stored as written. The core never interprets it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MetaValue {
-    /// An identifier (`rate`, `hits_per_second_full`). May contain dots.
+    /// An identifier (`rate`, `max_hits_per_second`). May contain dots.
     Word(String),
     /// A finite number, optionally negative (`4`, `0.10`, `-1`).
     Number(f64),
@@ -1456,13 +1456,13 @@ marker under-fire smoothed by 0.4 weight 0.4
         MetaValue::Word(w.to_string())
     }
 
-    /// bp-integration's swarm domain, as its markers would read with host metadata.
-    const SWARM: &str = "\
-host cached-flags [scramble, converge, feint]
-host cached-directives [retry_scale, part_gap_scale]
+    /// A host domain whose markers carry the host's own derivation data as metadata.
+    const HOSTED: &str = "\
+host cached-flags [regroup, withdraw, flank]
+host cached-directives [spawn_scale, gap_scale]
 
-marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
-                 window 4, full hits_per_second_full
+marker kill-rate smoothed by 0.10 weight 0.75 with from damage_per_player, as rate,
+                 window 4, full max_hits_per_second
 marker assault smoothed by 0.5 with from [kills, damage_dealt], as impulse
 marker regime smoothed by 0.15, drift 0.02 1.0 restart with as rate, window 4
 
@@ -1475,17 +1475,14 @@ entity p2 is pilot
 
     #[test]
     fn host_metadata_takes_words_numbers_and_lists() {
-        let d = parse_domain(SWARM).unwrap();
+        let d = parse_domain(HOSTED).unwrap();
         let kill = d.slot_index("kill-rate").unwrap();
-        assert_eq!(
-            d.slot_meta(kill, "from"),
-            Some(&word("damage_dealt_per_pilot"))
-        );
+        assert_eq!(d.slot_meta(kill, "from"), Some(&word("damage_per_player")));
         assert_eq!(d.slot_meta(kill, "as"), Some(&word("rate")));
         assert_eq!(d.slot_meta(kill, "window"), Some(&MetaValue::Number(4.0)));
         assert_eq!(
             d.slot_meta(kill, "full"),
-            Some(&word("hits_per_second_full"))
+            Some(&word("max_hits_per_second"))
         );
         assert_eq!(d.slot_meta(kill, "smooth"), None);
         // The keys keep their order; the maintenance clauses are unaffected.
@@ -1511,9 +1508,9 @@ entity p2 is pilot
         assert_eq!(
             d.host_meta("cached-flags"),
             Some(&MetaValue::List(vec![
-                word("scramble"),
-                word("converge"),
-                word("feint")
+                word("regroup"),
+                word("withdraw"),
+                word("flank")
             ]))
         );
         assert_eq!(d.host.len(), 2);
@@ -1525,7 +1522,7 @@ entity p2 is pilot
 
     #[test]
     fn every_entity_slot_exposes_its_kind_markers_metadata() {
-        let d = parse_domain(SWARM).unwrap();
+        let d = parse_domain(HOSTED).unwrap();
         for e in ["p1", "p2"] {
             let hull = d.slot_index(&format!("{e}.hull")).unwrap();
             assert_eq!(
@@ -1543,7 +1540,7 @@ entity p2 is pilot
 
     #[test]
     fn metadata_values_render_and_index_as_documented() {
-        let d = parse_domain(SWARM).unwrap();
+        let d = parse_domain(HOSTED).unwrap();
         let render = |slot: &str, key: &str| {
             d.slot_meta(d.slot_index(slot).unwrap(), key)
                 .unwrap()
@@ -1562,7 +1559,7 @@ entity p2 is pilot
         // A scalar is one item; a list its elements.
         let flags = d.host_meta("cached-flags").unwrap();
         assert_eq!(flags.items().len(), 3);
-        assert_eq!(flags.items()[2], word("feint"));
+        assert_eq!(flags.items()[2], word("flank"));
         let as_ = d.slot_meta(0, "as").unwrap();
         assert_eq!(as_.items(), std::slice::from_ref(as_));
         // Words may contain dots and be selector keywords: the core never reads them.
