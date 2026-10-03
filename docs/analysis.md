@@ -94,11 +94,11 @@ What a reader can check in this repository, as of 2026-10-03.
 - **Ten crates.** `tw-core` (the substrate and the primitives, no dependency), `tw-lang` (the
   `.domain` and `.rules` languages, about 10,300 lines with their unit tests, apart from the core
   since #43; the core itself is about 1,000),
-  `tw-markers` (the generic domain declared in text), `tw-ffi` (0.7.0, 29 C functions, all
+  `tw-markers` (the generic domain declared in text), `tw-ffi` (0.8.0, 31 C functions, all
   declared in the hand-written header and exercised by the C smoke test), `tw-gambling`,
   `tw-fraud`, `tw-eval`, `tw-connectors` (synthetic sources only), `tw-wasm` and `tw-demo`. Only
   `tw-ffi` carries a version.
-- **Tests.** 336 pass, 0 fail, run on this date, plus the C smoke test; clippy is clean with
+- **Tests.** 348 pass, 0 fail, run on this date, plus the C smoke test; clippy is clean with
   warnings as errors. Golden digests guard the evaluator (60 cases) and the engine path;
   `TW_BLESS=1` rewrites them.
 - **CI.** Format, clippy, tests, docs, the C smoke test against `libtw_ffi.a`, and a wasm32 build.
@@ -257,9 +257,11 @@ Game-side limits:
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
   hand-written ABI header, desync is a real risk. CI links the smoke test against the header, so a
   missing symbol or a changed `TwVerdict` layout fails, but a changed parameter list does not.
-  tw-ffi is at 0.7.0 while bp-integration's shipped build still vendors 0.3.0 (Thalweg revision
-  1e38768, 2026-09-24); its migration branch needs 0.6.0 or later, and 0.7.0 to get the window
-  check and the timestamp refusals.
+  tw-ffi is at 0.8.0 while bp-integration's shipped build still vendors 0.3.0 (Thalweg revision
+  1e38768, 2026-09-24); its migration branch needs 0.6.0 or later, 0.7.0 for the window check and
+  the timestamp refusals, and 0.8.0 for computed markers and the slot-count reads it asked for.
+  The header's version comment lagged the crate once already (0.7.0 after the 0.8.0 bump, fixed
+  the same day): the planned header check should cover that string too.
 - **Hosts not all migrated.** tw-scaphe runs its patrol domain from a `.domain` file on the
   generic domain (`tw-markers`); bp-integration's migration is in review; tw-space still writes its
   registry by hand. The in-repo conversion of tw-scaphe's domain (`examples/domains/watch.domain`)
@@ -299,7 +301,7 @@ the group's posture and flags while they execute.
 
 | Solution | Pros | Cons | Prefer it over Thalweg when |
 | --- | --- | --- | --- |
-| **Thalweg** | Declarative, designer-editable rules; typed entities, status values and per-member filters (`pilot(any where state is flying) hull below 0.35`); detects regime breaks over time; tuning declared in time, so cadence is free; a reason for each decision, naming the member; bit-exact determinism; same core in Bevy and Unreal | No action execution, navigation or perception; counts need domain code; packs grow without scenario tests; entity tables are static; GPL-3 | (reference row) |
+| **Thalweg** | Declarative, designer-editable rules; typed entities, status values and per-member filters (`pilot(any where state is flying) hull below 0.35`); detects regime breaks over time; tuning declared in time, so cadence is free; a reason for each decision, naming the member; bit-exact determinism; same core in Bevy and Unreal | No action execution, navigation or perception; counts are declared in the domain, never in a rule; packs grow without scenario tests; entity tables are static; GPL-3 | (reference row) |
 | Hand-written director (L4D AI Director style) | Fully tailored to the game; no abstraction cost; proven in shipped games | Logic and thresholds buried in engine code; designers need a programmer; usually no explanation; rewritten per game | One specific pacing model, owned by a programmer for good |
 | Hidden difficulty score (RE4-style rank, rubber-banding) | Trivial to build; cheap at runtime; invisible to the player | Opaque, hard to tune or debug; reacts to a counter, not a regime change; can feel unfair or be exploited | A simple invisible nudge is enough |
 | Utility AI (IAUS) | Rich per-agent decisions with response curves; scales to many agents; well documented | Decides per agent, not per group or phase; curve tuning is an art; little memory of time | Choosing what each enemy does now (complements Thalweg) |
@@ -308,7 +310,7 @@ the group's posture and flags while they execute.
 | AI middleware (e.g. Kythera AI) | Complete package (navigation, perception, behaviors), editor integration, support | Cost and lock-in; does not target pacing or regime detection | Navigation and agent AI matter more than group direction |
 
 The unique combination is temporal reasoning, explanation and determinism declared in data. Its costs
-are the licence, the lack of a pack test harness, and no declarative count for C ABI hosts.
+are the licence and the lack of a pack test harness.
 
 ## Compared with CEP and stream processing
 
