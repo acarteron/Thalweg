@@ -1,5 +1,8 @@
-//! Amount in minor units (cents). We never use a float to store money: only the
-//! indicator computations convert to `f64`.
+//! Amount in minor units (cents). An EVENT never carries a float for money: amounts cross the
+//! event boundary as integer cents. From the per-day accumulator onwards ([`crate::DailyFeatures`]
+//! sums `as_units()`) and in the indicators, the arithmetic is `f64`: those are statistics over
+//! amounts, not ledger entries, and the sums involved stay far inside the exactly representable
+//! range.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Money(pub i64);

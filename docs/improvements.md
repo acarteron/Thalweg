@@ -61,6 +61,39 @@ Option 2 is the best ratio, and it composes with option 1.
 
 *Found: 2026-07-27, same integration. Against commit `27fb7a4`.*
 
+## Gambling domain
+
+### G1 - `first_flag_day` can be a padded day no assessment was emitted for
+
+**Observed.** The gambling domain pads the days between two events as zero-activity days
+(`close_missing_days`), scores each one through `close_and_assess`, and discards the assessment:
+"their assessments are not emitted (none was before)". `close_and_assess` is also where
+`first_flag_day` and `first_alert_day` are set. So a padded day can be the first actionable day,
+and the state will say so, while the stream of emitted assessments contains no day with that
+number. Forty calm days, one day with a loss of 300 on a baseline of 5, then three days of
+absence: day 41 closes under 45 (the EMA is still catching up), the padded day 42 crosses it on
+the strength of the windowed indicators, `first_flag_day` is 42 and no assessment carries 42.
+Pinned by `the_first_flag_day_may_be_a_padded_day_the_stream_did_not_emit` (tw-gambling).
+
+**Why it is a defect.** `tw_eval` reads the flag from the state (`first_flag_time`, which feeds
+`default_confusion` and the leads) and the scores from the emitted assessments (`series`, which
+feeds `first_cross`, `operating_point` and the AUC peak). On this subject the two disagree: the
+confusion matrix counts a true positive on day 42 that no threshold sweep can find, and the AUC
+ranks the subject by a peak that excludes its flag day. Outside the harness, a case file built from
+the assessments cannot show the day the state names.
+
+**Why it is not simply fixed.** The obvious fix (do not set the first-flag fields on a padded day)
+breaks a stronger invariant the domain tests pin: a sparse feed must score exactly like its
+densified twin, first-flag day included (`sparse_feed_scores_like_its_densified_twin`). Under that
+fix the dense twin flags day 42 and the sparse feed flags day 44 or never, since the EMA has
+decayed by then. The alternatives are to EMIT the padded assessments (the `Domain::ingest` contract
+returns at most one per event, so this needs a buffered output or a changed contract), or to make
+`tw_eval` carry a point for the flag day (its score is not known to the harness). Either is a design
+decision, not a patch; the reproduction is rare (one acute day, then absence) and the numbers in the
+studies repo were measured with the current behaviour.
+
+*Found: 2026-10-03, review of the whole tree. Against commit `ad4200d`.*
+
 ## Closed
 
 ### M1 - `window <duration>` cannot satisfy an `over the last` rule of the same duration

@@ -56,6 +56,12 @@ struct OutAssessment {
     /// in this marshalling layer.
     exposure: f64,
     exposure_level: u8,
+    /// Whether the exposure band has held long enough to count as the SUSTAINED exposure alert,
+    /// and the combined alert band that follows from it (`Assessment::alert_level`): the only
+    /// correct "did anything fire" read. `level` and `exposure_level` alone would let the page
+    /// raise an alert on a single heavy day, which the core deliberately does not.
+    exposure_sustained: bool,
+    alert_level: u8,
     contributions: Vec<OutContribution>,
     drift_day: Option<i64>,
     message: OutMessage,
@@ -136,6 +142,8 @@ fn trajectory(events_json: &str) -> Result<String, String> {
             level: a.level,
             exposure: a.exposure,
             exposure_level: a.exposure_level,
+            exposure_sustained: a.exposure_sustained,
+            alert_level: a.alert_level(),
             // Sorted by their contribution to the score, strongest first, for the display.
             contributions: a
                 .top_contributions()

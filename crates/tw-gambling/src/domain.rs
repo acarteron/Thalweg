@@ -22,13 +22,39 @@ const HISTORY_CAP: usize = 180;
 /// days`). A few weeks is ample for the gambling rule pack; capped so state stays bounded.
 const DSL_WINDOW_CAP: usize = 32;
 
-/// What scoring one day produces: the decision score, the weighted parts (for the explanation),
-/// the keyed triggers (hand-written path) and the ids of the fired DSL rules (DSL path).
+/// What scoring one day produces: the decision score, the formula's intermediate steps (so the
+/// explanation adds up), the weighted parts, the keyed triggers (hand-written path) and the ids
+/// of the fired DSL rules (DSL path).
 struct Scored {
     score: f64,
+    base: f64,
+    bonus: f64,
+    smoothed: f64,
+    factor: f64,
+    clipped: bool,
     parts: Vec<Part<Indicator>>,
     triggers: Vec<RuleTrigger<Indicator>>,
     dsl_fired: Vec<String>,
+}
+
+impl Scored {
+    fn from_fused(
+        fused: tw_core::Fused<Indicator>,
+        triggers: Vec<RuleTrigger<Indicator>>,
+        dsl_fired: Vec<String>,
+    ) -> Self {
+        Scored {
+            score: fused.score,
+            base: fused.base,
+            bonus: fused.bonus,
+            smoothed: fused.smoothed,
+            factor: fused.factor,
+            clipped: fused.clipped,
+            parts: fused.parts,
+            triggers,
+            dsl_fired,
+        }
+    }
 }
 
 /// An indicator value at or above this counts as "elevated" for the corroboration gate.
@@ -142,6 +168,14 @@ pub struct GamblingState {
     pub intervention_day: Option<i64>,
     /// First day the account reached an actionable DRIFT level (unchanged meaning: the drift
     /// channel only). The exposure channel and the combined alert are tracked separately below.
+    ///
+    /// It can be a PADDED day: a day without any event, closed as a zero-activity day when the
+    /// next event arrived (see `close_missing_days`). Such a day is scored exactly like an
+    /// explicit empty day would be, so a sparse feed and its densified twin agree, but no
+    /// assessment is emitted for it. A reader that joins this day to the emitted assessments
+    /// (a case file, `tw_eval`'s score series) must expect to find none for it; the shape that
+    /// produces it is a single acute day followed by absence, with the smoothing still catching
+    /// up (pinned by `the_first_flag_day_may_be_a_padded_day_the_stream_did_not_emit`).
     pub first_flag_day: Option<i64>,
     /// First day the chronic-exposure channel raised a SUSTAINED actionable alert (the exposure
     /// band held for `EXPOSURE_SUSTAIN` (3) consecutive active days - see `close_and_assess`).
@@ -169,6 +203,15 @@ pub struct GamblingState {
     /// events for it or anything earlier are late.
     closed_through: Option<i64>,
     acc: DailyFeatures,
+}
+
+impl GamblingState {
+    /// Records an intervention label. The label is the FIRST intervention: a later one must not
+    /// push it back and inflate the lead, so the earliest day wins, whatever order the labels
+    /// arrive in (a late one reaches here too, see `Domain::ingest`).
+    fn record_intervention(&mut self, day: i64) {
+        self.intervention_day = Some(self.intervention_day.map_or(day, |x| x.min(day)));
+    }
 }
 
 /// Tunable engine configuration: the indicator weight vector and the EMA smoothing. Held
@@ -378,11 +421,8 @@ impl Gambling {
                     st.acc.moderator += 1;
                 }
             }
-            // The label is the FIRST intervention: a later one must not push it back and
-            // inflate the lead. `min` keeps it right even if events arrive out of order.
             EventKind::RgIntervention { .. } => {
-                let d = ev.gaming_day(self.day_offset_secs);
-                st.intervention_day = Some(st.intervention_day.map_or(d, |x| x.min(d)));
+                st.record_intervention(ev.gaming_day(self.day_offset_secs));
             }
             EventKind::SessionStart | EventKind::SessionEnd => {}
         }
@@ -420,12 +460,8 @@ impl Gambling {
                 // reach the actionable level. Applied to the smoothed score, NOT the EMA state, so
                 // the trajectory keeps tracking the raw signal.
                 fused.scale(corroboration_factor(&iv.values));
-                Scored {
-                    score: fused.score,
-                    parts: fused.parts,
-                    triggers: fused.triggers,
-                    dsl_fired: Vec::new(),
-                }
+                let triggers = std::mem::take(&mut fused.triggers);
+                Scored::from_fused(fused, triggers, Vec::new())
             }
             Some(pack) => {
                 let mut markers = [0.0_f64; 10];
@@ -469,12 +505,7 @@ impl Gambling {
                 // Triggers (keyed explanation) stay empty on the DSL path: a compound rule is not
                 // keyed by a single indicator; `dsl_fired` names what fired instead. The score and
                 // the weighted parts are unaffected.
-                Scored {
-                    score: fused.score,
-                    parts: fused.parts,
-                    triggers: Vec::new(),
-                    dsl_fired,
-                }
+                Scored::from_fused(fused, Vec::new(), dsl_fired)
             }
         }
     }
@@ -499,6 +530,11 @@ impl Gambling {
 
         let Scored {
             score,
+            base,
+            bonus,
+            smoothed,
+            factor,
+            clipped,
             parts,
             triggers,
             dsl_fired,
@@ -550,6 +586,11 @@ impl Gambling {
             day,
             score,
             level,
+            base,
+            bonus,
+            smoothed,
+            factor,
+            clipped,
             exposure,
             exposure_level,
             contributions,
@@ -592,7 +633,13 @@ impl Domain for Gambling {
 
     /// Events must come in non-decreasing time per account. One whose day is older than the open
     /// day, or not later than the last closed day, is dropped and counted in
-    /// [`GamblingState::late_events`].
+    /// [`GamblingState::late_events`]. The one exception is a late `RgIntervention`: it is a
+    /// LABEL, not activity, so it has no day to be folded into and nothing to misattribute; its
+    /// day is still recorded (the earliest wins, see [`GamblingState::intervention_day`]) and it
+    /// is not counted as late. A ground truth joined from another system typically arrives after
+    /// the activity it labels, and dropping it would turn a positive into a negative in a
+    /// backtest that feeds the engine directly rather than through `tw_eval::evaluate` (which
+    /// sorts first).
     fn ingest(&self, st: &mut GamblingState, ev: &PlayerEvent) -> Option<Assessment> {
         if st.account.is_empty() {
             st.account = ev.account.clone();
@@ -601,7 +648,11 @@ impl Domain for Gambling {
         let before_open = st.cur_day.is_some_and(|d| day < d);
         let already_closed = st.closed_through.is_some_and(|c| day <= c);
         if before_open || already_closed {
-            st.late_events += 1;
+            if matches!(ev.kind, EventKind::RgIntervention { .. }) {
+                st.record_intervention(day);
+            } else {
+                st.late_events += 1;
+            }
             return None;
         }
         let mut out = None;
@@ -639,6 +690,12 @@ impl Domain for Gambling {
     /// Closes the open day once the watermark `ts` falls on a later gaming day (the same
     /// `day_offset_secs` bucketing as [`Self::ingest`]). An account that stops playing otherwise
     /// never has its last day assessed until end of stream.
+    ///
+    /// It closes the open day only: the empty days between that day and the watermark are NOT
+    /// padded here, so a nightly watermark on an account that has gone quiet returns `None` after
+    /// the first close and the account's score stays at its last value. The gap is padded, and
+    /// every window advanced, when the next event arrives (see [`Self::ingest`]), so the outcome
+    /// is the same; only the moment the decay becomes visible differs.
     fn advance_to(&self, st: &mut GamblingState, ts: i64) -> Option<Assessment> {
         let watermark_day = (ts + self.day_offset_secs).div_euclid(SECONDS_PER_DAY);
         match st.cur_day {
