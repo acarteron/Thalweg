@@ -90,6 +90,8 @@ impl MarkerSpec {
 pub struct DriftSpec {
     /// Index into [`Config::markers`]. The detector reads this marker's MAINTAINED value (post-Ema
     /// if it is smoothed), which is normally what you want: drift on a raw impulse series is noise.
+    /// Must name an existing marker: [`MarkerDomain::new`] refuses an index past the table, which
+    /// would otherwise feed the detector a silent 0 on every tick.
     pub marker: usize,
     pub delta: f64,
     pub lambda: f64,
@@ -115,7 +117,10 @@ pub struct Config {
     /// The single drift channel the DSL exposes as `drift_rising`. `None` disables it.
     pub drift: Option<DriftSpec>,
     /// How many ticks of history the windowed and temporal operators can see. Must cover the widest
-    /// window any rule in the pack asks for, or those rules can never match.
+    /// window any rule in the pack asks for, or those rules can never match. At least 1:
+    /// [`MarkerDomain::new`] refuses 0, which would trim away the tick just recorded and hand the
+    /// pack an empty window every time (the C setter never writes 0, the `.domain` parser refuses
+    /// it, and a Rust host gets the same answer here).
     pub window_cap: usize,
     /// Smoothing of the fused score itself: how fast the verdict is allowed to move, per tick.
     pub score_alpha: f64,
@@ -236,10 +241,42 @@ impl Config {
 
     /// Checks every parameter the core primitives assert on: each alpha in `(0, 1]` ([`Ema`]),
     /// each half-life and the window span finite and above 0 ([`half_life_alpha`]), and the drift
-    /// detector's `delta >= 0` and `lambda > 0`, both finite ([`PageHinkley`]).
+    /// detector's `delta >= 0` and `lambda > 0`, both finite ([`PageHinkley`]). Also the shape
+    /// of the table itself, which the C ABI checks setter by setter and a Rust host building a
+    /// `Config` by hand (tw-scaphe, tw-space) would otherwise get no answer on: a `window_cap` of
+    /// at least 1, each marker name declared once (the pack binds names to indices, so a name
+    /// twice means a rule reading the wrong slot), each weight finite and not negative (a NaN
+    /// weight poisons every score, a negative one subtracts evidence), and a drift index inside
+    /// the table.
     fn validate(&self) -> Result<(), String> {
         let alpha_ok = |a: f64| a > 0.0 && a <= 1.0;
         let duration_ok = |d: f64| d.is_finite() && d > 0.0;
+        if self.window_cap == 0 {
+            return Err("window_cap doit etre >= 1, recu 0".to_string());
+        }
+        for (i, m) in self.markers.iter().enumerate() {
+            if let Some(j) = self.markers[..i].iter().position(|p| p.name == m.name) {
+                return Err(format!(
+                    "le marqueur {} est declare deux fois (indices {j} et {i})",
+                    m.name
+                ));
+            }
+            if !(m.weight.is_finite() && m.weight >= 0.0) {
+                return Err(format!(
+                    "le poids du marqueur {} doit etre fini et >= 0, recu {}",
+                    m.name, m.weight
+                ));
+            }
+        }
+        if let Some(d) = &self.drift
+            && d.marker >= self.markers.len()
+        {
+            return Err(format!(
+                "l'indice de derive {} est hors de la table ({} marqueurs)",
+                d.marker,
+                self.markers.len()
+            ));
+        }
         if !alpha_ok(self.score_alpha) {
             return Err(format!(
                 "score_alpha doit etre dans ]0, 1], recu {}",
@@ -414,17 +451,34 @@ pub struct State {
     /// snapshot at all.
     window: Vec<Snapshot>,
     tick: i64,
-    /// The previous tick's timestamp: the time a half-life smoothing decays over.
+    /// The previous tick's timestamp: the time a half-life smoothing decays over, and the floor
+    /// the next stamp must not go under (see [`State::late_events`]).
     last_ts: Option<i64>,
+    /// Samples refused because their stamp was older than the subject's previous one. The window
+    /// is kept sorted by stamp (the trim and every temporal operator assume it), so an
+    /// out-of-order tick is dropped rather than slotted in, and counted here instead, as
+    /// `GamblingState::late_events` does: a non-zero value means the host's feed is not ordered
+    /// per subject. An equal stamp is accepted, as the C ABI accepts it.
+    pub late_events: u64,
+    /// Samples refused because they carried the wrong number of values: not
+    /// [`Config::pushed_count`]. Padding a short sample with zeros, or ignoring the tail of a
+    /// long one, would score a tick the host never meant to push; a non-zero value means the
+    /// host's push and the `.domain` it loaded disagree on the slot table.
+    pub malformed_events: u64,
     /// The last verdict, kept so the host can read it back after the fact without holding a
     /// pointer into Rust memory.
     pub last: Verdict,
 }
 
 impl State {
-    /// The timestamp of the last sample this subject took, `None` before its first. A host that
-    /// wants to refuse an out-of-order sample instead of letting it corrupt the window (the
-    /// engine requires non-decreasing timestamps per subject) compares against it; the C ABI does.
+    /// The timestamp of the last sample this subject took, `None` before its first. [`ingest`]
+    /// refuses a sample older than it (the engine requires non-decreasing timestamps per subject,
+    /// or the window would hold its ticks out of order) and counts the refusal in
+    /// [`State::late_events`]; the C ABI reads it to refuse the same sample before the call, so
+    /// its return value says so. A host that wants to warn before pushing can compare against
+    /// it too.
+    ///
+    /// [`ingest`]: Domain::ingest
     pub fn last_ts(&self) -> Option<i64> {
         self.last_ts
     }
@@ -581,7 +635,20 @@ impl Domain for MarkerDomain {
         }
     }
 
+    /// One verdict per accepted tick. A sample older than the subject's previous one, or carrying
+    /// a number of values other than [`Config::pushed_count`], is refused before anything moves:
+    /// `None`, no state touched, and a count in [`State::late_events`] or
+    /// [`State::malformed_events`]. The C ABI refuses both ahead of this call; a Rust host
+    /// pushing [`Sample`]s directly gets the same answer here.
     fn ingest(&self, st: &mut State, ev: &Sample) -> Option<Verdict> {
+        if st.last_ts.is_some_and(|prev| ev.ts < prev) {
+            st.late_events += 1;
+            return None;
+        }
+        if ev.raw.len() != self.pushed_count() {
+            st.malformed_events += 1;
+            return None;
+        }
         st.tick += 1;
         // The time since the previous tick, in axis units. The first tick has none: a half-life
         // smoothing only seeds on it, whatever alpha it gets.
@@ -597,7 +664,8 @@ impl Domain for MarkerDomain {
         // somewhere deterministic.
         for (i, spec) in self.config.markers.iter().enumerate() {
             let raw = match &self.formulas[i] {
-                None => ev.raw.get(i).copied().unwrap_or(0.0),
+                // The length was checked above: every pushed slot has its value.
+                None => ev.raw[i],
                 Some(Formula::Expr(e)) => eval_expr(e, &|j: &usize| st.values[*j]),
                 Some(Formula::Sum { operand, .. }) => {
                     let x = st.values[*operand];
@@ -1362,6 +1430,199 @@ rule hot:
                 panic!("un parametre hors bornes doit etre refuse");
             }
         }
+    }
+
+    /// A drift spec pointing past the marker table is refused at load, naming the index, instead
+    /// of feeding the detector a silent 0 every tick.
+    #[test]
+    fn a_drift_index_past_the_table_is_rejected() {
+        let mut cfg = config();
+        cfg.drift.as_mut().unwrap().marker = 2;
+        let err = MarkerDomain::new(cfg, RULES)
+            .err()
+            .expect("indice 2 sur 2 marqueurs");
+        assert!(
+            err.contains("indice de derive 2") && err.contains("2 marqueurs"),
+            "{err}"
+        );
+        let mut cfg = config();
+        cfg.drift.as_mut().unwrap().marker = 1;
+        assert!(MarkerDomain::new(cfg, RULES).is_ok(), "the last index fits");
+    }
+
+    /// A window of 0 ticks would drain the tick just recorded: refused at load, as the `.domain`
+    /// parser refuses `window 0` and the C setter ignores it.
+    #[test]
+    fn a_window_cap_of_zero_is_rejected() {
+        let cfg = Config {
+            window_cap: 0,
+            ..config()
+        };
+        let err = MarkerDomain::new(cfg, RULES).err().expect("window_cap 0");
+        assert!(
+            err.contains("window_cap") && err.contains("recu 0"),
+            "{err}"
+        );
+        let cfg = Config {
+            window_cap: 1,
+            ..config()
+        };
+        assert!(
+            MarkerDomain::new(cfg, RULES).is_ok(),
+            "one tick is a window"
+        );
+    }
+
+    /// Two markers with one name: the pack would bind the name to the first and the host push
+    /// the second. Refused at load, naming both indices, as the C ABI refuses the second
+    /// `tw_config_add_marker`.
+    #[test]
+    fn a_duplicate_marker_name_is_rejected() {
+        let mut cfg = config();
+        cfg.markers.push(MarkerSpec::raw("spike"));
+        let err = MarkerDomain::new(cfg, RULES).err().expect("spike twice");
+        assert!(
+            err.contains("marqueur spike") && err.contains("indices 1 et 2"),
+            "{err}"
+        );
+        let mut cfg = config();
+        cfg.markers.push(MarkerSpec::raw("spike2"));
+        assert!(MarkerDomain::new(cfg, RULES).is_ok());
+    }
+
+    /// A weight that is NaN poisons every base score, an infinite one saturates it, a negative
+    /// one subtracts evidence: all three are refused at load, naming the marker.
+    #[test]
+    fn a_weight_that_is_not_finite_or_negative_is_rejected() {
+        for w in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            let mut cfg = config();
+            cfg.markers[1].weight = w;
+            let err = MarkerDomain::new(cfg, RULES)
+                .err()
+                .unwrap_or_else(|| panic!("weight {w} must be refused"));
+            assert!(err.contains("poids du marqueur spike"), "{err}");
+        }
+        let mut cfg = config();
+        cfg.markers[1].weight = 0.0;
+        assert!(
+            MarkerDomain::new(cfg, RULES).is_ok(),
+            "zero feeds rules only"
+        );
+    }
+
+    /// What a subject looks like from outside: window depth, last stamp, last verdict, counters.
+    fn observe(st: &State) -> (usize, Option<i64>, (u64, usize, String), u64, u64) {
+        (
+            st.window.len(),
+            st.last_ts(),
+            (st.last.score.to_bits(), st.last.fired, st.last.why.clone()),
+            st.late_events,
+            st.malformed_events,
+        )
+    }
+
+    /// A sample older than the subject's previous one is refused without touching anything:
+    /// the window, the stamp, the last verdict and the other subjects stay as they were, and
+    /// the refusal is counted in `late_events`. An equal stamp is accepted, as the C ABI accepts
+    /// it, and an older one only moves the counter.
+    #[test]
+    fn an_out_of_order_sample_is_refused_and_counted() {
+        let domain = MarkerDomain::new(config(), RULES).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+        for ts in 0..6 {
+            for subject in ["s", "other"] {
+                engine
+                    .ingest(Sample {
+                        subject: subject.into(),
+                        ts,
+                        raw: vec![1.0, 0.0],
+                    })
+                    .expect("in order");
+            }
+        }
+        let before = observe(engine.state("s").unwrap());
+        let other_before = observe(engine.state("other").unwrap());
+        assert_eq!((before.0, before.1, before.3), (6, Some(5), 0));
+
+        let late = engine.ingest(Sample {
+            subject: "s".into(),
+            ts: 3,
+            raw: vec![1.0, 0.0],
+        });
+        assert!(late.is_none(), "an older stamp gives no verdict");
+        let after = observe(engine.state("s").unwrap());
+        assert_eq!(after.3, 1, "counted once");
+        assert_eq!(
+            (after.0, after.1, after.2.clone(), after.4),
+            (before.0, before.1, before.2.clone(), before.4),
+            "nothing else moved"
+        );
+        assert_eq!(observe(engine.state("other").unwrap()), other_before);
+
+        let equal = engine.ingest(Sample {
+            subject: "s".into(),
+            ts: 5,
+            raw: vec![1.0, 0.0],
+        });
+        assert!(equal.is_some(), "an equal stamp is a tick");
+        let st = engine.state("s").unwrap();
+        assert_eq!((st.window.len(), st.late_events), (7, 1));
+    }
+
+    /// A sample whose length is not the pushed slot count is refused rather than padded with
+    /// zeros or truncated: no tick, nothing moves, and `malformed_events` counts it. On a
+    /// `.domain` with computed markers the pushed count is the slot count, not the table size.
+    #[test]
+    fn a_sample_with_the_wrong_arity_is_refused_and_counted() {
+        let domain = MarkerDomain::new(config(), RULES).expect("le pack doit compiler");
+        let mut engine = Engine::new(domain);
+        for ts in 0..4 {
+            engine
+                .ingest(Sample {
+                    subject: "s".into(),
+                    ts,
+                    raw: vec![1.0, 0.0],
+                })
+                .expect("two values for two markers");
+        }
+        let before = observe(engine.state("s").unwrap());
+        for raw in [vec![], vec![1.0], vec![1.0, 0.0, 0.0]] {
+            let v = engine.ingest(Sample {
+                subject: "s".into(),
+                ts: 4,
+                raw: raw.clone(),
+            });
+            assert!(v.is_none(), "{raw:?} is not a tick");
+        }
+        let after = observe(engine.state("s").unwrap());
+        assert_eq!(after.4, 3, "counted each time");
+        assert_eq!(
+            (after.0, after.1, after.2.clone(), after.3),
+            (before.0, before.1, before.2.clone(), before.3),
+            "nothing else moved"
+        );
+
+        // Seven markers, two of them pushed: seven values are refused, two are the tick.
+        let domain = computed_domain(COMPUTED_RULES);
+        assert_eq!(domain.pushed_count(), 2);
+        let mut engine = Engine::new(domain);
+        let seven = engine.ingest(Sample {
+            subject: "p".into(),
+            ts: 1,
+            raw: vec![0.0; 7],
+        });
+        assert!(seven.is_none());
+        let two = engine.ingest(Sample {
+            subject: "p".into(),
+            ts: 1,
+            raw: vec![1.0, 0.0],
+        });
+        assert!(two.is_some());
+        let st = engine.state("p").unwrap();
+        assert_eq!(
+            (st.malformed_events, st.late_events, st.window.len()),
+            (1, 0, 1)
+        );
     }
 
     /// The window is bounded by the config: a long session cannot grow state without limit.
