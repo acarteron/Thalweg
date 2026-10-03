@@ -130,8 +130,7 @@ filter     = fconj { "or" fconj } ;                  (* per entity, on its own m
                                                         "Filters" *)
 fconj      = fterm { "and" fterm } ;
 fterm      = "not" fterm | "(" filter ")" | ident test ;  (* ident: a marker of the kind *)
-effect     = "add" number "points" | "flag on" ident
-           | "dampen" ( "by" number | "with half-life" number timeunit )   (* per tick, or on time *)
+effect     = "add" number "points" | "dampen by" number | "flag on" ident
            | "set" ident "to" [ "-" ] number ;      (* a named number for the host *)
 
 (* ---- TEMPORAL layer (Maloya / Allen); operators are left-associative ---- *)
@@ -493,8 +492,7 @@ pub enum Predicate {
     ScoreAbovePopQuantile(f64),                       // "score above population quantile Q"
 }
 pub enum Comparator { High, Strong, Above(f64), Below(f64) } // High=>=0.35, Strong=>=0.70, Below is a strict <
-pub enum Effect { Add(f64), Dampen(f64), DampenHalfLife(u32),   // half-life in timebase units
-                  Flag(String), Set { name: String, value: f64 } }
+pub enum Effect { Add(f64), Dampen(f64), Flag(String), Set { name: String, value: f64 } }
 
 // ---- temporal layer (Maloya / Allen) ----
 
@@ -586,16 +584,6 @@ on the snapshots up to that tick.
 
 This order is load-bearing: a `level-only` dampener must apply AFTER the bonus, matching the
 current hard-coded corroboration gate.
-
-**`dampen by F` is per tick.** The factor applies on every tick the rule fires, so its strength
-per second depends on the push cadence: `dampen by 0.85` at 1 Hz is `0.85^4 = 0.52` per second at
-4 Hz. **`dampen with half-life <duration>`** says it on the time axis: while the rule fires, the
-score halves every `half-life`, whatever the cadence (each tick multiplies by `0.5 ^ (dt /
-half-life)`, `dt` the time since the previous tick in the window, computed with
-`tw_core::half_life_alpha` so it rounds exactly as the core's smoothing does; a subject's first
-tick dampens by nothing). A `dampen by F` tuned at 1 Hz converts to the half-life `ln 0.5 / ln F`
-seconds (0.85 gives 4.27 s, 0.7 gives 1.94 s). With this and `for <duration>`, every effect of a
-pack can be written on the time axis.
 
 `CompiledPack::evaluate` returns an `Outcome { bonus, dampen, fired, flags, directives }`: the
 capped bonus, the dampen product, the list of fired rules, the flag labels, and the directives. The
