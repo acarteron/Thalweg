@@ -56,15 +56,22 @@ pub struct Fused<K> {
 impl<K> Fused<K> {
     /// Applies a post-EMA multiplier (a corroboration gate, a DSL `dampen` product) to the
     /// smoothed score, then clamps the result to `0..=100` and re-bands it. The EMA state is
-    /// untouched, so the trajectory keeps tracking the raw signal. A non-finite factor is
-    /// ignored (and sets `clipped`).
+    /// untouched, so the trajectory keeps tracking the raw signal.
+    ///
+    /// A factor is REFUSED (ignored, and `clipped` is set) when it is not finite, or when the
+    /// running product or the score it would give is not finite. Checking the argument alone is
+    /// not enough: two finite factors of `1e200` overflow the product to infinity, and `0 * inf`
+    /// is a NaN that `clamp` passes through. Refusing rather than saturating keeps `factor` the
+    /// exact product of the factors that were applied, so `score = smoothed * factor` still adds
+    /// up for the explanation; a saturated stand-in would be a factor nobody asked for.
     pub fn scale(&mut self, factor: f64) {
-        if !factor.is_finite() {
+        let product = self.factor * factor;
+        let score = self.smoothed * product;
+        if !factor.is_finite() || !product.is_finite() || !score.is_finite() {
             self.clipped = true;
             return;
         }
-        self.factor *= factor;
-        let score = self.smoothed * self.factor;
+        self.factor = product;
         self.score = score.clamp(0.0, 100.0);
         self.clipped |= self.score != score;
         self.level = level_of(self.score);
@@ -302,5 +309,39 @@ mod tests {
         f.scale(-1.0);
         assert_eq!(f.score, 0.0);
         assert_eq!(f.level, 0);
+    }
+
+    /// Each factor is finite, their product is not: `1e200 * 1e200` overflows, and on a smoothed
+    /// score of 0 the result used to be `0 * inf`, a NaN the clamp let through. The second factor
+    /// is refused: the first stays applied, the score stays finite and in band.
+    #[test]
+    fn two_huge_factors_keep_the_score_finite() {
+        let mut f = fuse_parts([(K::A, 0.0)], |_| 1.0, 0.0, &mut Ema::new(), 0.5);
+        assert_eq!(f.smoothed, 0.0);
+        f.scale(1e200);
+        assert_eq!(f.factor, 1e200, "a finite product is applied");
+        assert_eq!(f.score, 0.0);
+        assert!(!f.clipped);
+        f.scale(1e200);
+        assert!(f.score.is_finite());
+        assert_eq!(f.score, 0.0);
+        assert_eq!(f.level, 0);
+        assert_eq!(
+            f.factor, 1e200,
+            "the overflowing factor is refused, not saturated"
+        );
+        assert!(f.clipped, "a refused factor is flagged");
+    }
+
+    /// `factor` is documented as the product of the applied factors; nothing pinned it.
+    #[test]
+    fn factor_is_the_product_of_the_applied_factors() {
+        let mut f = fuse_parts([(K::A, 0.5)], |_| 1.0, 0.0, &mut Ema::new(), 0.5);
+        assert_eq!(f.factor, 1.0, "no factor applied yet");
+        f.scale(0.5);
+        f.scale(0.8);
+        assert_eq!(f.factor, 0.5 * 0.8);
+        assert_eq!(f.score, f.smoothed * f.factor, "the explanation adds up");
+        assert!(!f.clipped);
     }
 }

@@ -302,6 +302,15 @@ fn clamp01_bounds_finite_values() {
     assert_eq!(clamp01(3.0), 1.0);
 }
 
+/// The max-then-min order is deliberate: `NaN.max(0.0)` is 0, where `f64::clamp` would hand the
+/// NaN through. The comment in stats.rs claims it; this pins it, infinities included.
+#[test]
+fn clamp01_maps_nan_to_zero() {
+    assert_eq!(clamp01(f64::NAN), 0.0);
+    assert_eq!(clamp01(f64::INFINITY), 1.0);
+    assert_eq!(clamp01(f64::NEG_INFINITY), 0.0);
+}
+
 // ---- RulePack -----------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -558,6 +567,13 @@ fn page_hinkley_rejects_a_zero_lambda() {
 #[should_panic(expected = "delta")]
 fn page_hinkley_rejects_a_nan_delta() {
     PageHinkley::with_restart(f64::NAN, 1.0, true);
+}
+
+/// A negative slack counts a flat series as drift (see `with_params`): refused, like NaN.
+#[test]
+#[should_panic(expected = "delta")]
+fn page_hinkley_rejects_a_negative_delta() {
+    PageHinkley::with_params(-0.1, 1.0);
 }
 
 /// NaN has no band. It maps to 0 on purpose (no evidence is no signal), not by falling through.

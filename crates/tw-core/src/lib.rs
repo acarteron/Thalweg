@@ -22,7 +22,7 @@ pub mod source;
 pub mod stats;
 pub mod window_sum;
 
-pub use config::{level_label, level_of};
+pub use config::{ACTIONABLE_SCORE, STRONG_SCORE, WATCH_SCORE, level_label, level_of};
 pub use domain::{Domain, Event};
 pub use drift::PageHinkley;
 pub use ema::{Ema, half_life_alpha};

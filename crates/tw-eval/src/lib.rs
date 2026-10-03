@@ -602,9 +602,10 @@ pub fn print_tx_metrics(title: &str, points: &[(f64, bool)]) {
         pos,
         points.len() - pos
     );
-    let c = confusion_over(points, 45.0);
+    let c = confusion_over(points, tw_core::ACTIONABLE_SCORE);
     println!(
-        "at the actionable level (score >= 45): precision {:.2} | recall {:.2} | FPR {:.3}",
+        "at the actionable level (score >= {}): precision {:.2} | recall {:.2} | FPR {:.3}",
+        tw_core::ACTIONABLE_SCORE,
         c.precision(),
         c.recall(),
         c.fpr()
