@@ -341,14 +341,22 @@ pub enum Timebase {
     /// The host stamps in milliseconds: sub-second orderings survive, and `within 1 second` is
     /// expressible.
     Milliseconds,
+    /// The host stamps a counter that is NOT time: a machine cycle, a game turn, a transaction
+    /// number, a sample index. Durations are written in `units` (`within 3 units`, `for 2 units`,
+    /// `over the last 10 units`) and kept as written; a real unit (`seconds`, `minutes`) is a
+    /// compile error, since nothing says how long a unit lasts. On a real axis, `units` is the
+    /// error. So a pack can never mix the two in silence.
+    Units,
 }
 
 impl Timebase {
-    /// How many axis units make one second. The factor the parser scales authored durations by.
-    pub fn units_per_second(self) -> u32 {
+    /// How many axis units make one second: the factor the parser scales authored durations by.
+    /// `None` on a [`Timebase::Units`] axis, which is not time.
+    pub fn units_per_second(self) -> Option<u32> {
         match self {
-            Timebase::Seconds => 1,
-            Timebase::Milliseconds => 1000,
+            Timebase::Seconds => Some(1),
+            Timebase::Milliseconds => Some(1000),
+            Timebase::Units => None,
         }
     }
 
@@ -358,6 +366,42 @@ impl Timebase {
         match self {
             Timebase::Seconds => "s",
             Timebase::Milliseconds => "ms",
+            Timebase::Units => "u",
+        }
+    }
+}
+
+/// A length of the host's axis as a `.domain` writes it (a half-life, a window span): a real
+/// duration, kept in seconds whatever unit was written (`2 seconds`, `500 milliseconds`), or a
+/// count of axis units on a `timebase units` axis (`3 units`). The `.domain` does not know the
+/// pack's axis; [`AxisLength::in_axis_units`] converts once the pair is compiled, and refuses a
+/// mismatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AxisLength {
+    Seconds(f64),
+    Units(f64),
+}
+
+impl AxisLength {
+    /// The number as written, in seconds or in units.
+    pub fn value(self) -> f64 {
+        match self {
+            AxisLength::Seconds(v) | AxisLength::Units(v) => v,
+        }
+    }
+
+    /// This length in the units the host stamps on axis `tb`. A real duration on a `units` axis, or
+    /// a count of units on a time axis, is an error: neither has a meaning on the other.
+    pub fn in_axis_units(self, tb: Timebase) -> Result<f64, String> {
+        match (self, tb.units_per_second()) {
+            (AxisLength::Seconds(s), Some(ups)) => Ok(s * f64::from(ups)),
+            (AxisLength::Units(u), None) => Ok(u),
+            (AxisLength::Seconds(s), None) => Err(format!(
+                "{s} seconds on a `timebase units` axis: write the length in units"
+            )),
+            (AxisLength::Units(u), Some(_)) => Err(format!(
+                "{u} units on a time axis: `units` needs `timebase units` in the pack"
+            )),
         }
     }
 }
