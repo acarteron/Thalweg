@@ -45,6 +45,7 @@ engine in replay mode, so demo, quantified proof and production run the same log
 | [docs/improvements.md](docs/improvements.md) | Improvement backlog: defects found by *using* the core from a host, each with evidence, cause and the cost of fixing it. |
 | [docs/analysis.md](docs/analysis.md) | Analysis and positioning: principles, current and possible uses, advantages and limits, comparison with gambling, fraud, game AI and CEP tools, and the phased plan. |
 | [docs/entities.md](docs/entities.md) | Design note (implemented): static entities and categorical values in a subject, the `.domain` declaration and its grammar, and the template Thalweg ships. |
+| [docs/unreal-plugin.md](docs/unreal-plugin.md) | Design note (proposed): an Unreal plugin, in its own project, that generates the `.domain` from the artists' Blueprints and validates the pack in the editor. |
 
 The as-built indicator/rule reference, the real-data validation findings and the calibrated
 packs live in the private studies repo, not here (this repo ships mechanism, not numbers).
@@ -82,8 +83,8 @@ thalweg/
     tw-eval/         the generic measurement harness: Outcome/Labeled traits, evaluate<D>, roc_auc
     tw-demo/         binary: synthetic narrative + domain-parametric metrics (Engine in replay)
     tw-wasm/         wasm-bindgen wrapper (run_trajectory), for the web dashboard's future scope
-    tw-ffi/          C ABI surface: the core for native hosts (game engines, C++ services)
-      domain.rs      the marker-driven domain: a host DECLARES markers/smoothing/drift, no Rust
+    tw-markers/      the marker-driven domain: a host DECLARES markers/smoothing/drift, no Rust
+    tw-ffi/          C ABI surface over tw-markers, for native hosts (game engines, C++ services)
       lib.rs         the C ABI (marshalling only), include/tw_thalweg.h is the contract
   examples/rules/    default (uncalibrated) DSL packs: gambling.rules, fraud.rules
   examples/domains/  .domain + .rules pairs: the annotated template, and the watch conversion
@@ -159,8 +160,8 @@ A domain that is only markers, entities and rules needs no Rust at all: declare 
 `.domain` file (kinds, entities with attributes, categorical and numeric markers, smoothing,
 weights, drift, window) and write its `.rules` pack against it. Start from
 [examples/domains/template.domain](examples/domains/template.domain) and its
-[template.rules](examples/domains/template.rules); `cargo run -p tw-ffi --example domain_template`
-runs the pair from Rust ([domain_template.rs](crates/tw-ffi/examples/domain_template.rs)), and C
+[template.rules](examples/domains/template.rules); `cargo run -p tw-markers --example domain_template`
+runs the pair from Rust ([domain_template.rs](crates/tw-markers/examples/domain_template.rs)), and C
 or C++ hosts load the same text with `tw_config_from_domain` (see
 [tw_thalweg.h](crates/tw-ffi/include/tw_thalweg.h)). [watch.domain](examples/domains/watch.domain)
 converts an existing hand-written game domain; [docs/entities.md](docs/entities.md) has the

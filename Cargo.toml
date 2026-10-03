@@ -8,6 +8,7 @@ members = [
     "crates/tw-connectors",
     "crates/tw-demo",
     "crates/tw-wasm",
+    "crates/tw-markers",
     "crates/tw-ffi",
 ]
 

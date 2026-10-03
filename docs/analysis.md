@@ -58,7 +58,7 @@ Game direction is the most advanced use: three hosts, two engines, and designer 
 | Responsible gambling | `tw-gambling` and the studies repo | Validated offline on bwin and Mendeley payments; not in production |
 | Payment fraud | `tw-fraud` | Proof of genericity; synthetic data plus Sparkov, PaySim and ULB in the studies repo |
 | Demo and pitch | `tw-demo`; a web dashboard stub | Narrative of three synthetic trajectories |
-| Domain template | `examples/domains/` (annotated template, the tw-scaphe watch domain converted) and `cargo run -p tw-ffi --example domain_template` | New: tested, not yet adopted by a host |
+| Domain template | `examples/domains/` (annotated template, the tw-scaphe watch domain converted) and `cargo run -p tw-markers --example domain_template` | New: tested; tw-scaphe runs its patrol domain on it |
 
 What each game host does:
 
@@ -157,14 +157,22 @@ Game-side limits:
 
 - **Threshold reachability.** The Unreal host notes a threshold that was unreachable at the game's
   real pace for months; nothing checks this automatically.
-- **Counts need code.** Aggregation is a deliberate non-goal of the DSL ("all aggregation lives in
-  the domain indicators", [rules-dsl.md](rules-dsl.md)), so tw-scaphe computes `sweep` (pings in the
-  last 20 s) in Rust. A host using the C ABI has no way to declare such a count.
+- **Counts and arithmetic need code.** Aggregation is a deliberate non-goal of the DSL ("all
+  aggregation lives in the domain indicators", [rules-dsl.md](rules-dsl.md)), and the generic domain
+  computes nothing between markers, so tw-scaphe computes `sweep` (pings in the last 20 s) in Rust
+  and a product such as `threat = proximity x speed` would also be the game's. A host using the C
+  ABI has no way to declare either. Computed markers in the domain are designed
+  ([computed-markers.md](computed-markers.md)).
+- **Cadence is coupled to tuning.** Smoothing alphas, `window` and the bonus of an edge rule all
+  count ticks, so a host that pushes faster to react sooner (tw-scaphe reacts up to a second late at
+  1 Hz) must retune its domain and its pack ([computed-markers.md](computed-markers.md), last
+  section).
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
   hand-written ABI header, desync is a real risk. The ABI is at 0.4.1 while bp-integration still
   vendors 0.3.0.
-- **Hosts not migrated yet.** tw-space and tw-scaphe still write their registries by hand, and
-  bp-integration still parses its own RON domain file; none uses `.domain` yet.
+- **Hosts not all migrated.** tw-scaphe runs its patrol domain from a `.domain` file on the
+  generic domain (`tw-markers`); tw-space still writes its registry by hand, and bp-integration
+  still parses its own RON domain file.
 - **Large packs without tests.** At 724 lines, a pack needs scenario tests (scripted input, expected
   flags); the probe is only a first step.
 - **Dual use.** The same mechanism protects a gambler and steers engagement in a game; harmless in a
@@ -271,8 +279,9 @@ sidecar. In games and browsers, Thalweg runs alone, where no JVM engine can go.
 - **State snapshots and restore** (Flink checkpoints): for production restarts and for game saves.
 - **Watermarks with allowed lateness** (Flink, Kafka Streams): buffer slightly late events instead
   of dropping them.
-- **Windowed counts** (Flink `times`, Esper `match_recognize`): as a declared marker kind in
-  `tw-ffi`, not a rule operator, since the DSL keeps aggregation out by design.
+- **Windowed counts** (Flink `times`, Esper `match_recognize`): as a computed marker in the
+  `.domain` (`sum of ping over 20 seconds`), not a rule operator, since the DSL keeps aggregation
+  out by design ([computed-markers.md](computed-markers.md)).
 - **A test pseudo clock** (Drools Fusion): a replayable scenario harness for packs.
 
 ## Positioning and plan
@@ -303,11 +312,12 @@ flowchart LR
   end
   subgraph S2["Stage 2: Next, the game market"]
     s2a["Pack scenario tests"]
-    s2b["Count marker kind in tw-ffi"]
+    s2b["Computed markers: sums and arithmetic"]
     s2c["Header signature check"]
     s2d["Reachability report"]
     s2e["Entities and status values (done)"]
     s2f["Hosts migrated to .domain"]
+    s2g["Unreal plugin, domain from Blueprints"]
   end
   subgraph S3["Stage 3: When a gambling pilot exists"]
     s3a["State snapshot and restore"]
@@ -343,9 +353,13 @@ Gate A: licence decided, bwin baseline and challenger recorded, libraries vendor
 - [ ] A scenario format and test runner for packs: scripted ticks in, expected flags and score
   bands out, generalising `thalweg_probe.c`. Done when each host's pack runs its scenarios in CI
   (bp-integration needs a CI runner first).
-- [ ] A windowed-count marker kind in `tw-ffi`'s marker-driven domain (e.g. pings in the last 20 s),
-  declared next to smoothing and drift. Aggregation stays out of the rules, as the DSL spec
-  requires. Done when a host declares a count without writing code.
+- [x] Move the generic marker-driven domain out of `tw-ffi` into its own crate, `tw-markers`, so a
+  Rust host no longer depends on the C layer for it (reported by tw-scaphe). `tw-ffi` re-exports it.
+- [ ] Computed markers in the `.domain`: arithmetic between markers of one tick (`threat =
+  proximity * speed`) and windowed sums over a duration (`sweep = sum of ping over 20 seconds`),
+  declared next to smoothing and drift ([computed-markers.md](computed-markers.md)). Aggregation
+  stays out of the rules, as the DSL spec requires. Done when tw-scaphe declares `sweep` and drops
+  its Rust count.
 - [ ] Check the C header's function signatures, not only the `TwVerdict` layout (e.g. cbindgen in
   check mode). Done when a changed parameter list fails CI.
 - [ ] Threshold reachability report on recorded sessions, reusing the scenario format. Done when an
@@ -354,9 +368,13 @@ Gate A: licence decided, bwin baseline and challenger recorded, libraries vendor
   from a template Thalweg ships ([entities.md](entities.md)). Done when a host's pack can say
   `drone(any) state is engaged` and the explanation names the entity that matched. Done in #25 to #29
   (ABI 0.4.1).
-- [ ] Migrate the hosts to `.domain` files: tw-space and tw-scaphe's hand-written registries,
-  bp-integration's own RON parser (after vendoring ABI 0.4.1). Done when no host matches marker
+- [ ] Migrate the hosts to `.domain` files: tw-space's hand-written registry, bp-integration's own
+  RON parser (after vendoring ABI 0.4.1). tw-scaphe is done. Done when no host matches marker
   names or parses a domain file itself.
+- [ ] An Unreal plugin in its own project, extracted from bp-integration's `ThalwegDirector`, whose
+  editor module generates the `.domain` from the Blueprints (kinds, enum states, attributes) and
+  validates the pack on save ([unreal-plugin.md](unreal-plugin.md)). After the bp-integration
+  migration. Done when bp-integration consumes the plugin and no longer writes its domain by hand.
 
 Gate B: every host's pack runs its scenario tests in CI.
 

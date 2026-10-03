@@ -9,8 +9,9 @@ description = "C ABI surface: tw-core for native hosts (game engines, C++ servic
 # `staticlib` (.a) is the nominal mode - the detector ends up INSIDE the host binary, so there is
 # nothing to deploy alongside and no version to desynchronise. `cdylib` (.so) is the fallback for a
 # host whose toolchain will not link a foreign archive. `rlib` keeps the crate usable from Rust
-# (the tests, and any Rust host that wants the generic domain without the ABI).
+# (the tests). A Rust host that wants the generic domain depends on `tw-markers`, not on this crate.
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 tw-core = { path = "../tw-core" }
+tw-markers = { path = "../tw-markers" }
