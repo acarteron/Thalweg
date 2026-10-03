@@ -6,7 +6,8 @@ with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below
 entities and selectors in rules (step 3 implemented: see "The rules surface" and
 [rules-dsl.md](rules-dsl.md#entity-selectors-kindpick-marker-test) for the grammar), and the C ABI
 (step 4, tw-ffi 0.4.0: see "The C ABI"), and the template with a worked conversion (step 5: see
-"The template and the worked example").
+"The template and the worked example"). Host metadata (`with` on a marker, `host` lines) and the
+drift restart policy followed on 2026-10-03 (tw-ffi 0.5.0: see "Host metadata").
 
 A rule can name several **entities inside one subject** (the drones of a squad, the sensors of a
 home, the cards of a customer) and test **categorical values** (`is engaged`, `becomes destroyed`).
@@ -79,17 +80,23 @@ The text is read by the `.rules` lexer (same comments, numbers, identifiers and 
 `DomainSpec`.
 
 ```ebnf
-domain      = { kind | entity | marker | setting } ;
+domain      = { kind | entity | marker | setting | host } ;
 kind        = "kind" name ":" marker { marker } ;      (* markers indented deeper than "kind" *)
 entity      = "entity" name "is" name [ "with" attribute { "," attribute } ] ;
 attribute   = name name ;                              (* attribute name, then its value *)
-marker      = "marker" name { [ "," ] clause } ;
+marker      = "marker" name { [ "," ] clause } [ [ "," ] metadata ] ;
 clause      = "is" "one" "of" "[" name { "," name } "]"   (* categorical *)
             | "smoothed" "by" number                      (* alpha in (0, 1] *)
             | "weight" number                             (* share of the base score *)
-            | "drift" number number ;                     (* Page-Hinkley delta >= 0, lambda > 0 *)
+            | "drift" number number [ restart ] ;         (* Page-Hinkley delta >= 0, lambda > 0 *)
+restart     = "restart" | "no" "restart" ;               (* default: restart *)
+metadata    = "with" entry { "," entry } ;            (* host metadata, the marker's last clause *)
+entry       = name value ;                             (* keys unique per marker *)
 setting     = "window" number                         (* whole ticks, 1 .. 2^32-1 *)
             | "score" "smoothed" "by" number ;           (* alpha in (0, 1] *)
+host        = "host" name value ;                      (* keys unique per file *)
+value       = scalar | "[" [ scalar { "," scalar } ] "]" ;
+scalar      = ident | [ "-" ] number ;                 (* an ident here may contain "." *)
 name        = ident without "." ;
 ```
 
@@ -112,8 +119,8 @@ name        = ident without "." ;
   0.25 weight 0.6, drift 0.02 0.3`). A numeric marker without `smoothed by` is raw (used as
   pushed); without `weight` its weight is 0 (it feeds rules only). The spec stores these
   maintenance attributes; the native domains maintain their own indicators and ignore them, the
-  C ABI (step 4) applies them. `drift` keeps no restart flag: the step 4 loader picks the core's
-  default (restart on signal).
+  C ABI (step 4) applies them. `drift <delta> <lambda>` may end with `restart` or `no restart`
+  (`Drift::restart`); without either, the loader picks the core's default (restart on signal).
 - **Attribute values** are names (words), not numbers.
 
 **Slot order (the host's push order).** Subject markers and entities contribute slots in FILE
@@ -145,6 +152,44 @@ value: a host pushes every slot, every tick.
 - `drift` on more than one slot: the core has a single `drift rising` channel (a kind marker with
   `drift` is therefore valid for one entity only);
 - a kind with no marker.
+
+### Host metadata
+
+A host often keeps data next to each marker that only it understands: bp-integration derives each
+marker from its facts (`from: [damage_dealt_per_pilot], as: rate, window: 4, full:
+hits_per_second_full`) and lists the flags its read cache refreshes. Rather than a second file
+with its own parser, the `.domain` carries it, and the core keeps it **verbatim and never
+interprets it**:
+
+```
+host cached-flags [scramble, converge, feint]
+host cached-directives [retry_scale, part_gap_scale]
+
+marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
+                 window 4, full hits_per_second_full
+marker assault smoothed by 0.5 with from [kills, damage_dealt], as impulse
+marker regime smoothed by 0.15, drift 0.02 1.0 restart with as rate, window 4
+```
+
+- **`with <key> <value>, ...`** on a marker (subject or kind marker), always its LAST clause: its
+  keys are free words, so a clause after it would read as one more key, and is an error. An entry
+  that continues on a later line must start to the right of the `marker` keyword, so a trailing
+  comma cannot swallow the next declaration as a key (an error with its line). Keys are names
+  (no `.`), unique per marker. A categorical marker may carry metadata: it is not maintenance.
+- **`host <key> <value>`** at top level: one entry per line, keys unique per file. Like `window`
+  and `score`, `host` only opens a declaration (a marker may be called `host`).
+- **Values** are a word (an identifier, dots allowed, keywords allowed), a number (optionally
+  negative) or a list of them, possibly empty (`[]`); a list does not nest. A word in quotes is not
+  a value.
+- **No effect.** Metadata adds no slot, takes no part in compiling a pack, and changes no verdict:
+  `Config::from_domain` ignores it, and a domain with and without it scores identically (tested).
+  It is the host's, as the decision is the host's when a rule raises a flag.
+- **Reading it.** `DomainSpec::slot_meta(slot, key)` and `DomainSpec::host_meta(key)` give a
+  `MetaValue` (`Word`, `Number`, `List`). An entity slot exposes its KIND marker's metadata
+  (`p1.hull` and `p2.hull` both read `marker hull`'s). Its text form (`Display`) is a word as
+  written, a number in its shortest decimal form (`0.10` reads `0.1`, `4.0` reads `4`), a list as
+  its items joined by `,` with no space; `MetaValue::items` gives a list's elements, or the scalar
+  itself as one item. The C ABI exposes both forms (see "The C ABI").
 
 **Registry.** `DomainSpec` implements `IndicatorRegistry`: a marker name in a `.rules` pack is a
 slot name (`d1.state is engaged`, `kill-rate high`), and a categorical slot reports its value set.
@@ -278,8 +323,8 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
   `tw_engine_ingest`, index of `tw_engine_marker`). Hosts push every slot, every tick, in slot
   order.
 - **Maintenance from the text.** Numeric: `smoothed by` gives a smoothed marker with that alpha,
-  otherwise raw; `weight` (default 0); `drift` points the detector at that slot with the core's
-  default policy (restart on signal). Categorical: raw, weight 0, no drift. Window and score
+  otherwise raw; `weight` (default 0); `drift` points the detector at that slot, restarting on
+  signal unless the text says `no restart`. Categorical: raw, weight 0, no drift. Window and score
   smoothing come from the text's `window` and `score smoothed by` (step 5, tw-ffi 0.4.1), and keep their defaults
   (64 ticks, 0.25) when it does not declare them; `tw_config_set_window` and
   `tw_config_set_score_alpha` still override them, so a host built from a `.domain` needs no setter
@@ -298,6 +343,32 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
 - **A domain config keeps its slots.** `tw_config_add_marker` and `tw_config_add_smoothed_marker`
   return -1 on it; `tw_config_track_drift` refuses a categorical slot and otherwise replaces the
   drift the text declared.
+- **Host metadata** (tw-ffi 0.5.0). Six reads, for a slot and for the domain level:
+
+  ```c
+  int32_t tw_config_slot_meta(const TwConfig *cfg, int32_t slot, const char *key, char *buf, size_t cap);
+  int32_t tw_config_slot_meta_count(const TwConfig *cfg, int32_t slot, const char *key);
+  int32_t tw_config_slot_meta_item(const TwConfig *cfg, int32_t slot, const char *key, int32_t index,
+                                   char *buf, size_t cap);
+  int32_t tw_config_host_meta(const TwConfig *cfg, const char *key, char *buf, size_t cap);
+  int32_t tw_config_host_meta_count(const TwConfig *cfg, const char *key);
+  int32_t tw_config_host_meta_item(const TwConfig *cfg, const char *key, int32_t index, char *buf,
+                                   size_t cap);
+  ```
+
+  `_meta` copies the whole value as text (the `Display` form: a scalar such as `as` or `window`
+  in one call); `_count` and `_item` read a list element by element (a scalar counts 1 and is its
+  own item 0), so a C++ host never splits a string. A single comma-joined form would have been one
+  function fewer, but would push a splitter onto every host for every list; a count and index
+  alone would make the common scalar a two-call read. The text calls return the length of the
+  whole text excluding the NUL even when truncated, like `snprintf` (a result `>= cap` means
+  retry with `result + 1`; `buf` NULL and `cap` 0 measures); `buf` is NUL-terminated whenever it
+  is non-NULL and `cap > 0`, the empty string on -1. Every call returns -1 for an absent key, an
+  unknown or negative slot, an out-of-range index, a config without a domain, or a NULL `cfg` or
+  `key`. They are reads, and a config stays readable whatever happens to an engine built from it
+  (a poisoned engine included).
+- **Drift restart.** `drift D L no restart` gives `restart_on_signal = false`, as
+  `tw_config_track_drift(..., false)` would; `restart` or nothing keeps `true`.
 - **Errors.** NULL, invalid UTF-8 or a `.domain` error gives NULL and a message in `err`
   (`domain error (line 4): entity 'd1' is of unknown kind 'tank': expected one of drone`), with
   the ABI's usual buffer guarantee: `err` is NUL-terminated whenever it is non-NULL and `cap > 0`,
@@ -311,6 +382,7 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
 | `examples/domains/template.domain`, annotated | The `.rules` pack compiled against it |
 | A native Rust template: `crates/tw-ffi/examples/domain_template.rs` | How the game or service turns observations into values |
 | `tw_config_from_domain` for C and C++ hosts | Their facts and derivations (bp-integration's five verbs stay host side) |
+| Host metadata kept verbatim (`with`, `host`) and its C reads | What the metadata means: the core never reads it |
 
 ## The template and the worked example
 
@@ -319,7 +391,8 @@ As built (step 5):
 - [examples/domains/template.domain](../examples/domains/template.domain) and
   [template.rules](../examples/domains/template.rules): a generic squad (kind `drone`, four entities
   with a `role` attribute, a categorical `state`, a smoothed numeric `damage`, two weighted subject
-  markers, one with drift, `window` and `score smoothed by`), every construct explained in
+  markers, one with drift and an explicit `restart`, `window` and `score smoothed by`, a `with`
+  clause on a kind marker and on a subject marker, a `host` line), every construct explained in
   comments, and a pack using every selector form (any, all, none, by name, by attribute, `becomes`
   on any and all, `becomes (... any ...)`, groups from selectors, categorical `is`), one commented
   rule each.

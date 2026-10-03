@@ -10,6 +10,12 @@
 //! fast the verdict moves. The spec implements
 //! [`IndicatorRegistry`], so a pack compiles against it directly ([`super::compile_with_domain`]).
 //!
+//! The text may also carry HOST METADATA: a `with` clause on a marker (`with from damage_dealt, as
+//! rate, window 4`) and `host <key> <value>` lines at top level (`host cached-flags [scramble,
+//! converge]`). The core stores them as written ([`MetaValue`]) and never interprets them: they
+//! have no effect on slots, compilation or scoring, and exist so a host can keep its own
+//! derivations next to the markers they feed instead of in a second file with its own parser.
+//!
 //! See `docs/entities.md` for the grammar (EBNF), the slot order and the checks.
 
 use super::lexer::{Tok, Token, lex};
@@ -36,13 +42,70 @@ impl core::fmt::Display for DomainError {
 
 impl std::error::Error for DomainError {}
 
-/// Page-Hinkley parameters declared with `drift <delta> <lambda>`.
+/// Page-Hinkley parameters declared with `drift <delta> <lambda> [restart | no restart]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Drift {
     /// Per-step slack, finite and `>= 0`.
     pub delta: f64,
     /// Detection threshold, finite and `> 0`.
     pub lambda: f64,
+    /// What a declared change point does to the detector's reference: `Some(true)` for `restart`
+    /// (re-base on the regime just found), `Some(false)` for `no restart` (keep the whole history),
+    /// `None` when the text does not say, and the loader picks the core's default (restart).
+    pub restart: Option<bool>,
+}
+
+/// A host metadata value (`with <key> <value>` on a marker, `host <key> <value>` at top level),
+/// stored as written. The core never interprets it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MetaValue {
+    /// An identifier (`rate`, `hits_per_second_full`). May contain dots.
+    Word(String),
+    /// A finite number, optionally negative (`4`, `0.10`, `-1`).
+    Number(f64),
+    /// `[item, ...]`, possibly empty. Its items are words and numbers, never lists.
+    List(Vec<MetaValue>),
+}
+
+impl MetaValue {
+    /// The value's items: a list's elements, or the value itself for a word or a number (one
+    /// item). This is how the C ABI indexes a value (`tw_config_slot_meta_item`).
+    pub fn items(&self) -> &[MetaValue] {
+        match self {
+            MetaValue::List(items) => items,
+            scalar => std::slice::from_ref(scalar),
+        }
+    }
+}
+
+/// The text form of a value: a word as written, a number in its shortest round-trip decimal form
+/// (`4`, `0.1`, `-2.5`: `0.10` reads back as `0.1`), a list as its items joined by `,` with no
+/// space (`kills,damage_dealt`, empty for `[]`). Words and numbers never contain a comma, so the
+/// joined form splits back unambiguously.
+impl core::fmt::Display for MetaValue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MetaValue::Word(w) => f.write_str(w),
+            MetaValue::Number(n) => write!(f, "{n}"),
+            MetaValue::List(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Host metadata: `(key, value)` pairs in declaration order, keys unique.
+pub type Meta = Vec<(String, MetaValue)>;
+
+/// The value of `key` in `meta`, if declared.
+fn meta_get<'a>(meta: &'a Meta, key: &str) -> Option<&'a MetaValue> {
+    meta.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 /// How a numeric marker is maintained. The core's native domains ignore these (they maintain
@@ -74,11 +137,19 @@ pub enum MarkerType {
 pub struct MarkerDecl {
     pub name: String,
     pub ty: MarkerType,
+    /// `with <key> <value>, ...`: host metadata, in declaration order, stored verbatim and never
+    /// interpreted. Empty when the marker has no `with` clause.
+    pub meta: Meta,
     /// The source line of the `marker` keyword.
     pub line: usize,
 }
 
 impl MarkerDecl {
+    /// The host metadata value of `key`, if the marker declares it.
+    pub fn meta(&self, key: &str) -> Option<&MetaValue> {
+        meta_get(&self.meta, key)
+    }
+
     /// The declared value set if the marker is categorical, `None` if it is numeric.
     pub fn values(&self) -> Option<&[String]> {
         match &self.ty {
@@ -155,6 +226,9 @@ pub struct DomainSpec {
     /// may move), in `(0, 1]`. `None` when the text does not say, and the engine keeps its
     /// default.
     pub score_alpha: Option<f64>,
+    /// `host <key> <value>` lines: domain-level host metadata, in file order, keys unique. Stored
+    /// verbatim, never interpreted.
+    pub host: Meta,
     slots: Vec<Slot>,
     by_name: HashMap<String, usize>,
 }
@@ -182,6 +256,17 @@ impl DomainSpec {
             Some(e) => &self.kinds[self.entities[e].kind].markers[slot.marker],
             None => &self.markers[slot.marker],
         })
+    }
+
+    /// The host metadata value of `key` on slot `idx`: its marker's `with` clause. Every entity
+    /// slot of a kind marker exposes that kind marker's metadata.
+    pub fn slot_meta(&self, idx: usize, key: &str) -> Option<&MetaValue> {
+        self.slot_marker(idx)?.meta(key)
+    }
+
+    /// The domain-level host metadata value of `key` (`host <key> <value>`).
+    pub fn host_meta(&self, key: &str) -> Option<&MetaValue> {
+        meta_get(&self.host, key)
     }
 
     /// The code of `value` in categorical slot `idx` (its index in the value set), `None` if the
@@ -249,6 +334,8 @@ pub fn parse_domain(src: &str) -> Result<DomainSpec, DomainError> {
 struct Settings {
     window: Option<(usize, usize)>,
     score_alpha: Option<(f64, usize)>,
+    /// `host` lines: key, value, line.
+    host: Vec<(String, MetaValue, usize)>,
 }
 
 /// A top-level declaration, kept in file order for the slot table.
@@ -401,10 +488,11 @@ impl Parser {
                 Some("marker") => out.push(Decl::Marker(self.marker()?)),
                 Some("window") => self.window()?,
                 Some("score") => self.score()?,
+                Some("host") => self.host()?,
                 _ => {
                     return self.err(format!(
-                        "expected a declaration (kind / entity / marker / window / score), \
-                         found {}",
+                        "expected a declaration (kind / entity / marker / window / score / \
+                         host), found {}",
                         self.describe()
                     ));
                 }
@@ -463,6 +551,99 @@ impl Parser {
         }
         self.settings.score_alpha = Some((a, line));
         Ok(())
+    }
+
+    /// `host <key> <value>`: one domain-level host metadata entry. Keys are unique across the
+    /// file.
+    fn host(&mut self) -> Result<(), DomainError> {
+        let line = self.line();
+        self.expect_word("host")?;
+        let key = self.name("a host metadata key")?;
+        if let Some((_, _, at)) = self.settings.host.iter().find(|(k, _, _)| *k == key) {
+            return err_at(
+                line,
+                format!("host key '{key}' is declared twice (first at line {at})"),
+            );
+        }
+        let value = self.meta_value()?;
+        self.settings.host.push((key, value, line));
+        Ok(())
+    }
+
+    /// A metadata value: a word, a number (optionally negative) or a list of them.
+    fn meta_value(&mut self) -> Result<MetaValue, DomainError> {
+        if !self.eat(&Tok::LBracket) {
+            return self.meta_scalar();
+        }
+        let mut items = Vec::new();
+        if !self.eat(&Tok::RBracket) {
+            loop {
+                items.push(self.meta_scalar()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(Tok::RBracket, "]")?;
+        }
+        Ok(MetaValue::List(items))
+    }
+
+    /// A word or a number: a metadata value, or one item of a list.
+    fn meta_scalar(&mut self) -> Result<MetaValue, DomainError> {
+        let negative = self.eat(&Tok::Minus);
+        match self.peek().cloned() {
+            Some(Tok::Num(n)) => {
+                self.pos += 1;
+                Ok(MetaValue::Number(if negative { -n } else { n }))
+            }
+            Some(Tok::Word(w)) if !negative => {
+                self.pos += 1;
+                Ok(MetaValue::Word(w))
+            }
+            _ if negative => self.err(format!(
+                "expected a number after '-', found {}",
+                self.describe()
+            )),
+            _ => self.err(format!(
+                "expected a metadata value (a word, a number or a [list]), found {}",
+                self.describe()
+            )),
+        }
+    }
+
+    /// The entries of a marker's `with` clause, after `with`: `<key> <value>` separated by
+    /// commas. `start` is the line and column of the `marker` keyword: an entry on a later line
+    /// must sit to the right of it, so a trailing comma cannot swallow the next declaration.
+    fn meta_entries(&mut self, marker: &str, start: (usize, usize)) -> Result<Meta, DomainError> {
+        let mut meta: Meta = Vec::new();
+        loop {
+            let at = self.line();
+            if let Some(t) = self.tok()
+                && t.line > start.0
+                && t.col <= start.1
+            {
+                return err_at(
+                    at,
+                    format!(
+                        "metadata of marker '{marker}' continues at or left of its 'marker' \
+                         keyword: indent the continuation, or remove the trailing ','"
+                    ),
+                );
+            }
+            let key = self.name("a metadata key")?;
+            if meta.iter().any(|(k, _)| *k == key) {
+                return err_at(
+                    at,
+                    format!("marker '{marker}' declares metadata key '{key}' twice"),
+                );
+            }
+            let value = self.meta_value()?;
+            meta.push((key, value));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        Ok(meta)
     }
 
     /// `kind <name>:` then its markers: the `marker` keywords indented deeper than `kind`.
@@ -525,15 +706,18 @@ impl Parser {
     }
 
     /// `marker <name>` then its clauses, in any order, optionally separated by commas:
-    /// `is one of [...]`, `smoothed by <alpha>`, `weight <w>`, `drift <delta> <lambda>`.
+    /// `is one of [...]`, `smoothed by <alpha>`, `weight <w>`, `drift <delta> <lambda> [restart |
+    /// no restart]`, and last `with <key> <value>, ...` (host metadata).
     fn marker(&mut self) -> Result<MarkerDecl, DomainError> {
         let line = self.line();
+        let col = self.tok().map_or(0, |t| t.col);
         self.expect_word("marker")?;
         let name = self.unreserved_name("a marker name")?;
         let mut values: Option<Vec<String>> = None;
         let mut alpha = None;
         let mut weight = None;
         let mut drift = None;
+        let mut meta: Meta = Vec::new();
         // The first maintenance clause (and its line), to refuse it on a categorical marker.
         let mut maintenance: Option<(&str, usize)> = None;
         let mut first = true;
@@ -541,11 +725,11 @@ impl Parser {
             let comma = !first && self.eat(&Tok::Comma);
             let at = self.line();
             let clause = match self.peek_word() {
-                Some(w @ ("is" | "smoothed" | "weight" | "drift")) => w.to_string(),
+                Some(w @ ("is" | "smoothed" | "weight" | "drift" | "with")) => w.to_string(),
                 _ if comma => {
                     return self.err(format!(
-                        "expected a marker clause (smoothed by / weight / drift) after ',', \
-                         found {}",
+                        "expected a marker clause (smoothed by / weight / drift / with) after \
+                         ',', found {}",
                         self.describe()
                     ));
                 }
@@ -582,6 +766,20 @@ impl Parser {
                     alpha = Some(a);
                     maintenance.get_or_insert(("smoothed", at));
                 }
+                "with" => {
+                    self.pos += 1;
+                    meta = self.meta_entries(&name, (line, col))?;
+                    // `with` closes the marker: its keys are free words, so a clause after it
+                    // would only be mistaken for one more key.
+                    if let Some(w @ ("is" | "smoothed" | "weight" | "drift" | "with")) =
+                        self.peek_word()
+                    {
+                        return self.err(format!(
+                            "marker '{name}': 'with' must be its last clause, found '{w}' after it"
+                        ));
+                    }
+                    break;
+                }
                 "weight" => {
                     self.pos += 1;
                     if weight.is_some() {
@@ -606,7 +804,19 @@ impl Parser {
                             ),
                         );
                     }
-                    drift = Some(Drift { delta, lambda });
+                    let restart = if self.eat_word("restart") {
+                        Some(true)
+                    } else if self.eat_word("no") {
+                        self.expect_word("restart")?;
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    drift = Some(Drift {
+                        delta,
+                        lambda,
+                        restart,
+                    });
                     maintenance.get_or_insert(("drift", at));
                 }
             }
@@ -630,7 +840,12 @@ impl Parser {
                 drift,
             }),
         };
-        Ok(MarkerDecl { name, ty, line })
+        Ok(MarkerDecl {
+            name,
+            ty,
+            meta,
+            line,
+        })
     }
 
     /// `[v1, v2, ...]`: non-empty, no duplicates.
@@ -800,6 +1015,7 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
         markers,
         window: settings.window.map(|(n, _)| n),
         score_alpha: settings.score_alpha.map(|(a, _)| a),
+        host: settings.host.into_iter().map(|(k, v, _)| (k, v)).collect(),
         slots,
         by_name,
     })
@@ -851,7 +1067,11 @@ marker under-fire smoothed by 0.4 weight 0.4
         MarkerType::Numeric(Numeric {
             alpha,
             weight,
-            drift: drift.map(|(delta, lambda)| Drift { delta, lambda }),
+            drift: drift.map(|(delta, lambda)| Drift {
+                delta,
+                lambda,
+                restart: None,
+            }),
         })
     }
 
@@ -1230,6 +1450,208 @@ marker under-fire smoothed by 0.4 weight 0.4
         // A marker may still be called `window` or `score`: the keyword only opens a declaration.
         let d = parse_domain("marker window\nmarker score weight 1\n").unwrap();
         assert_eq!(slot_names(&d), ["window", "score"]);
+    }
+
+    fn word(w: &str) -> MetaValue {
+        MetaValue::Word(w.to_string())
+    }
+
+    /// bp-integration's swarm domain, as its markers would read with host metadata.
+    const SWARM: &str = "\
+host cached-flags [scramble, converge, feint]
+host cached-directives [retry_scale, part_gap_scale]
+
+marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
+                 window 4, full hits_per_second_full
+marker assault smoothed by 0.5 with from [kills, damage_dealt], as impulse
+marker regime smoothed by 0.15, drift 0.02 1.0 restart with as rate, window 4
+
+kind pilot:
+  marker hull smoothed by 0.2 with from [hull_min], as raw, offset -1.5, empty []
+  marker state is one of [flying, down] with as raw
+entity p1 is pilot
+entity p2 is pilot
+";
+
+    #[test]
+    fn host_metadata_takes_words_numbers_and_lists() {
+        let d = parse_domain(SWARM).unwrap();
+        let kill = d.slot_index("kill-rate").unwrap();
+        assert_eq!(
+            d.slot_meta(kill, "from"),
+            Some(&word("damage_dealt_per_pilot"))
+        );
+        assert_eq!(d.slot_meta(kill, "as"), Some(&word("rate")));
+        assert_eq!(d.slot_meta(kill, "window"), Some(&MetaValue::Number(4.0)));
+        assert_eq!(
+            d.slot_meta(kill, "full"),
+            Some(&word("hits_per_second_full"))
+        );
+        assert_eq!(d.slot_meta(kill, "smooth"), None);
+        // The keys keep their order; the maintenance clauses are unaffected.
+        let keys: Vec<&str> = d.markers[0].meta.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["from", "as", "window", "full"]);
+        assert_eq!(d.markers[0].ty, numeric(Some(0.1), 0.75, None));
+        let assault = d.slot_index("assault").unwrap();
+        assert_eq!(
+            d.slot_meta(assault, "from"),
+            Some(&MetaValue::List(vec![word("kills"), word("damage_dealt")]))
+        );
+        // `with` after `drift ... restart`.
+        let regime = d.slot_index("regime").unwrap();
+        assert_eq!(d.slot_meta(regime, "window"), Some(&MetaValue::Number(4.0)));
+        // A marker without `with` has no metadata, and an unknown slot none either.
+        assert_eq!(
+            parse_domain("marker a\n").unwrap().markers[0].meta,
+            Meta::new()
+        );
+        assert_eq!(d.slot_meta(99, "as"), None);
+
+        // Domain-level host lines, in file order.
+        assert_eq!(
+            d.host_meta("cached-flags"),
+            Some(&MetaValue::List(vec![
+                word("scramble"),
+                word("converge"),
+                word("feint")
+            ]))
+        );
+        assert_eq!(d.host.len(), 2);
+        assert_eq!(d.host[1].0, "cached-directives");
+        assert_eq!(d.host_meta("cached_flags"), None);
+        // Host lines add no slot.
+        assert_eq!(d.marker_count(), 3 + 2 * 2);
+    }
+
+    #[test]
+    fn every_entity_slot_exposes_its_kind_markers_metadata() {
+        let d = parse_domain(SWARM).unwrap();
+        for e in ["p1", "p2"] {
+            let hull = d.slot_index(&format!("{e}.hull")).unwrap();
+            assert_eq!(
+                d.slot_meta(hull, "from"),
+                Some(&MetaValue::List(vec![word("hull_min")]))
+            );
+            assert_eq!(d.slot_meta(hull, "offset"), Some(&MetaValue::Number(-1.5)));
+            assert_eq!(d.slot_meta(hull, "empty"), Some(&MetaValue::List(vec![])));
+            // A categorical marker may carry metadata: it is not maintenance.
+            let state = d.slot_index(&format!("{e}.state")).unwrap();
+            assert_eq!(d.slot_meta(state, "as"), Some(&word("raw")));
+            assert_eq!(d.value_code(state, "down"), Some(1));
+        }
+    }
+
+    #[test]
+    fn metadata_values_render_and_index_as_documented() {
+        let d = parse_domain(SWARM).unwrap();
+        let render = |slot: &str, key: &str| {
+            d.slot_meta(d.slot_index(slot).unwrap(), key)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(render("kill-rate", "as"), "rate");
+        assert_eq!(render("kill-rate", "window"), "4");
+        assert_eq!(render("assault", "from"), "kills,damage_dealt");
+        assert_eq!(render("p1.hull", "offset"), "-1.5");
+        assert_eq!(render("p1.hull", "empty"), "");
+        // Numbers come back in their shortest form: `0.10` was written, `0.1` is read.
+        let n = parse_domain("host alpha 0.10\nhost big 12.50\nhost whole 3.0\n").unwrap();
+        assert_eq!(n.host_meta("alpha").unwrap().to_string(), "0.1");
+        assert_eq!(n.host_meta("big").unwrap().to_string(), "12.5");
+        assert_eq!(n.host_meta("whole").unwrap().to_string(), "3");
+        // A scalar is one item; a list its elements.
+        let flags = d.host_meta("cached-flags").unwrap();
+        assert_eq!(flags.items().len(), 3);
+        assert_eq!(flags.items()[2], word("feint"));
+        let as_ = d.slot_meta(0, "as").unwrap();
+        assert_eq!(as_.items(), std::slice::from_ref(as_));
+        // Words may contain dots and be selector keywords: the core never reads them.
+        let w = parse_domain("marker a with source cfg.full, pick any, n [1, -2, x]\n").unwrap();
+        assert_eq!(w.slot_meta(0, "source"), Some(&word("cfg.full")));
+        assert_eq!(w.slot_meta(0, "pick"), Some(&word("any")));
+        assert_eq!(w.slot_meta(0, "n").unwrap().to_string(), "1,-2,x");
+    }
+
+    #[test]
+    fn metadata_errors_carry_the_line() {
+        assert_fails(
+            "marker a with as rate,\n  as impulse\n",
+            2,
+            "marker 'a' declares metadata key 'as' twice",
+        );
+        assert_fails(
+            "host flags [a]\nmarker m\nhost flags [b]\n",
+            3,
+            "host key 'flags' is declared twice (first at line 1)",
+        );
+        // A trailing comma must not swallow the next declaration as one more key.
+        assert_fails(
+            "marker a with as rate,\nmarker b\n",
+            2,
+            "continues at or left of its 'marker' keyword",
+        );
+        assert_fails(
+            "kind k:\n  marker m with as rate,\n  marker n\nentity e is k\n",
+            3,
+            "continues at or left",
+        );
+        assert_fails(
+            "marker a with as rate,\nwindow 4\n",
+            2,
+            "continues at or left",
+        );
+        // `with` is the last clause.
+        assert_fails(
+            "marker a with as rate weight 1\n",
+            1,
+            "'with' must be its last clause, found 'weight'",
+        );
+        assert_fails("marker a with as rate with b c\n", 1, "last clause");
+        // Values: a word, a number, a list of them; nothing else.
+        assert_fails("\nmarker a with as\n", 2, "expected a metadata value");
+        assert_fails(
+            "marker a with as \"rate\"\n",
+            1,
+            "expected a metadata value",
+        );
+        assert_fails("marker a with as [[x]]\n", 1, "expected a metadata value");
+        assert_fails("marker a with as [x, y\nmarker b\n", 2, "expected ']'");
+        assert_fails("marker a with as [x,]\n", 1, "expected a metadata value");
+        assert_fails("marker a with as -rate\n", 1, "expected a number after '-'");
+        assert_fails("host\n", 1, "expected a host metadata key");
+        assert_fails("host k\n", 1, "expected a metadata value");
+        assert_fails("marker a with 4 x\n", 1, "expected a metadata key");
+        assert_fails("marker a with a.b x\n", 1, "cannot contain '.'");
+        assert_fails("marker a with\n", 1, "expected a metadata key");
+        assert_fails(
+            "marker a weight 1,\n",
+            1,
+            "smoothed by / weight / drift / with",
+        );
+        // `host` only opens a declaration: a marker may be called `host`.
+        let d = parse_domain("marker host with as raw\n").unwrap();
+        assert_eq!(slot_names(&d), ["host"]);
+    }
+
+    #[test]
+    fn drift_takes_an_optional_restart_policy() {
+        let drift = |src: &str| match parse_domain(src).unwrap().markers[0].ty {
+            MarkerType::Numeric(Numeric { drift, .. }) => drift.unwrap().restart,
+            _ => unreachable!(),
+        };
+        assert_eq!(drift("marker a drift 0 1\n"), None);
+        assert_eq!(drift("marker a drift 0 1 restart\n"), Some(true));
+        assert_eq!(
+            drift("marker a drift 0 1 no restart, weight 1\n"),
+            Some(false)
+        );
+        assert_eq!(drift("marker a drift 0 1\n  no restart\n"), Some(false));
+        assert_fails("marker a drift 0 1 no\n", 1, "expected 'restart'");
+        assert_fails(
+            "marker a drift 0 1 restart restart\n",
+            1,
+            "expected a declaration",
+        );
     }
 
     #[test]

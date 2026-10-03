@@ -29,8 +29,8 @@ pub use ast::{
     Quantifier, Selector, Span, StateExpr, Test, Timebase, Trigger, WindowQuantifier,
 };
 pub use domain_spec::{
-    DomainError, DomainSpec, Drift, EntityDecl, KindDecl, MarkerDecl, MarkerType, Numeric, Slot,
-    parse_domain,
+    DomainError, DomainSpec, Drift, EntityDecl, KindDecl, MarkerDecl, MarkerType, Meta, MetaValue,
+    Numeric, Slot, parse_domain,
 };
 pub use eval::{
     CompileWarning, CompiledPack, CompiledRule, EvalCtx, Explanation, Fired, Outcome, RuleRef,
