@@ -7,3 +7,4 @@ description = "Generic marker-driven domain: a tw-core Domain declared in a .dom
 
 [dependencies]
 tw-core = { path = "../tw-core" }
+tw-lang = { path = "../tw-lang" }

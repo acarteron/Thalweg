@@ -421,7 +421,7 @@ already-computed scalars and their history - it never inspects a raw domain even
 no-CEP-over-raw-events principle holds. The `no` keyword stays unreserved (a marker named `no`
 parses as a predicate): it is read as the operator only when an event follows (`no becomes ...`).
 
-Nesting is bounded: an expression may nest at most 64 levels deep (`tw_core::dsl::parser::
+Nesting is bounded: an expression may nest at most 64 levels deep (`tw_lang::parser::
 MAX_NESTING`), counting each `(` or `{`, each `no` prefix, each temporal operator of an infix chain
 (`a precedes b precedes c` is as deep as it is long) and the leaf itself. Past that, the parser
 returns a parse error ("expression nested too deeply"). Rule text is untrusted input - hosts hand
@@ -429,7 +429,7 @@ it over at runtime, and the WASM build runs on a small stack - and parsing, reso
 and dropping a rule all recurse along its tree, so bounding the tree once, at parse time, bounds
 every one of them. No hand-written pack comes near the limit.
 
-## AST (Rust, in `tw-core::dsl::ast`)
+## AST (Rust, in `tw_lang::ast`)
 
 Domain-agnostic; markers and groups are names, resolved later against the domain registry. The
 real types are generic over a `Names` stage (`Parsed` = text, `Resolved` = a marker is a `usize`
@@ -716,15 +716,15 @@ just `rule R fired`.
 
 Build order:
 
-1. `tw-core::dsl::ast` - the types above. No I/O, no deps.
-2. `tw-core::dsl::lexer` - a hand tokenizer (multi-word tokens like "above population
+1. `tw_lang::ast` - the types above. No I/O, no deps.
+2. `tw_lang::lexer` - a hand tokenizer (multi-word tokens like "above population
    quantile" and "over the last" are simplest handled as keyword phrases in the lexer or as
    small parser combinators; pick one and be consistent).
-3. `tw-core::dsl::parser` - recursive descent producing `Program`. A few hundred lines, no
+3. `tw_lang::parser` - recursive descent producing `Program`. A few hundred lines, no
    parser-generator, no external crate.
-4. `tw-core::dsl::resolve` - name to index against a `&dyn IndicatorRegistry` the domain
+4. `tw_lang::resolve` - name to index against a `&dyn IndicatorRegistry` the domain
    provides; weight-sum check; unit lowering. Returns a resolved program or a compile error.
-5. `tw-core::dsl::eval` - the tree-walker over `EvalCtx`, plus the effect-composition order
+5. `tw_lang::eval` - the tree-walker over `EvalCtx`, plus the effect-composition order
    above. Reduce single-threshold rules onto `SimpleRule`, the rest to `CompiledRule`.
 6. Wire `RulePack<K>` to hold both and have `fuse<K>` apply them.
 7. Parse the two example packs in tests; assert they resolve and that known trajectories
@@ -749,7 +749,7 @@ Non-goals (do not build now):
   TOML/JSON later, that is an envelope, not the evaluated form. Do not evaluate TOML at runtime.
 
 Kickoff prompt:
-"Read docs/rules-dsl.md. Implement tw-core::dsl (ast, lexer, parser, resolve, eval) and extend
+"Read docs/rules-dsl.md. Implement tw-lang (ast, lexer, parser, resolve, eval) and extend
 RulePack to hold simple + compiled rules. Parse examples/rules/gambling.rules and prove the
 gambling backtest leads are unchanged before wiring fraud. Show me the AST and parser first."
 
@@ -757,7 +757,7 @@ gambling backtest leads are unchanged before wiring fraud. Show me the AST and p
 
 ## Implementation status (as built, 2026-06-18)
 
-Implemented in `tw-core::dsl` (ast / lexer / parser / resolve / eval), std-only, no new deps,
+Implemented in `tw-lang` (ast / lexer / parser / resolve / eval), std-only, no new deps,
 and verified to build for `wasm32-unknown-unknown` (it ships with the core in WASM). The AST is
 generic over a `Names` stage (`Parsed` = text, `Resolved` = indices); `compile_str(src, &reg)`
 runs parse -> resolve -> compile to a `CompiledPack { simple, compiled, bonus_cap }`. Single
@@ -799,7 +799,7 @@ proven-equivalent alongside it):
 
 ## Implementation status (temporal layer + provenance, as built 2026-07-16)
 
-The Maloya TEMPORAL layer landed on top of the level layer, in the same `tw-core::dsl` crate,
+The Maloya TEMPORAL layer landed on top of the level layer, in the same `tw-lang` crate,
 std-only and WASM-safe. A rule's `when` is now a `Trigger` (`Level(Condition)` | `Event(EventExpr)`);
 `StateExpr` / `EventExpr` carry the Allen operators (`Becomes`, `Occurs`, `OccursState`, `During`,
 `Absent`, `Precedes`, `Overlapping`, `Or`, `And` - `Absent` being `no E during S`, the one operator

@@ -5,8 +5,8 @@
 //! use.
 
 use crate::indicators::Indicator;
-use tw_core::dsl::IndicatorRegistry;
 use tw_core::{Rule, RulePack};
+use tw_lang::IndicatorRegistry;
 
 /// Maps the DSL's kebab-case marker names to the fraud indicator indices (the name->index bridge
 /// `rules/fraud.rules` resolves against). Same role as gambling's `GamblingRegistry`, different
@@ -80,7 +80,7 @@ pub const DSL_SOURCE: &str = include_str!("../../../examples/rules/fraud.rules")
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tw_core::dsl::compile_str;
+    use tw_lang::compile_str;
 
     #[test]
     fn dsl_parses_and_resolves() {

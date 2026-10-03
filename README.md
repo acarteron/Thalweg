@@ -62,10 +62,11 @@ thalweg/
       drift.rs       Page-Hinkley, slow-drift detector (a plain scalar series)
       ema.rs         Ema: a generic one-scalar exponential smoother
       rules.rs       generic rule engine (Rule<K>/RulePack<K>), the DSL compile target
-      dsl/           the rules DSL: ast, lexer, parser, resolve, eval (compiles .rules -> RulePack)
       config.rs      default score-to-level thresholds
       fusion.rs      fuse<K>(): weighted base + capped rule bonus, EMA-smoothed, banded
       stats.rs       small numeric helpers domains use (mean, std, slope, ...)
+    tw-lang/         the languages, apart from the core: .domain (what exists) and .rules (what to
+                     decide); lexer, parsers, resolve, eval; no dependency
     tw-gambling/     the gambling domain: the reference Domain implementation
       event.rs       canonical betting event model (impl Event; day() derived here)
       money.rs       amounts in minor units (never a float for money)
@@ -129,7 +130,7 @@ python3 -m http.server -d web 8000                                    # open htt
 ### The rules DSL
 
 Rule packs are authored as declarative `.rules` files and compiled to the engine's rule
-packs by `tw-core::dsl` (which also ships in the WASM build). The default, uncalibrated
+packs by `tw-lang` (which also ships in the WASM build). The default, uncalibrated
 packs are in [examples/rules/](examples/rules/); the grammar and design are in
 [docs/rules-dsl.md](docs/rules-dsl.md).
 

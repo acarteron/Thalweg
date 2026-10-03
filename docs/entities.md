@@ -2,7 +2,7 @@
 
 Status: implemented (steps 1 to 5), 2026-10-02: categorical markers (`<marker>
 is <value>`, codes, compile-time checks; see [rules-dsl.md](rules-dsl.md)), the `.domain` parser
-with its registry (`tw_core::dsl::domain_spec`; see "Grammar of `.domain`" below), kinds,
+with its registry (`tw_lang::domain_spec`; see "Grammar of `.domain`" below), kinds,
 entities and selectors in rules (step 3 implemented: see "The rules surface" and
 [rules-dsl.md](rules-dsl.md#entity-selectors-kindpick-marker-test) for the grammar), and the C ABI
 (step 4, tw-ffi 0.4.0: see "The C ABI"), and the template with a worked conversion (step 5: see
@@ -77,7 +77,7 @@ marker under-fire smoothed by 0.4 weight 0.4
 ### Grammar of `.domain` (as built)
 
 The text is read by the `.rules` lexer (same comments, numbers, identifiers and line endings; see
-[rules-dsl.md](rules-dsl.md#lexical-rules)) and parsed by `tw_core::dsl::parse_domain` into a
+[rules-dsl.md](rules-dsl.md#lexical-rules)) and parsed by `tw_lang::parse_domain` into a
 `DomainSpec`.
 
 ```ebnf
@@ -218,7 +218,7 @@ marker regime smoothed by 0.15, drift 0.02 1.0 restart with as rate, window 4
 
 **Registry.** `DomainSpec` implements `IndicatorRegistry`: a marker name in a `.rules` pack is a
 slot name (`d1.state is engaged`, `kill-rate high`), and a categorical slot reports its value set.
-`tw_core::dsl::compile_with_domain(rules, domain)` parses both and returns the spec with the
+`tw_lang::compile_with_domain(rules, domain)` parses both and returns the spec with the
 compiled pack; `DomainSpec::slot_index` and `DomainSpec::value_code` let a host resolve names and
 codes once at load. A kind's marker alone (`state`) is not a slot: it is reached through its
 entity (`d1.state`) or a selector (`drone(any) state`).
@@ -384,7 +384,7 @@ per-entity edge: `or#1(becomes (p2.state is flying and p2.damage>=0.7))`. `all` 
 their expansion. (The `any` expansion carries a marker the evaluator ignores, a one-item `or`
 around the branches, which no written pack can produce; `Condition::per_entity_any`.)
 
-The tests are in `crates/tw-core/tests/entity_selectors.rs` (`a_filter_correlates_...`,
+The tests are in `crates/tw-lang/tests/entity_selectors.rs` (`a_filter_correlates_...`,
 `all_and_none_with_a_filter_...`, `filtered_events_take_per_entity_edges`).
 
 ### Encoding and checks

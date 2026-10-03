@@ -7,4 +7,5 @@ description = "Payment-fraud domain: per-transaction Domain implementation for t
 
 [dependencies]
 tw-core = { path = "../tw-core" }
+tw-lang = { path = "../tw-lang" }
 tw-eval = { path = "../tw-eval" }

@@ -20,7 +20,7 @@
 //! the template cannot rot.
 
 use tw_core::Engine;
-use tw_core::dsl::parse_domain;
+use tw_lang::parse_domain;
 use tw_markers::{Config, MarkerDomain, Sample, Verdict};
 
 /// The declaration and the pack, as a user would copy them.

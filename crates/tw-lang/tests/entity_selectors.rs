@@ -4,7 +4,7 @@
 //! explained. The selectors are expanded at compile time; what is checked here is what a host
 //! sees: when a rule fires, and which entity its explanation names.
 
-use tw_core::dsl::{CompiledPack, DomainSpec, EvalCtx, Snapshot, compile_str, compile_with_domain};
+use tw_lang::{CompiledPack, DomainSpec, EvalCtx, Snapshot, compile_str, compile_with_domain};
 
 struct Ctx {
     window: Vec<Snapshot>,
@@ -320,7 +320,7 @@ rule damaged:
 #[test]
 fn a_selector_without_a_domain_says_a_domain_is_required() {
     struct Plain;
-    impl tw_core::dsl::IndicatorRegistry for Plain {
+    impl tw_lang::IndicatorRegistry for Plain {
         fn marker_index(&self, name: &str) -> Option<usize> {
             (name == "kill-rate").then_some(0)
         }

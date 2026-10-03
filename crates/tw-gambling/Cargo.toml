@@ -7,4 +7,5 @@ description = "Gambling domain: the reference Domain implementation for tw-core.
 
 [dependencies]
 tw-core = { path = "../tw-core" }
+tw-lang = { path = "../tw-lang" }
 tw-eval = { path = "../tw-eval" }

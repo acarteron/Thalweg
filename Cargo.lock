@@ -504,9 +504,6 @@ dependencies = [
 [[package]]
 name = "tw-core"
 version = "0.1.0"
-dependencies = [
- "criterion",
-]
 
 [[package]]
 name = "tw-demo"
@@ -531,6 +528,7 @@ name = "tw-ffi"
 version = "0.6.0"
 dependencies = [
  "tw-core",
+ "tw-lang",
  "tw-markers",
 ]
 
@@ -540,6 +538,7 @@ version = "0.1.0"
 dependencies = [
  "tw-core",
  "tw-eval",
+ "tw-lang",
 ]
 
 [[package]]
@@ -548,6 +547,14 @@ version = "0.1.0"
 dependencies = [
  "tw-core",
  "tw-eval",
+ "tw-lang",
+]
+
+[[package]]
+name = "tw-lang"
+version = "0.1.0"
+dependencies = [
+ "criterion",
 ]
 
 [[package]]
@@ -555,6 +562,7 @@ name = "tw-markers"
 version = "0.1.0"
 dependencies = [
  "tw-core",
+ "tw-lang",
 ]
 
 [[package]]
