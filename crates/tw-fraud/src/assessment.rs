@@ -25,6 +25,19 @@ pub struct Assessment {
     pub tx_index: u64,
     pub score: f64,
     pub level: u8,
+    /// The steps between the contributions and `score`, so the explanation adds up (see
+    /// [`tw_core::Fused`]): `base` is the sum of the contributions (in `0..=1`), `bonus` the rule
+    /// bonus actually applied (capped), `smoothed` the EMA of `base * 100 + bonus`, and `factor`
+    /// the post-smoothing multiplier (the pack's `dampen`, 1.0 if none), so `score = smoothed *
+    /// factor` within the `0..=100` clamp. A disputed decision has to be reconstructible from the
+    /// record, which the contributions alone did not allow.
+    pub base: f64,
+    pub bonus: f64,
+    pub smoothed: f64,
+    pub factor: f64,
+    /// Some step did not add up exactly: the bonus was capped, a clamp intervened, or a non-finite
+    /// input was dropped.
+    pub clipped: bool,
     pub contributions: Vec<Contribution>,
     pub triggers: Vec<RuleTrigger<Indicator>>,
     /// Ids of the DSL rules that fired on this transaction, in pack order. Empty on the

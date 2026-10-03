@@ -67,6 +67,18 @@ fn narrate(profile: Profile) {
         last.score,
         level_label(last.level)
     );
+    // The steps from the indicators to the score, so the figure above can be checked by hand:
+    // base (the weighted indicator sum, 0..1) times 100, plus the rule bonus, smoothed, times the
+    // post-smoothing factor (the corroboration gate).
+    println!(
+        "Score  : base {:.0} + bonus {:.0} -> smoothed {:.1} x {:.2} = {:.1}{}",
+        last.base * 100.0,
+        last.bonus,
+        last.smoothed,
+        last.factor,
+        last.score,
+        if last.clipped { " (clamped)" } else { "" }
+    );
     if let Some(d) = last.drift_day {
         println!("Drift (Page-Hinkley) detected on day {}", d);
     }
@@ -74,24 +86,32 @@ fn narrate(profile: Profile) {
     if let Some(h) = last.message.help {
         println!("Help   : {}", h);
     }
+    // Each indicator's value (0..1) and what it weighs in the base: `value x weight`.
     print!("Why    : ");
     let top: Vec<String> = last
         .top_contributions()
         .into_iter()
         .take(3)
-        .map(|c| format!("{} {:.0}%", c.indicator.label(), c.value * 100.0))
+        .map(|c| format!("{} {:.2} x {:.2}", c.indicator.label(), c.value, c.weight))
         .collect();
     println!("{}", top.join(" \u{b7} "));
 }
 
+/// The gambling profiles the metrics run over, one subject each.
+const GAMBLING_PROFILES: [Profile; 3] = [
+    Profile::StableRecreational,
+    Profile::ChasingAfterLoss,
+    Profile::ProgressiveEscalation,
+];
+
+/// Cards in the synthetic fraud population: steady legitimate ones and compromised ones.
+const LEGIT_CARDS: usize = 8;
+const FRAUD_CARDS: usize = 4;
+
 /// The three gambling profiles as three distinct subjects in one stream.
 fn gambling_population() -> Vec<PlayerEvent> {
     let mut out = Vec::new();
-    for p in [
-        Profile::StableRecreational,
-        Profile::ChasingAfterLoss,
-        Profile::ProgressiveEscalation,
-    ] {
+    for p in GAMBLING_PROFILES {
         let id = p.label().replace(' ', "_");
         for mut e in SyntheticSource(p).into_events() {
             e.account = id.clone();
@@ -108,13 +128,13 @@ fn gambling_population() -> Vec<PlayerEvent> {
 fn fraud_population() -> Vec<Transaction> {
     use tw_fraud::synthetic::{Profile as F, generate};
     let mut out = Vec::new();
-    for i in 0..8 {
+    for i in 0..LEGIT_CARDS {
         for mut e in generate(F::Legit) {
             e.card = format!("legit_{i:02}");
             out.push(e);
         }
     }
-    for i in 0..4 {
+    for i in 0..FRAUD_CARDS {
         for mut e in generate(F::Fraud) {
             e.card = format!("fraud_{i:02}");
             out.push(e);
@@ -135,9 +155,19 @@ fn main() {
 
     println!("\n=== Domain-parametric metrics (one harness, two domains) ========");
     let g = tw_eval::evaluate(Gambling::new(), gambling_population());
-    print_metrics("Gambling (synthetic, 3 subjects)", &g, "days", 1.0);
+    print_metrics(
+        &format!("Gambling (synthetic, {} subjects)", GAMBLING_PROFILES.len()),
+        &g,
+        "days",
+        1.0,
+    );
     let f = tw_eval::evaluate(Fraud::new(), fraud_population());
-    print_metrics("Fraud (synthetic, 12 subjects)", &f, "hours", 1.0 / 3600.0);
+    print_metrics(
+        &format!("Fraud (synthetic, {} subjects)", LEGIT_CARDS + FRAUD_CARDS),
+        &f,
+        "hours",
+        1.0 / 3600.0,
+    );
 
     println!(
         "\n(real datasets, the validation numbers and the validated rule packs live in the\n private tw-studies crate; this demo is synthetic only)"

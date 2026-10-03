@@ -301,3 +301,60 @@ fn a_second_intervention_keeps_the_first_label_day() {
     engine.flush("t");
     assert_eq!(engine.state("t").and_then(|s| s.intervention_day), Some(5));
 }
+
+#[test]
+fn a_late_intervention_label_is_recorded_not_dropped() {
+    // Activity up to day 10, then the ground truth arrives stamped day 5: a label joined from
+    // another system after the fact. It is not activity, so there is nothing to misattribute:
+    // the label is kept (earliest wins) and it does not count as a late event. Any other late
+    // kind is still dropped and counted.
+    let mut engine = Engine::new(Gambling::new());
+    for day in 1..=10 {
+        engine.ingest(daily(day, 10.0, 4.0, 3, 0, 1));
+    }
+    engine.ingest(PlayerEvent {
+        account: "t".to_string(),
+        ts: 5 * SECONDS_PER_DAY,
+        product: None,
+        kind: EventKind::RgIntervention {
+            reason: "alert".to_string(),
+        },
+    });
+    engine.ingest(daily(5, 10.0, 4.0, 3, 0, 1));
+    engine.flush("t");
+    let st = engine.state("t").unwrap();
+    assert_eq!(st.intervention_day, Some(5));
+    assert_eq!(st.late_events, 1, "only the late activity is counted");
+}
+
+#[test]
+fn the_first_flag_day_may_be_a_padded_day_the_stream_did_not_emit() {
+    // Forty calm days, one acute day (a loss of 300 on a baseline of 5), then nothing for three
+    // days. The smoothing lags the spike, so day 41 closes under the actionable band while the
+    // windowed indicators keep the padded day 42 high enough to cross it: `first_flag_day` is a
+    // day the stream never emitted an assessment for. The sparse feed must agree with its
+    // densified twin (`sparse_feed_scores_like_its_densified_twin`), so this is the documented
+    // behaviour, not an accident; the open entry in docs/improvements.md says what it costs a
+    // reader of `first_flag_day`.
+    let mut engine = Engine::new(Gambling::new());
+    let mut emitted = Vec::new();
+    let mut feed = |engine: &mut Engine<Gambling>, ev: PlayerEvent| {
+        if let Some(a) = engine.ingest(ev) {
+            emitted.push(a.day);
+        }
+    };
+    for day in 1..=40 {
+        feed(&mut engine, daily(day, 10.0, 5.0, 2, 0, 1));
+    }
+    feed(&mut engine, daily(41, 450.0, 300.0, 20, 0, 3));
+    feed(&mut engine, daily(44, 10.0, 5.0, 2, 0, 1));
+    if let Some(a) = engine.flush("t") {
+        emitted.push(a.day);
+    }
+    let st = engine.state("t").unwrap();
+    assert_eq!(st.first_flag_day, Some(42));
+    assert!(
+        !emitted.contains(&42),
+        "day 42 was padded, no assessment was emitted for it: {emitted:?}"
+    );
+}

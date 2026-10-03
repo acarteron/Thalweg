@@ -24,6 +24,19 @@ pub struct Assessment {
     pub score: f64,
     /// Banded drift score (0 none .. 3 strong).
     pub level: u8,
+    /// The steps between the contributions and `score`, so the explanation adds up (see
+    /// [`tw_core::Fused`]): `base` is the sum of the contributions (in `0..=1`), `bonus` the rule
+    /// bonus actually applied (capped), `smoothed` the EMA of `base * 100 + bonus`, and `factor`
+    /// the post-smoothing multiplier (the corroboration gate or the pack's `dampen`, 1.0 if none),
+    /// so `score = smoothed * factor` within the `0..=100` clamp. Without these a reader holding
+    /// the contributions could not get to the score: the smoothing and the gate were invisible.
+    pub base: f64,
+    pub bonus: f64,
+    pub smoothed: f64,
+    pub factor: f64,
+    /// Some step did not add up exactly: the bonus was capped, a clamp intervened, or a non-finite
+    /// input was dropped.
+    pub clipped: bool,
     /// The EXPOSURE channel: a separate, absolute-level read of sustained heavy/broad/irregular
     /// play (see `indicators::compute_exposure`). It does NOT feed `score`; it is surfaced
     /// alongside it as a distinct, labeled signal so the sustained-exposure population is made

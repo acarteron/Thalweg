@@ -426,6 +426,12 @@ pub fn best_operating_point(points: &[(f64, bool)], fpr_budget: f64) -> Option<(
 /// from the stream (so the harness needs no subject list), flushed at end of stream, and
 /// their final state is read through [`Labeled`]. The events are replayed sorted by
 /// (account, timestamp), and the subjects are reported sorted by account.
+///
+/// Two sources feed a [`Subject`]: the flag times come from the domain's STATE (`Labeled`) and
+/// the score series from the EMITTED assessments (`Outcome`). A domain that scores days it
+/// never emits (the gambling domain pads the days between two events) can therefore name a
+/// first-flag time that `series` has no point for; `default_confusion` and the leads then see a
+/// flag that `first_cross` and `operating_point` cannot (docs/improvements.md, G1).
 pub fn evaluate<D>(domain: D, events: Vec<D::Event>) -> Report
 where
     D: Domain,

@@ -15,14 +15,39 @@ use tw_lang::{CompiledPack, EvalCtx, Snapshot};
 
 const WINDOW_CAP: usize = 50;
 
-/// What scoring one transaction produces: the decision score, the weighted parts (for the
-/// explanation), the keyed triggers (hand-written path) and the ids of the fired DSL rules (DSL
-/// path).
+/// What scoring one transaction produces: the decision score, the formula's intermediate steps
+/// (so the explanation adds up), the weighted parts, the keyed triggers (hand-written path) and
+/// the ids of the fired DSL rules (DSL path).
 struct Scored {
     score: f64,
+    base: f64,
+    bonus: f64,
+    smoothed: f64,
+    factor: f64,
+    clipped: bool,
     parts: Vec<Part<Indicator>>,
     triggers: Vec<RuleTrigger<Indicator>>,
     dsl_fired: Vec<String>,
+}
+
+impl Scored {
+    fn from_fused(
+        fused: tw_core::Fused<Indicator>,
+        triggers: Vec<RuleTrigger<Indicator>>,
+        dsl_fired: Vec<String>,
+    ) -> Self {
+        Scored {
+            score: fused.score,
+            base: fused.base,
+            bonus: fused.bonus,
+            smoothed: fused.smoothed,
+            factor: fused.factor,
+            clipped: fused.clipped,
+            parts: fused.parts,
+            triggers,
+            dsl_fired,
+        }
+    }
 }
 
 /// The DSL evaluation context for one transaction: its marker values plus the rolling window of
@@ -157,19 +182,15 @@ impl Fraud {
         drift_rising: bool,
     ) -> Scored {
         let Some(pack) = &self.dsl else {
-            let fused = fuse(
+            let mut fused = fuse(
                 values,
                 |ind| self.weights[ind.idx()],
                 &self.rules,
                 &mut st.ema,
                 self.ema_alpha,
             );
-            return Scored {
-                score: fused.score,
-                parts: fused.parts,
-                triggers: fused.triggers,
-                dsl_fired: Vec::new(),
-            };
+            let triggers = std::mem::take(&mut fused.triggers);
+            return Scored::from_fused(fused, triggers, Vec::new());
         };
         let mut markers = [0.0_f64; 7];
         for &(ind, value) in values {
@@ -207,12 +228,7 @@ impl Fraud {
             .collect();
         // Keyed triggers stay empty on the DSL path: a compound rule is not keyed by a single
         // indicator. `dsl_fired` names what fired instead.
-        Scored {
-            score: fused.score,
-            parts: fused.parts,
-            triggers: Vec::new(),
-            dsl_fired,
-        }
+        Scored::from_fused(fused, Vec::new(), dsl_fired)
     }
 
     fn assess(&self, st: &mut FraudState, rec: TxRecord) -> Assessment {
@@ -223,6 +239,11 @@ impl Fraud {
 
         let Scored {
             score,
+            base,
+            bonus,
+            smoothed,
+            factor,
+            clipped,
             parts,
             triggers,
             dsl_fired,
@@ -261,6 +282,11 @@ impl Fraud {
             tx_index,
             score,
             level,
+            base,
+            bonus,
+            smoothed,
+            factor,
+            clipped,
             contributions,
             triggers,
             dsl_fired,
