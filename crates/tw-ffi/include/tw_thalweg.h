@@ -18,7 +18,7 @@
  * TWO WAYS TO DECLARE A DOMAIN. Marker by marker in code (tw_config_new, tw_config_add_marker,
  * tw_config_add_smoothed_marker, tw_config_track_drift), or in one call from a `.domain` text
  * (tw_config_from_domain), which adds kinds, entities and categorical markers: the pack can then
- * say `hellblade(any) state is engaged` or `becomes hellblade(role command) state is destroyed`.
+ * say `drone(any) state is engaged` or `becomes drone(role command) state is destroyed`.
  * Either way the value array of tw_engine_ingest is one double per slot, and HOSTS PUSH EVERY SLOT,
  * EVERY TICK, IN SLOT ORDER (see tw_config_from_domain for the order).
  *
@@ -136,11 +136,11 @@ TwConfig *tw_config_new(void);
  * left NUL-terminated: the empty string on success. `text` NULL or not UTF-8 is a failure too. The
  * text is only read during the call; you keep ownership of it.
  *
- *     kind hellblade:
+ *     kind drone:
  *       marker state is one of [patrolling, engaged, destroyed]
  *       marker hull smoothed by 0.5 weight 0.25
- *     entity alpha is hellblade with role command
- *     entity bravo is hellblade
+ *     entity alpha is drone with role command
+ *     entity bravo is drone
  *     marker pressure smoothed by 0.3 weight 0.5, drift 0.01 0.15
  *
  * SLOT ORDER, which is the order of the value array of tw_engine_ingest and the marker index of
@@ -160,7 +160,7 @@ TwConfig *tw_config_new(void);
  * them.
  *
  * The config keeps the declaration, and tw_engine_create compiles the pack against it, so entity
- * selectors (`hellblade(any)`, `hellblade(all)`, `hellblade(bravo)`, `hellblade(role command)`) and
+ * selectors (`drone(any)`, `drone(all)`, `drone(bravo)`, `drone(role command)`) and
  * categorical tests (`bravo.state is engaged`) resolve. A config built by tw_config_new has no
  * domain, and a selector in its pack fails to compile with "needs a domain declaration".
  *
@@ -198,9 +198,9 @@ int32_t tw_config_value_code(const TwConfig *cfg, int32_t slot, const char *valu
  * derivations next to the markers they feed, and read them back here instead of parsing a second
  * file:
  *
- *     host cached-flags [scramble, converge, feint]
- *     marker kill-rate smoothed by 0.10 weight 0.75 with from damage_dealt_per_pilot, as rate,
- *                      window 4, full hits_per_second_full
+ *     host cached-flags [regroup, withdraw, flank]
+ *     marker kill-rate smoothed by 0.10 weight 0.75 with from damage_per_player, as rate,
+ *                      window 4, full max_hits_per_second
  *     marker assault smoothed by 0.5 with from [kills, damage_dealt], as impulse
  *
  * A value is a word, a number or a list of them. Two ways to read one, so the host needs no
@@ -366,7 +366,7 @@ bool tw_engine_verdict(const TwEngine *handle, const char *subject, TwVerdict *o
 
 /*
  * Was decision flag `flag` raised by this subject's last tick? This is how you wire a rule to an
- * effect without the core ever knowing what the effect is: the pack says `then flag on scramble`,
+ * effect without the core ever knowing what the effect is: the pack says `then flag on regroup`,
  * and the host decides what scrambling means.
  */
 bool tw_engine_has_flag(const TwEngine *handle, const char *subject, const char *flag);
