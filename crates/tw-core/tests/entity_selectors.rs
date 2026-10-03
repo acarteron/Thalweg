@@ -599,7 +599,7 @@ fn filter_errors_name_the_rule_and_the_mistake() {
     assert_eq!(
         err("pilot(any where damage is flying) damage high"),
         "in rule 'r': marker 'pilot(any) damage' is numeric: 'pilot(any) damage is flying' needs \
-         a categorical marker (test a numeric one with high / strong / above N)"
+         a categorical marker (test a numeric one with high / strong / above N / below N)"
     );
     assert_eq!(
         err("pilot(any where state high) damage high"),
@@ -616,7 +616,7 @@ fn filter_errors_name_the_rule_and_the_mistake() {
         err("pilot(any where state is flying) damage is flying"),
         "in rule 'r': marker 'pilot(any where state is flying) damage' is numeric: 'pilot(any \
          where state is flying) damage is flying' needs a categorical marker (test a numeric one \
-         with high / strong / above N)"
+         with high / strong / above N / below N)"
     );
     // A group is a fixed slot set: a filter is refused where the group is declared.
     let e = compile_with_domain(
@@ -628,5 +628,206 @@ fn filter_errors_name_the_rule_and_the_mistake() {
     assert!(
         e.contains("group 'fliers': 'where state is flying' changes from tick to tick"),
         "{e}"
+    );
+}
+
+/// `below N` is a strict `value < N` on a numeric marker: a value equal to N is not below it, and
+/// the explanation reads `<N`. A `below` rule with `add` is not a fast-path rule (that one is a
+/// `>=` threshold), so it still fires. A NaN is neither above nor below anything, which is why
+/// `below` is its own comparator and not `not ... above`.
+#[test]
+fn below_is_strict_on_a_plain_marker() {
+    let pack_src = [
+        rule("low", "threat below 0.35"),
+        rule("high", "threat above 0.35"),
+        rule("not_above", "not threat above 0.35"),
+        "rule points:\n  when threat below 0.35\n  then add 2 points\n  because \"calm\"\n"
+            .to_string(),
+    ]
+    .concat();
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+
+    let fired = run.tick(&[], &[("threat", 0.35)]);
+    assert_eq!(ids(&fired), ["high"]);
+
+    let fired = run.tick(&[], &[("threat", 0.34)]);
+    assert_eq!(ids(&fired), ["low", "not_above", "points"]);
+    assert_eq!(fired[0].1, "threat<0.35");
+    assert_eq!(fired[2].1, "threat<0.35");
+
+    let fired = run.tick(&[], &[("threat", f64::NAN)]);
+    assert_eq!(ids(&fired), ["not_above"]);
+}
+
+/// `below` composes with windows, durations and edges like any comparator.
+#[test]
+fn below_inside_windows_and_temporal_operators() {
+    let pack_src = [
+        rule("calm_3", "threat below 0.35 over the last 3 events"),
+        rule(
+            "calm_once",
+            "threat below 0.2 at least once over the last 3 events",
+        ),
+        rule("calms", "becomes threat below 0.35"),
+        rule(
+            "calm_2s",
+            "becomes threat below 0.35 for at least 2 seconds",
+        ),
+        rule(
+            "spike_then_calm",
+            "becomes threat above 0.7 precedes becomes threat below 0.35",
+        ),
+    ]
+    .concat();
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+    let timeline = [0.8, 0.1, 0.3, 0.35, 0.2, 0.2, 0.2];
+    let mut fired_at: Vec<Fired> = Vec::new();
+    for v in timeline {
+        fired_at.push(run.tick(&[], &[("threat", v)]));
+    }
+    let ticks_of = |id: &str| -> Vec<usize> {
+        (0..fired_at.len())
+            .filter(|&t| ids(&fired_at[t]).contains(&id))
+            .map(|t| t + 1)
+            .collect()
+    };
+    assert_eq!(ticks_of("calm_3"), [7]);
+    // 0.1 at tick 2 stays in sight until tick 4; the later 0.2 is not below 0.2.
+    assert_eq!(ticks_of("calm_once"), [2, 3, 4]);
+    assert_eq!(ticks_of("calms"), [2, 5]);
+    // The run from 2 lasts one second (2 to 3); the run from 5 reaches two seconds at 7.
+    assert_eq!(ticks_of("calm_2s"), [7]);
+    assert_eq!(ticks_of("spike_then_calm"), [2]);
+}
+
+/// `below` under a selector is per entity: `any where F` is `OR_i (F_i and value_i < N)`, so an
+/// absent slot that reads low does not make a flying pilot low. The boundary and the explanation
+/// are the plain marker's.
+#[test]
+fn below_under_a_filter_correlates_per_entity() {
+    let pack_src = rule(
+        "flying_low",
+        "pilot(any where state is flying) damage below 0.35",
+    );
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+
+    // p1 flies damaged; p2 is absent and reads low.
+    let fired = run.tick(
+        &[("p1.state", "flying")],
+        &[("p1.damage", 0.9), ("p2.damage", 0.1), ("p3.damage", 0.9)],
+    );
+    assert!(fired.is_empty(), "{fired:?}");
+
+    // p2 takes off: a flying pilot is below.
+    let fired = run.tick(
+        &[("p1.state", "flying"), ("p2.state", "flying")],
+        &[("p1.damage", 0.9), ("p2.damage", 0.1), ("p3.damage", 0.9)],
+    );
+    assert_eq!(ids(&fired), ["flying_low"]);
+    assert_eq!(
+        fired[0].1,
+        "((p1.state is flying and p1.damage<0.35) or (p2.state is flying and p2.damage<0.35) or \
+         (p3.state is flying and p3.damage<0.35)) (matched p2.damage)"
+    );
+
+    // At the bound, p2 is not below.
+    let fired = run.tick(
+        &[("p1.state", "flying"), ("p2.state", "flying")],
+        &[("p1.damage", 0.9), ("p2.damage", 0.35), ("p3.damage", 0.9)],
+    );
+    assert!(fired.is_empty(), "{fired:?}");
+}
+
+/// Every pick takes `below`, with and without a filter, as the test or inside the filter, and
+/// under `becomes`.
+#[test]
+fn below_with_every_pick() {
+    let pack_src = [
+        rule("any", "pilot(any) damage below 0.35"),
+        rule("all", "pilot(all) damage below 0.35"),
+        rule("none", "pilot(none) damage below 0.35"),
+        rule("named", "pilot(p1) damage below 0.35"),
+        rule(
+            "all_flying",
+            "pilot(all where state is flying) damage below 0.35",
+        ),
+        rule(
+            "none_flying",
+            "pilot(none where state is flying) damage below 0.35",
+        ),
+        rule(
+            "intact_flier",
+            "pilot(any where damage below 0.35) state is flying",
+        ),
+        rule(
+            "becomes_any",
+            "becomes pilot(any where state is flying) damage below 0.35",
+        ),
+    ]
+    .concat();
+    let (spec, pack) = compile_with_domain(&pack_src, PILOTS).unwrap();
+    let mut run = Run::new(&spec, &pack);
+    let (f, d) = ("flying", "docked");
+    // (p1 state, p2 state, damages), per tick.
+    let timeline = [
+        (f, d, [0.9, 0.9, 0.9]), // 1: every slot high, p1 flying.
+        (f, d, [0.1, 0.9, 0.9]), // 2: p1 repaired in flight.
+        (f, f, [0.1, 0.9, 0.9]), // 3: p2 takes off high.
+        (f, f, [0.1, 0.1, 0.1]), // 4: everyone low.
+    ];
+    let mut fired_at: Vec<Fired> = Vec::new();
+    for (s1, s2, [d1, d2, d3]) in timeline {
+        fired_at.push(run.tick(
+            &[("p1.state", s1), ("p2.state", s2)],
+            &[("p1.damage", d1), ("p2.damage", d2), ("p3.damage", d3)],
+        ));
+    }
+    let ticks_of = |id: &str| -> Vec<usize> {
+        (0..fired_at.len())
+            .filter(|&t| ids(&fired_at[t]).contains(&id))
+            .map(|t| t + 1)
+            .collect()
+    };
+    assert_eq!(ticks_of("any"), [2, 3, 4]);
+    assert_eq!(ticks_of("all"), [4]);
+    assert_eq!(ticks_of("none"), [1]);
+    assert_eq!(ticks_of("named"), [2, 3, 4]);
+    assert_eq!(ticks_of("all_flying"), [2, 4]);
+    assert_eq!(ticks_of("none_flying"), [1]);
+    assert_eq!(ticks_of("intact_flier"), [2, 3, 4]);
+    // p1's edge at 2, p2's at 4 (p1 still holding makes no new edge).
+    assert_eq!(ticks_of("becomes_any"), [2, 4]);
+    let edge = fired_at[3].iter().find(|(id, _)| id == "becomes_any");
+    assert_eq!(
+        edge.unwrap().1,
+        "or#1(becomes (p2.state is flying and p2.damage<0.35))"
+    );
+}
+
+/// `below` compares a magnitude: on a categorical marker it is a compile error naming the rule,
+/// as `above` is.
+#[test]
+fn below_is_refused_on_a_categorical_marker() {
+    let err = |when: &str| match compile_with_domain(&rule("r", when), PILOTS) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("{when}: compiled"),
+    };
+    assert_eq!(
+        err("p1.state below 0.5"),
+        "in rule 'r': marker 'p1.state' is categorical: 'below 0.5' compares a magnitude (test a \
+         value with 'p1.state is <value>')"
+    );
+    assert_eq!(
+        err("pilot(any) state below 0.5"),
+        "in rule 'r': marker 'pilot(any) state' is categorical: 'below 0.5' compares a magnitude \
+         (test a value with 'pilot(any) state is <value>')"
+    );
+    assert_eq!(
+        err("pilot(any where state below 0.5) damage high"),
+        "in rule 'r': marker 'pilot(any) state' is categorical: 'below 0.5' compares a magnitude \
+         (test a value with 'pilot(any) state is <value>')"
     );
 }

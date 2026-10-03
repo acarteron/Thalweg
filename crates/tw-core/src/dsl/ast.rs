@@ -87,7 +87,7 @@ impl core::fmt::Display for Selector {
 /// filter, and the pick quantifies over the others.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Filter {
-    /// `<marker> is <value>` or `<marker> high|strong|above N`, on the entity's own marker.
+    /// `<marker> is <value>` or `<marker> high|strong|above N|below N`, on the entity's own marker.
     Test { marker: String, test: Test<Parsed> },
     /// `not <filter>`.
     Not(Box<Filter>),
@@ -112,6 +112,7 @@ impl core::fmt::Display for Filter {
                 Test::Cmp(Comparator::High) => write!(f, "{marker} high"),
                 Test::Cmp(Comparator::Strong) => write!(f, "{marker} strong"),
                 Test::Cmp(Comparator::Above(n)) => write!(f, "{marker} above {n}"),
+                Test::Cmp(Comparator::Below(n)) => write!(f, "{marker} below {n}"),
                 Test::Is(value) => write!(f, "{marker} is {value}"),
             },
             Filter::Not(inner) => {
@@ -167,7 +168,7 @@ pub enum Quantifier {
 /// categorical value.
 #[derive(Clone, Debug)]
 pub enum Test<N: Names> {
-    /// `high`, `strong`, `above N`.
+    /// `high`, `strong`, `above N`, `below N`.
     Cmp(Comparator),
     /// `is <value>`.
     Is(N::Value),
@@ -477,7 +478,7 @@ pub enum WindowQuantifier {
 /// A leaf test against an already-computed value. The DSL never recomputes a marker.
 #[derive(Clone, Debug)]
 pub enum Predicate<N: Names> {
-    /// `<marker> high|strong|above <n>`.
+    /// `<marker> high|strong|above <n>|below <n>`.
     Marker { marker: N::Marker, cmp: Comparator },
     /// `<marker> is <value>`: a CATEGORICAL marker holds one value of its declared set. Resolved,
     /// `value` is the value's code (its index in the set), and the test is an exact equality of
@@ -515,21 +516,37 @@ pub enum Predicate<N: Names> {
     ScoreAbovePopQuantile(f64),
 }
 
-/// `high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70.
+/// `high` means value >= 0.35 (the explanation threshold); `strong` means >= 0.70; `above N`
+/// means >= N; `below N` means < N, strictly, so a value equal to N is neither below it nor (for
+/// `above N`) outside it.
+///
+/// `below N` is its own comparator rather than `not (above N)`: a NaN value (a slot the host left
+/// undefined; the C ABI refuses non-finite values, so only an in-process host can produce one) is
+/// neither above nor below anything, where the negation would call it below.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Comparator {
     High,
     Strong,
     Above(f64),
+    Below(f64),
 }
 
 impl Comparator {
-    /// The numeric threshold this comparator tests `value >=` against.
+    /// The numeric bound this comparator tests against: `value >=` it for `high`, `strong` and
+    /// `above`, `value <` it for `below`. [`Comparator::holds`] applies the right one.
     pub fn threshold(self) -> f64 {
         match self {
             Comparator::High => 0.35,
             Comparator::Strong => 0.70,
-            Comparator::Above(t) => t,
+            Comparator::Above(t) | Comparator::Below(t) => t,
+        }
+    }
+
+    /// Whether `value` passes this comparator. NaN passes none of them.
+    pub fn holds(self, value: f64) -> bool {
+        match self {
+            Comparator::Below(t) => value < t,
+            _ => value >= self.threshold(),
         }
     }
 }
