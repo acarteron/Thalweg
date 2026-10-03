@@ -583,8 +583,8 @@ impl MarkerDomain {
             && span < f64::from(rule_span)
         {
             return Err(format!(
-                "la fenetre ({span}{unit}) doit couvrir la plus longue `over the last` du pack \
-                 ({rule_span}{unit})"
+                "la fenetre ({span}{unit}) doit couvrir la plus longue portee du pack \
+                 ({rule_span}{unit}) : son plus long `over the last`, filtre ou borne de duree"
             ));
         }
         Ok(MarkerDomain {
@@ -972,7 +972,7 @@ rule warm:
         let err = load(&windowed("4 seconds"))
             .err()
             .expect("4 s of rule window in 3 s");
-        assert!(err.contains("plus longue `over the last`"), "{err}");
+        assert!(err.contains("plus longue portee du pack"), "{err}");
 
         let mut engine = Engine::new(load(&windowed("3 seconds")).unwrap());
         let bonuses: Vec<f64> = (0..=4)
