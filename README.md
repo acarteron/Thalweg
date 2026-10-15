@@ -91,7 +91,8 @@ thalweg/
       synthetic.rs   deterministic gambling trajectories (the three demo profiles)
     tw-eval/         the generic measurement harness: Outcome/Labeled traits, evaluate<D>, roc_auc
     tw-demo/         binary: synthetic narrative + domain-parametric metrics (Engine in replay)
-    tw-wasm/         wasm-bindgen wrapper (run_trajectory), for the web dashboard's future scope
+    tw-wasm/         wasm-bindgen wrapper: run_trajectory (the dashboard's gambling scope) and
+                     Director (a declared .domain + .rules driven tick by tick, tw-ffi's browser twin)
     tw-markers/      the marker-driven domain: a host DECLARES markers/smoothing/drift, no Rust
     tw-ffi/          C ABI surface over tw-markers, for native hosts (game engines, C++ services)
       lib.rs         the C ABI (marshalling only), include/tw_thalweg.h is the contract
@@ -133,6 +134,23 @@ be served over HTTP, not opened as a file):
 # needs wasm-pack (cargo install wasm-pack) and the wasm32-unknown-unknown target
 wasm-pack build crates/tw-wasm --target web --out-dir ../../web/pkg   # -> web/pkg/
 python3 -m http.server -d web 8000                                    # open http://localhost:8000
+```
+
+### Browser hosts (`Director`)
+
+`tw-wasm` also exposes `Director`, the browser twin of `tw-ffi` for a host that plays what a
+native host plays: `new Director(domainText, rulesText)` parses the `.domain` and compiles the
+pack (it throws the reason, with its line), then `ingest(subject, ts, Float64Array)` pushes one
+tick and returns the verdict (`score`, `level`, `drift`, `fired`, `flags`, `directive(name)`,
+`why`). The slot table, categorical codes and host metadata read back as in the C ABI
+(`slotCount`, `slotIndex`, `valueCode`, `slotMeta`, `hostMeta` and their `Items` forms). The
+refusals are the C ABI's, thrown with their reason instead of returned as false; `selftest(12)`
+and `version()` are the proof of life. For a page opened from `file://`, build the classic-script
+glue and hand it the bytes, no fetch:
+
+```
+wasm-pack build crates/tw-wasm --release --target no-modules --out-dir <dir>
+# page: <script> with tw_wasm.js, then wasm_bindgen.initSync({ module: <Uint8Array of tw_wasm_bg.wasm> })
 ```
 
 ### The rules DSL
