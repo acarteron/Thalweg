@@ -1,11 +1,16 @@
-//! The single WASM surface: the real gambling core compiled to the browser. This is the only
-//! place the engine runs client-side, and it is the demo-equals-prod proof - the dashboard's
-//! live risk scope drives `run_trajectory`, which replays the SAME `tw_core::Engine<Gambling>`
-//! used by the backtest and (in production) the operator service. No scoring logic lives here:
-//! this crate only marshals JSON in and the domain `Assessment` out.
+//! The WASM surfaces: the real core compiled to the browser. No scoring logic lives here: this
+//! crate only marshals values in and the core's verdicts out.
 //!
-//! The WASM boundary is deliberately one function (the README's "Web dashboard" section says what
-//! the page does with it). Resist exposing the engine itself to JS.
+//! Two surfaces, for two kinds of page:
+//!
+//! - [`run_trajectory`]: the gambling core, whole. The dashboard's live risk scope replays the
+//!   SAME `tw_core::Engine<Gambling>` used by the backtest and (in production) the operator
+//!   service: the demo-equals-prod proof. One function on purpose (the README's "Web dashboard"
+//!   section says what the page does with it); the gambling domain is not exposed beyond it.
+//! - [`director::Director`]: a DECLARED domain (`.domain` + `.rules`) driven tick by tick, the
+//!   browser twin of `tw-ffi`, for a host that plays what a native host plays (see `director`).
+
+pub mod director;
 
 use serde::{Deserialize, Serialize};
 use tw_core::Engine;
