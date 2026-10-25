@@ -982,6 +982,138 @@ pub unsafe extern "C" fn tw_engine_directive(
     .unwrap_or(false)
 }
 
+/// Runs `read` on `subject`'s last verdict. -1 for a null or poisoned handle, a null or non-UTF-8
+/// subject, an unknown subject or a caught panic.
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` a valid C string or null.
+unsafe fn read_last(
+    handle: *const TwEngine,
+    subject: *const c_char,
+    read: impl FnOnce(&Verdict) -> i32,
+) -> i32 {
+    if !unsafe { usable(handle) } || subject.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(subject) = (unsafe { CStr::from_ptr(subject) }).to_str() else {
+            return -1;
+        };
+        unsafe { &*handle }
+            .engine
+            .state(subject)
+            .map_or(-1, |s| read(&s.last))
+    }))
+    .unwrap_or(-1)
+}
+
+/// The item `index` of `items`, or `None` for a negative or out-of-range index.
+fn nth<T>(items: &[T], index: i32) -> Option<&T> {
+    usize::try_from(index).ok().and_then(|i| items.get(i))
+}
+
+/// How many decision flags `subject`'s last tick raised, repeats included, in the order the rules
+/// fired: the items [`tw_engine_flag_item`] reads. 0 when none was raised, -1 for an unknown
+/// subject or a null or poisoned handle.
+///
+/// The listing sibling of [`tw_engine_has_flag`], for a host that logs or forwards every flag
+/// without knowing their names in advance.
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_flag_count(
+    handle: *const TwEngine,
+    subject: *const c_char,
+) -> i32 {
+    unsafe {
+        read_last(handle, subject, |v| {
+            i32::try_from(v.flags.len()).unwrap_or(i32::MAX)
+        })
+    }
+}
+
+/// Copies the name of flag `index` of `subject`'s last tick into `buf`. Same return and buffer
+/// contract as [`tw_config_slot_meta`]: the name's length excluding the NUL even when `cap` is too
+/// small, -1 for an index outside [`tw_engine_flag_count`] or an unknown subject, and a non-null
+/// `buf` with `cap` > 0 always left NUL-terminated (the empty string on -1).
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` a valid C string; `buf` writable for `cap` bytes or
+/// null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_flag_item(
+    handle: *const TwEngine,
+    subject: *const c_char,
+    index: i32,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    unsafe { clear_cstr(buf, cap) };
+    unsafe {
+        read_last(handle, subject, |v| match nth(&v.flags, index) {
+            Some(flag) => {
+                write_cstr(flag, buf, cap);
+                i32::try_from(flag.len()).unwrap_or(i32::MAX)
+            }
+            None => -1,
+        })
+    }
+}
+
+/// How many directives `subject`'s last tick published (`then set NAME to N`), in the order the
+/// rules fired, one per fired `set` even when two set the same name: the items
+/// [`tw_engine_directive_item`] reads. 0 when none was published, -1 for an unknown subject or a
+/// null or poisoned handle.
+///
+/// [`tw_engine_directive`] keeps the last writer of a name; this listing lets a host fold the
+/// values its own way (a product, a sum, a maximum).
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_directive_count(
+    handle: *const TwEngine,
+    subject: *const c_char,
+) -> i32 {
+    unsafe {
+        read_last(handle, subject, |v| {
+            i32::try_from(v.directives.len()).unwrap_or(i32::MAX)
+        })
+    }
+}
+
+/// Copies the name of directive `index` of `subject`'s last tick into `buf`, and writes its value
+/// to `value` when `value` is not null. Same return and buffer contract as
+/// [`tw_engine_flag_item`]; on -1, `value` is left untouched.
+///
+/// # Safety
+/// `handle` must be valid or null; `subject` a valid C string; `buf` writable for `cap` bytes or
+/// null; `value` writable or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tw_engine_directive_item(
+    handle: *const TwEngine,
+    subject: *const c_char,
+    index: i32,
+    buf: *mut c_char,
+    cap: usize,
+    value: *mut f64,
+) -> i32 {
+    unsafe { clear_cstr(buf, cap) };
+    unsafe {
+        read_last(handle, subject, |v| match nth(&v.directives, index) {
+            Some((name, number)) => {
+                write_cstr(name, buf, cap);
+                if !value.is_null() {
+                    *value = *number;
+                }
+                i32::try_from(name.len()).unwrap_or(i32::MAX)
+            }
+            None => -1,
+        })
+    }
+}
+
 /// The maintained (post-smoothing) value of marker `index` for `subject`. What the detector
 /// actually thinks that marker is right now, for a debug display.
 ///
@@ -1774,6 +1906,8 @@ mod tests {
                 c"x".as_ptr(),
                 &mut out
             ));
+            assert_eq!(tw_engine_flag_count(engine, c"s".as_ptr()), -1);
+            assert_eq!(tw_engine_directive_count(engine, c"s".as_ptr()), -1);
             let mut buf = [0x7f as c_char; 16];
             assert_eq!(
                 tw_engine_why(engine, c"s".as_ptr(), buf.as_mut_ptr(), buf.len()),
@@ -1782,6 +1916,108 @@ mod tests {
             assert_eq!(buf[0], 0);
             assert_eq!(tw_engine_units_per_second(engine), 0.0);
             assert!(!tw_engine_forget(engine, c"s".as_ptr()));
+            tw_engine_destroy(engine);
+        }
+    }
+
+    // --- configuration depuis un .domain ---------------------------------------------------------
+
+    /// The listings give every flag and every directive of the last tick, in firing order, a
+    /// repeated name once per rule that set it; the boundaries answer -1 and leave the outputs
+    /// alone.
+    #[test]
+    fn flags_and_directives_are_listed_in_firing_order() {
+        unsafe {
+            let engine = two_marker_engine(
+                c"rule hot:\n  when rate high\n  then set pace to 0.8\n  because \"a\"\n\n\
+                  rule burst:\n  when spike high\n  then flag on alarm\n  because \"b\"\n\n\
+                  rule both:\n  when spike high\n  then set pace to 1.5\n  because \"c\"\n",
+            );
+            let s = c"s".as_ptr();
+            assert_eq!(tw_engine_flag_count(engine, s), -1, "sujet inconnu");
+            assert_eq!(tw_engine_directive_count(engine, s), -1, "sujet inconnu");
+
+            let values = [1.0, 1.0];
+            for ts in 0..20 {
+                tw_engine_ingest(engine, s, ts, values.as_ptr(), 2, std::ptr::null_mut());
+            }
+            assert_eq!(tw_engine_flag_count(engine, s), 1);
+            let mut buf = [0x7f as c_char; 16];
+            assert_eq!(
+                tw_engine_flag_item(engine, s, 0, buf.as_mut_ptr(), buf.len()),
+                5
+            );
+            assert_eq!(CStr::from_ptr(buf.as_ptr()), c"alarm");
+
+            assert_eq!(tw_engine_directive_count(engine, s), 2);
+            let mut product = 1.0;
+            for i in 0..2 {
+                let mut value = 0.0;
+                assert_eq!(
+                    tw_engine_directive_item(engine, s, i, buf.as_mut_ptr(), buf.len(), &mut value),
+                    4
+                );
+                assert_eq!(CStr::from_ptr(buf.as_ptr()), c"pace");
+                product *= value;
+            }
+            assert_eq!(
+                product,
+                0.8 * 1.5,
+                "les deux valeurs, pas seulement la derniere"
+            );
+            let mut last = 0.0;
+            assert!(tw_engine_directive(engine, s, c"pace".as_ptr(), &mut last));
+            assert_eq!(last, 1.5, "la lecture par nom garde le dernier ecrivain");
+
+            // Trop court: la longueur entiere, une chaine tronquee et terminee.
+            let mut small = [0x7f as c_char; 3];
+            assert_eq!(
+                tw_engine_flag_item(engine, s, 0, small.as_mut_ptr(), small.len()),
+                5
+            );
+            assert_eq!(CStr::from_ptr(small.as_ptr()), c"al");
+            let mut untouched = -1.0;
+            for bad in [-1, 2] {
+                assert_eq!(
+                    tw_engine_directive_item(
+                        engine,
+                        s,
+                        bad,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut untouched
+                    ),
+                    -1
+                );
+                assert_eq!(buf[0], 0, "la chaine vide sur -1");
+            }
+            assert_eq!(untouched, -1.0, "la valeur reste intacte sur -1");
+            assert_eq!(
+                tw_engine_flag_item(engine, s, 1, buf.as_mut_ptr(), buf.len()),
+                -1
+            );
+            assert_eq!(
+                tw_engine_directive_item(
+                    engine,
+                    s,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut()
+                ),
+                4,
+                "la longueur sans tampon ni valeur"
+            );
+            assert_eq!(tw_engine_flag_count(std::ptr::null(), s), -1);
+            assert_eq!(tw_engine_directive_count(engine, std::ptr::null()), -1);
+
+            // Un tick calme vide les listes du sujet, sans le faire oublier.
+            let calm = [0.0, 0.0];
+            for ts in 20..60 {
+                tw_engine_ingest(engine, s, ts, calm.as_ptr(), 2, std::ptr::null_mut());
+            }
+            assert_eq!(tw_engine_flag_count(engine, s), 0);
+            assert_eq!(tw_engine_directive_count(engine, s), 0);
             tw_engine_destroy(engine);
         }
     }

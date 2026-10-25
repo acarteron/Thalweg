@@ -122,9 +122,12 @@ TW_STATIC_ASSERT(offsetof(TwVerdict, flags) == 40, "TwVerdict.flags a bouge");
  */
 double tw_selftest(uint32_t ticks);
 
-/* Version of this ABI, which is the tw-ffi crate version ("0.8.1"): one number for both, bumped
+/* Version of this ABI, which is the tw-ffi crate version ("0.9.0"): one number for both, bumped
  * (minor, in 0.x) whenever the C surface or the .domain / .rules it accepts grows, and (patch)
  * when only what a pack fires changes. Static C string, never freed. Log it at startup.
+ *
+ * 0.9.0 adds four entry points and changes nothing else: tw_engine_flag_count / _item and
+ * tw_engine_directive_count / _item list the flags and directives of a subject's last tick.
  *
  * 0.8.1 adds no entry point. Two evaluator fixes make packs fire LESS, never more: a state already
  * on at the oldest tick the window still holds is no longer read as a `becomes` (it rose before
@@ -453,6 +456,28 @@ bool tw_engine_has_flag(const TwEngine *handle, const char *subject, const char 
  */
 bool tw_engine_directive(const TwEngine *handle, const char *subject, const char *name,
                          double *out);
+
+/*
+ * LISTING the flags and directives of this subject's last tick, for a host that does not know
+ * their names in advance, or folds the directives its own way (a product, a sum, a maximum)
+ * where tw_engine_directive keeps the last writer.
+ *
+ * The counts give the items in FIRING order, one per fired `flag on` / `set`, a name repeated
+ * when two rules raise or set it: 0 when none, -1 for an unknown subject or a NULL or poisoned
+ * handle.
+ *
+ * The items copy the name of item `index` into `buf` and return its length excluding the NUL,
+ * even when `cap` is too small (snprintf-style); -1 for an index outside the count or an unknown
+ * subject. A non-NULL `buf` with `cap` > 0 is always left NUL-terminated (the empty string on -1).
+ * tw_engine_directive_item also writes the value to *value when `value` is not NULL, and leaves it
+ * untouched on -1.
+ */
+int32_t tw_engine_flag_count(const TwEngine *handle, const char *subject);
+int32_t tw_engine_flag_item(const TwEngine *handle, const char *subject, int32_t index, char *buf,
+                            size_t cap);
+int32_t tw_engine_directive_count(const TwEngine *handle, const char *subject);
+int32_t tw_engine_directive_item(const TwEngine *handle, const char *subject, int32_t index,
+                                 char *buf, size_t cap, double *value);
 
 /*
  * The maintained (post-smoothing) value of marker `index`: what the detector thinks it is now.

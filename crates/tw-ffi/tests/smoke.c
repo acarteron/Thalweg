@@ -210,6 +210,26 @@ int main(void)
 	check(!tw_engine_directive(engine, "jamais-vu", "backoff", &absent),
 	      "un sujet inconnu rend faux");
 
+	/* 6ter. Les LISTES: chaque flag et chaque directive du dernier tick, sans connaitre les noms. */
+	char item[32] = { 0 };
+	double listed = -1.0;
+	int32_t directives = tw_engine_directive_count(engine, "subject-a");
+	check(directives >= 1, "la directive est listee");
+	check(tw_engine_directive_item(engine, "subject-a", 0, item, sizeof item, &listed) == 7,
+	      "l'item rend la longueur du nom");
+	check(strcmp(item, "backoff") == 0 && listed == 12.0, "nom et valeur traversent l'ABI");
+	check(tw_engine_directive_item(engine, "subject-a", directives, item, sizeof item, &listed) == -1,
+	      "un indice hors liste rend -1");
+	check(item[0] == 0 && listed == 12.0, "chaine vide, valeur intacte");
+	int32_t flags = tw_engine_flag_count(engine, "subject-a");
+	int found = 0;
+	for (int32_t i = 0; i < flags; i++) {
+		check(tw_engine_flag_item(engine, "subject-a", i, item, sizeof item) > 0, "un flag a un nom");
+		found |= strcmp(item, "alarm") == 0;
+	}
+	check(found, "`alarm` est dans la liste des flags");
+	check(tw_engine_flag_count(engine, "jamais-vu") == -1, "un sujet inconnu rend -1");
+
 	/* 7. La PROVENANCE: pourquoi, pas seulement combien. */
 	char why[512] = { 0 };
 	size_t n = tw_engine_why(engine, "subject-a", why, sizeof why);
