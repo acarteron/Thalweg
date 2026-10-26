@@ -11,6 +11,7 @@ members = [
     "crates/tw-wasm",
     "crates/tw-markers",
     "crates/tw-ffi",
+    "tools/isoler",
 ]
 
 [workspace.package]

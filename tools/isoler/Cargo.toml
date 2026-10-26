@@ -1,0 +1,11 @@
+[package]
+name = "isoler"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Rend privée la std qu'embarque une archive statique Rust, pour la lier dans un hôte Rust"
+publish = false
+
+[dependencies]
+ar_archive_writer = "0.5"
+object = { version = "0.39", default-features = false, features = ["std", "read_core", "archive", "elf", "macho", "coff", "wasm"] }
