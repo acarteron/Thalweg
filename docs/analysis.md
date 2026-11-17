@@ -95,7 +95,7 @@ What a reader can check in this repository, as of 2026-10-03.
 - **Ten crates.** `tw-core` (the substrate and the primitives, no dependency), `tw-lang` (the
   `.domain` and `.rules` languages, about 10,300 lines with their unit tests, apart from the core
   since #43; the core itself is about 1,000),
-  `tw-markers` (the generic domain declared in text), `tw-ffi` (0.8.1, 31 C functions, all
+  `tw-markers` (the generic domain declared in text), `tw-ffi` (0.9.0, 35 C functions, all
   declared in the hand-written header and exercised by the C smoke test), `tw-gambling`,
   `tw-fraud`, `tw-eval`, `tw-connectors` (synthetic sources only), `tw-wasm` and `tw-demo`. Only
   `tw-ffi` carries a version.
@@ -268,11 +268,13 @@ Game-side limits:
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
   hand-written ABI header, desync is a real risk. CI links the smoke test against the header, so a
   missing symbol or a changed `TwVerdict` layout fails, but a changed parameter list does not.
-  tw-ffi is at 0.8.1 while bp-integration's shipped build still vendors 0.3.0 (Thalweg revision
+  tw-ffi is at 0.9.0 while bp-integration's shipped build still vendors 0.3.0 (Thalweg revision
   1e38768, 2026-09-24); its migration branch needs 0.6.0 or later, 0.7.0 for the window check and
   the timestamp refusals, 0.8.0 for computed markers and the slot-count reads it asked for, and
   0.8.1 for the evaluator fixes of the review (no phantom edge at the window's oldest tick,
-  `overlapping` needs a tick of co-holding), which can only make a pack fire less.
+  `overlapping` needs a tick of co-holding), which can only make a pack fire less. 0.9.0 lists
+  the flags and directives of a tick (`tw_engine_flag_count` / `_item`,
+  `tw_engine_directive_count` / `_item`), for a host that folds directives its own way.
   The header's version comment lagged the crate once already (0.7.0 after the 0.8.0 bump, fixed
   the same day): the planned header check should cover that string too.
 - **Hosts not all migrated.** tw-scaphe runs its patrol domain from a `.domain` file on the
