@@ -153,6 +153,31 @@ wasm-pack build crates/tw-wasm --release --target no-modules --out-dir <dir>
 # page: <script> with tw_wasm.js, then wasm_bindgen.initSync({ module: <Uint8Array of tw_wasm_bg.wasm> })
 ```
 
+### Native hosts (`tw-ffi` 0.9.0)
+
+The C ABI declares marker-driven domains from `.domain` text or from C calls, compiles a `.rules`
+pack, and exposes an explainable verdict on every tick. It also lists the decision effects raised
+by the last tick: `tw_engine_flag_count` / `tw_engine_flag_item` for flags and
+`tw_engine_directive_count` / `tw_engine_directive_item` for named numeric directives. The full
+contract is [tw_thalweg.h](crates/tw-ffi/include/tw_thalweg.h).
+
+`tools/ffi-release.sh` builds isolated static archives that keep Rust standard-library symbols
+private and expose only the `tw_*` ABI. It produces Linux, macOS, Windows and WASM archives under
+`target/ffi-release`, plus the public header, licence and `VERSIONS` manifest.
+
+```
+tools/ffi-release.sh
+```
+
+Set `TARGETS` to build a subset, or `OUT` to choose another output directory. A C smoke test links
+and runs the Linux archive like this:
+
+```
+cc crates/tw-ffi/tests/smoke.c -Icrates/tw-ffi/include \
+   target/ffi-release/x86_64-unknown-linux-gnu/libtw_ffi.a -lm -ldl -lpthread -o tw-ffi-smoke
+./tw-ffi-smoke
+```
+
 ### The rules DSL
 
 Rule packs are authored as declarative `.rules` files and compiled to the engine's rule
