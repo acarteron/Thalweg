@@ -29,7 +29,9 @@
 
 use std::collections::HashMap;
 
-use tw_core::{Domain, Ema, Event, PageHinkley, WindowSum, fuse_parts, half_life_alpha};
+use tw_core::{
+    Domain, Ema, Event, PageHinkley, WindowSum, fuse_parts, half_life_alpha, level_with,
+};
 use tw_lang::{
     AxisLength, CompiledPack, DomainSpec, EvalCtx, IndicatorRegistry, MarkerType, Snapshot,
     Timebase,
@@ -418,7 +420,8 @@ pub struct Verdict {
     pub dampen: f64,
     /// The fused, smoothed, dampened score, `0..=100`.
     pub score: f64,
-    /// [`tw_core::level_of`] banding of `score`.
+    /// The banding of `score`: [`tw_core::level_of`], or the domain's own `bands` with their
+    /// hysteresis ([`tw_core::level_with`]).
     pub level: u8,
     /// The drift detector fired on this tick.
     pub drift: bool,
@@ -528,6 +531,9 @@ pub struct MarkerDomain {
     /// `sum ... over` in the units the host stamps.
     formulas: Vec<Option<Formula<usize>>>,
     sum_spans: Vec<Option<f64>>,
+    /// The domain's own bands (`bands ... [hysteresis ...]` in the `.domain`): the three cuts
+    /// and the hysteresis (0 when not given). `None`: the core's banding (`level_of`).
+    bands: Option<([f64; 3], f64)>,
 }
 
 impl MarkerDomain {
@@ -595,6 +601,10 @@ impl MarkerDomain {
                  ({rule_span}{unit}) : son plus long `over the last`, filtre ou borne de duree"
             ));
         }
+        let bands = config
+            .domain
+            .as_ref()
+            .and_then(|d| d.bands.map(|cuts| (cuts, d.band_hysteresis.unwrap_or(0.0))));
         Ok(MarkerDomain {
             config,
             pack,
@@ -603,11 +613,18 @@ impl MarkerDomain {
             score_half_life,
             formulas,
             sum_spans,
+            bands,
         })
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The compiled pack: what a host reads to check it against itself (the flags it raises:
+    /// [`CompiledPack::flag_names`]).
+    pub fn pack(&self) -> &CompiledPack {
+        &self.pack
     }
 
     /// How many values a [`Sample`] carries: [`Config::pushed_count`].
@@ -776,13 +793,19 @@ impl Domain for MarkerDomain {
             score_alpha,
         );
         fused.scale(outcome.dampen);
+        // The domain's own bands read the level of the tick before: `st.last` is still the
+        // previous verdict here.
+        let level = match self.bands {
+            Some((cuts, hysteresis)) => level_with(fused.score, cuts, hysteresis, st.last.level),
+            None => fused.level,
+        };
 
         st.last = Verdict {
             base: fused.base,
             bonus: fused.bonus,
             dampen: outcome.dampen,
             score: fused.score,
-            level: fused.level,
+            level,
             drift,
             fired: outcome.fired.len(),
             flags: outcome.flags,
@@ -1691,6 +1714,55 @@ rule spree:
         assert_eq!(fired(16), 20.0, "la fenetre couvre les 2 minutes");
         // A cap of 4 keeps ts=120..180 only: the span is not covered.
         assert_eq!(fired(4), 0.0, "fenetre tronquee par le plafond");
+    }
+
+    /// The compiled pack is readable, so a host can check the flags it raises against the ones
+    /// it reads.
+    #[test]
+    fn the_compiled_pack_is_readable() {
+        let spec =
+            tw_lang::parse_domain("marker load weight 1\n").expect("le domaine doit se lire");
+        let rules = "rule r:\n  when load above 0.5\n  then flag on alarm\n  because \"x\"\n";
+        let domain =
+            MarkerDomain::new(Config::from_domain(spec), rules).expect("le pack doit compiler");
+        assert_eq!(domain.pack().flag_names(), ["alarm"]);
+    }
+
+    /// A domain's own bands: a level is entered at its cut and left only `hysteresis` points
+    /// under it. Without `bands`, the core's cuts, no hysteresis.
+    #[test]
+    fn a_domain_bands_its_score_with_hysteresis() {
+        let levels = |text: &str| {
+            let spec = tw_lang::parse_domain(text).expect("le domaine doit se lire");
+            let rules = "rule r:\n  when load above 2\n  then add 1 points\n  because \"x\"\n";
+            let domain =
+                MarkerDomain::new(Config::from_domain(spec), rules).expect("le pack doit compiler");
+            let mut engine = Engine::new(domain);
+            [0.5, 0.40, 0.36, 0.15, 0.11]
+                .into_iter()
+                .enumerate()
+                .map(|(ts, load)| {
+                    engine
+                        .ingest(Sample {
+                            subject: "s".into(),
+                            ts: ts as i64,
+                            raw: vec![load],
+                        })
+                        .expect("chaque tick rend un verdict")
+                        .level
+                })
+                .collect::<Vec<u8>>()
+        };
+        let plain = "marker load weight 1\nscore smoothed by 1\n";
+        // Scores 50, 40, 36, 15, 11 against the core's cuts 20 / 45 / 70.
+        assert_eq!(levels(plain), [2, 1, 1, 0, 0]);
+        // Same cuts, hysteresis 8: level 2 holds down to 37, level 1 down to 12.
+        assert_eq!(
+            levels(&format!("{plain}bands 20 45 70 hysteresis 8\n")),
+            [2, 2, 1, 1, 0]
+        );
+        // Other cuts, no hysteresis: 50 is level 3 from 48.
+        assert_eq!(levels(&format!("{plain}bands 10 30 48\n")), [3, 2, 2, 1, 1]);
     }
 
     /// The domain-level settings reach the config; without them the defaults stay.

@@ -414,6 +414,23 @@ impl CompiledPack {
 }
 
 impl CompiledPack {
+    /// The flags the pack can raise (`then flag on <name>`), sorted, each once. A host checks
+    /// them against the flags it reads, so a misspelt flag fails at load instead of doing
+    /// nothing.
+    pub fn flag_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .compiled
+            .iter()
+            .filter_map(|r| match &r.then {
+                Effect::Flag(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// The longest `for <duration>` of the pack, in timebase units: a window must cover it (plus
     /// the one tick before an edge) or a held effect is cut short.
     pub fn max_hold(&self) -> Option<u32> {
@@ -1393,6 +1410,25 @@ mod tests {
 
     fn pack(src: &str) -> CompiledPack {
         compile(&resolve(&parse(src).unwrap(), &Reg).unwrap())
+    }
+
+    /// A pack lists the flags it can raise, sorted and once each, whatever effect its other
+    /// rules have.
+    #[test]
+    fn a_pack_lists_the_flags_it_can_raise() {
+        let p = pack(
+            "rule r1:\n when a above 0.7\n then flag on retreat\n because \"x\"\n\
+             rule r2:\n when b above 0.5\n then flag on alarm\n because \"x\"\n\
+             rule r3:\n when c above 0.5\n then flag on retreat\n because \"x\"\n\
+             rule r4:\n when a above 0.2\n then add 5 points\n because \"x\"\n\
+             rule r5:\n when a above 0.1\n then set delay to 3\n because \"x\"\n",
+        );
+        assert_eq!(p.flag_names(), ["alarm", "retreat"]);
+        let none = pack("rule r:\n when a above 0.7\n then add 9 points\n because \"x\"\n");
+        assert!(
+            none.flag_names().is_empty(),
+            "un pack sans drapeau n'en liste aucun"
+        );
     }
 
     #[test]
