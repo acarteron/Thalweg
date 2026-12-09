@@ -610,6 +610,12 @@ impl MarkerDomain {
         &self.config
     }
 
+    /// The compiled pack: what a host reads to check it against itself (the flags it raises:
+    /// [`CompiledPack::flag_names`]).
+    pub fn pack(&self) -> &CompiledPack {
+        &self.pack
+    }
+
     /// How many values a [`Sample`] carries: [`Config::pushed_count`].
     pub fn pushed_count(&self) -> usize {
         self.config.pushed_count()
@@ -1691,6 +1697,18 @@ rule spree:
         assert_eq!(fired(16), 20.0, "la fenetre couvre les 2 minutes");
         // A cap of 4 keeps ts=120..180 only: the span is not covered.
         assert_eq!(fired(4), 0.0, "fenetre tronquee par le plafond");
+    }
+
+    /// The compiled pack is readable, so a host can check the flags it raises against the ones
+    /// it reads.
+    #[test]
+    fn the_compiled_pack_is_readable() {
+        let spec =
+            tw_lang::parse_domain("marker load weight 1\n").expect("le domaine doit se lire");
+        let rules = "rule r:\n  when load above 0.5\n  then flag on alarm\n  because \"x\"\n";
+        let domain =
+            MarkerDomain::new(Config::from_domain(spec), rules).expect("le pack doit compiler");
+        assert_eq!(domain.pack().flag_names(), ["alarm"]);
     }
 
     /// The domain-level settings reach the config; without them the defaults stay.
