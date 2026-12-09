@@ -107,7 +107,8 @@ unit        = "millisecond[s]" | "second[s]" | "minute[s]" | "hour[s]"
             | "unit[s]" ;                              (* only with `timebase units` *)
 setting     = "window" number                         (* whole ticks, 1 .. 2^32-1 *)
             | "window" duration                       (* a span of the time axis, above 0 *)
-            | "score" "smoothed" smoothing ;
+            | "score" "smoothed" smoothing
+            | "bands" number number number [ "hysteresis" number ] ;
 host        = "host" name value ;                      (* keys unique per file *)
 value       = scalar | "[" [ scalar { "," scalar } ] "]" ;
 scalar      = ident | [ "-" ] number ;                 (* an ident here may contain "." *)
@@ -140,6 +141,14 @@ name        = ident without "." ;
 - **What stays per tick.** The drift detector (Page-Hinkley) still counts ticks; see
   [computed-markers.md](computed-markers.md), last section. The bonus of an edge rule, one tick by
   default, is held for a duration with `for` ([rules-dsl.md](rules-dsl.md)).
+- **Bands** (scaphe-director). `bands <watch> <actionable> <strong>` replaces the core's level
+  cuts (20 / 45 / 70, `tw_core::level_of`) for this domain: the verdict's `level` is 1 from the
+  watch cut, 2 from the actionable cut, 3 from the strong cut. `hysteresis <points>` after
+  them makes a reached level sticky: it is left only once the score falls that many points
+  under its cut (`tw_core::level_with`), so a score hovering on a cut does not flip the level
+  every tick. Cuts strictly increasing in `(0, 100]`, hysteresis in `[0, watch cut)`; declared
+  at most once; no slot. The score itself is untouched: only its banding changes. Stored as
+  `DomainSpec::bands` and `DomainSpec::band_hysteresis`.
 
 ### Computed markers
 

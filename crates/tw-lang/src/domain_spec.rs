@@ -268,6 +268,13 @@ pub struct DomainSpec {
     /// `score smoothed with half-life <length>`: the same smoothing on the host's axis, finite and
     /// `> 0`. At most one of `score_alpha` and `score_half_life` is set.
     pub score_half_life: Option<AxisLength>,
+    /// `bands <watch> <actionable> <strong>`: the domain's own level cuts on the 0..=100 score,
+    /// strictly increasing in `(0, 100]`. `None` when the text does not say, and the engine
+    /// keeps the core's cuts (20 / 45 / 70).
+    pub bands: Option<[f64; 3]>,
+    /// `hysteresis <points>` after the bands: a reached level is left only once the score
+    /// falls this many points under its cut, in `[0, watch cut)`. Only with `bands`.
+    pub band_hysteresis: Option<f64>,
     /// `host <key> <value>` lines: domain-level host metadata, in file order, keys unique. Stored
     /// verbatim, never interpreted.
     pub host: Meta,
@@ -428,6 +435,8 @@ pub fn parse_domain(src: &str) -> Result<DomainSpec, DomainError> {
 struct Settings {
     window: Option<(Window, usize)>,
     score_alpha: Option<(Smoothing, usize)>,
+    /// `bands`: the three cuts, the hysteresis if given, the line.
+    bands: Option<([f64; 3], Option<f64>, usize)>,
     /// `host` lines: key, value, line.
     host: Vec<(String, MetaValue, usize)>,
 }
@@ -618,10 +627,11 @@ impl Parser {
                 Some("marker") => out.push(Decl::Marker(self.marker()?)),
                 Some("window") => self.window()?,
                 Some("score") => self.score()?,
+                Some("bands") => self.bands()?,
                 Some("host") => self.host()?,
                 _ => {
                     return self.err(format!(
-                        "expected a declaration (kind / entity / marker / window / score / \
+                        "expected a declaration (kind / entity / marker / window / score / bands / \
                          host), found {}",
                         self.describe()
                     ));
@@ -680,6 +690,52 @@ impl Parser {
         }
         let smoothing = self.smoothing("score ")?;
         self.settings.score_alpha = Some((smoothing, line));
+        Ok(())
+    }
+
+    /// `bands <watch> <actionable> <strong> [hysteresis <points>]`: the domain's own level cuts,
+    /// in place of the core's 20 / 45 / 70, and how far under its cut a reached level is left.
+    /// Cuts strictly increasing in `(0, 100]`; hysteresis in `[0, watch cut)`. Declared at most
+    /// once.
+    fn bands(&mut self) -> Result<(), DomainError> {
+        let line = self.line();
+        self.expect_word("bands")?;
+        if let Some((_, _, at)) = self.settings.bands {
+            return err_at(
+                line,
+                format!("'bands' is declared twice (first at line {at})"),
+            );
+        }
+        let cuts = [
+            self.number("the watch cut")?,
+            self.number("the actionable cut")?,
+            self.number("the strong cut")?,
+        ];
+        if !(0.0 < cuts[0] && cuts[0] < cuts[1] && cuts[1] < cuts[2] && cuts[2] <= 100.0) {
+            return err_at(
+                line,
+                format!(
+                    "bands {} {} {} must be increasing, above 0 and at most 100",
+                    cuts[0], cuts[1], cuts[2]
+                ),
+            );
+        }
+        let hysteresis = if self.eat_word("hysteresis") {
+            let h = self.number("a hysteresis in points")?;
+            if !(0.0..cuts[0]).contains(&h) {
+                return err_at(
+                    line,
+                    format!(
+                        "hysteresis {h} must be at least 0 and under the watch cut {}",
+                        cuts[0]
+                    ),
+                );
+            }
+            Some(h)
+        } else {
+            None
+        };
+        self.settings.bands = Some((cuts, hysteresis, line));
         Ok(())
     }
 
@@ -1469,6 +1525,8 @@ fn build(decls: Vec<Decl>, settings: Settings) -> Result<DomainSpec, DomainError
             Some((Smoothing::HalfLife(h), _)) => Some(h),
             _ => None,
         },
+        bands: settings.bands.map(|(cuts, _, _)| cuts),
+        band_hysteresis: settings.bands.and_then(|(_, h, _)| h),
         host: settings.host.into_iter().map(|(k, v, _)| (k, v)).collect(),
         slots,
         computed,
@@ -2493,5 +2551,39 @@ rule pressed:
         }
         // compile_str against the spec is the same path.
         assert!(compile_str(&rule("d2.state is fleeing"), &squad()).is_ok());
+    }
+
+    /// `bands` and their hysteresis are an optional domain-level setting, anywhere at top level,
+    /// adding no slot.
+    #[test]
+    fn bands_and_their_hysteresis_are_an_optional_setting() {
+        let d = squad();
+        assert_eq!((d.bands, d.band_hysteresis), (None, None));
+        let d = parse_domain(&format!("{SQUAD}bands 15 35 60\n")).unwrap();
+        assert_eq!(
+            (d.bands, d.band_hysteresis),
+            (Some([15.0, 35.0, 60.0]), None)
+        );
+        let d = parse_domain(&format!("bands 20 45 70 hysteresis 8\n{SQUAD}")).unwrap();
+        assert_eq!(
+            (d.bands, d.band_hysteresis),
+            (Some([20.0, 45.0, 70.0]), Some(8.0))
+        );
+        assert_eq!(slot_names(&d), slot_names(&squad()));
+    }
+
+    /// The cuts increase strictly within (0, 100]; the hysteresis stays under the first cut;
+    /// `bands` is declared once.
+    #[test]
+    fn bands_are_checked() {
+        assert_fails("bands 20 20 70\n", 1, "must be increasing");
+        assert_fails("bands 0 45 70\n", 1, "must be increasing");
+        assert_fails("bands 20 45 120\n", 1, "must be increasing");
+        assert_fails("bands 20 45 70 hysteresis 20\n", 1, "under the watch cut");
+        assert_fails(
+            "bands 20 45 70\nbands 10 30 50\n",
+            2,
+            "'bands' is declared twice",
+        );
     }
 }
