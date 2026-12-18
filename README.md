@@ -23,11 +23,12 @@ the substrate and toolkit.
 
 ## Architecture
 
-![Thalweg detection architecture](docs/assets/architecture_detection_jeu_a_risque.png)
+![Thalweg architecture](docs/assets/architecture_thalweg.png)
 
 One pure core, many surfaces. Sources adapt raw input to the canonical event model; the
-engine routes events per subject to a domain; the domain folds the stream, computes its
-indicators, and fuses them into an explainable score. ([SVG version](docs/assets/architecture_detection_jeu_a_risque.svg).)
+engine routes events per subject to a plugged-in domain; the domain folds the stream,
+computes its own indicators, composes the core's primitives, and emits an explainable
+verdict; four surfaces expose the same deterministic engine. ([SVG version](docs/assets/architecture_thalweg.svg).)
 
 ## Principle
 
