@@ -10,6 +10,7 @@ use crate::features::DailyFeatures;
 use crate::indicators::{self, Indicator, IndicatorVector};
 use crate::{messages, rules};
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
 use tw_lang::{CompiledPack, EvalCtx, Snapshot};
 
@@ -347,9 +348,14 @@ impl Gambling {
     }
 
     /// Compiles DSL source against the gambling indicator registry and builds a DSL-driven domain.
-    /// This is the runtime rule-loading entry point: hand it rule text read at runtime.
+    /// This is the runtime rule-loading entry point: hand it rule text read at runtime. A pack that
+    /// reaches further back than the 32 days of snapshots kept is refused
+    /// ([`tw_lang::CompileDslError::Window`]); [`Self::from_dsl`] leaves that check to the caller.
     pub fn from_dsl_str(cfg: GamblingConfig, src: &str) -> Result<Self, tw_lang::CompileDslError> {
         let pack = tw_lang::compile_str(src, &rules::GamblingRegistry)?;
+        // One snapshot per calendar day, so a duration counts in days here.
+        let needed = pack.max_ticks(NonZeroU32::new(SECONDS_PER_DAY as u32));
+        tw_lang::CompileDslError::check_window(needed, DSL_WINDOW_CAP)?;
         Ok(Self::from_dsl(cfg, pack))
     }
 
@@ -1512,5 +1518,28 @@ mod tests {
             Some(10),
             "23:00 UTC starts gaming day 11"
         );
+    }
+
+    /// A rule that looks further back than the snapshots kept could never fire: refused at load.
+    #[test]
+    fn a_pack_that_outreaches_the_window_is_refused() {
+        let load = |span: &str| {
+            let src = format!(
+                "rule r:\n when frequency high over the last {span}\n then add 1 points\n because \"x\"\n"
+            );
+            Gambling::from_dsl_str(GamblingConfig::default(), &src)
+        };
+        assert!(load("32 days").is_ok());
+        let err = load("33 days").err().expect("one too many");
+        assert!(matches!(
+            err,
+            tw_lang::CompileDslError::Window {
+                needed: 33,
+                retained: 32
+            }
+        ));
+        // 24 hours are one day; 32 of them reach one day too far back.
+        assert!(load("768 hours").is_err());
+        assert!(load("744 hours").is_ok());
     }
 }

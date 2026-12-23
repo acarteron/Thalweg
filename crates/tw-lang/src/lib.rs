@@ -88,6 +88,12 @@ pub enum CompileDslError {
     Resolve(CompileError),
     /// The `.domain` text of [`compile_with_domain`] did not parse or validate.
     Domain(DomainError),
+    /// The pack reaches back over more ticks than the domain it is loaded in retains
+    /// ([`CompiledPack::max_ticks`]): one of its rules could never fire.
+    Window {
+        needed: u64,
+        retained: usize,
+    },
 }
 
 impl core::fmt::Display for CompileDslError {
@@ -96,8 +102,23 @@ impl core::fmt::Display for CompileDslError {
             CompileDslError::Parse(e) => write!(f, "{e}"),
             CompileDslError::Resolve(e) => write!(f, "{e}"),
             CompileDslError::Domain(e) => write!(f, "{e}"),
+            CompileDslError::Window { needed, retained } => write!(
+                f,
+                "the pack needs {needed} ticks of history (its windows and durations add up when \
+                 nested) and the domain keeps {retained}: one of its rules could never fire"
+            ),
         }
     }
 }
 
 impl std::error::Error for CompileDslError {}
+
+impl CompileDslError {
+    /// Refuses a pack that needs more ticks than a domain with a fixed window retains.
+    pub fn check_window(needed: u64, retained: usize) -> Result<(), Self> {
+        if needed > retained as u64 {
+            return Err(CompileDslError::Window { needed, retained });
+        }
+        Ok(())
+    }
+}

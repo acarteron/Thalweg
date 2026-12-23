@@ -346,9 +346,11 @@ bool tw_config_track_drift(TwConfig *cfg, int32_t index, double delta, double la
 /*
  * How many ticks of history the windowed and temporal operators can see. MUST cover the widest
  * window any rule asks for, and the longest `for`, or those rules can never match or are cut
- * short; a count of ticks cannot be checked without knowing the cadence, so this is on the host.
- * A `window <duration>` in the .domain text IS checked: tw_engine_create refuses a pack whose
- * longest `over the last <duration>` or `for <duration>` exceeds it (tw-ffi 0.7.0). Default 64,
+ * short. tw_engine_create refuses a pack that counts more ticks than this (`over the last 10
+ * events` needs 10, an edge needs 2); its durations cannot be checked against a count of ticks
+ * without knowing the cadence, so those are on the host. A `window <duration>` in the .domain text
+ * IS checked against them: a pack that reaches back further is refused, and what a rule reads adds
+ * up when nested (`becomes x high for at least 2 seconds` held `for 3 seconds` needs 5). Default 64,
  * or the `window` of the .domain text (this call overrides it, a `window <duration>` included).
  * A `ticks` of 0 is ignored: the previous setting stays, since a window that holds nothing would
  * make every temporal rule false forever.

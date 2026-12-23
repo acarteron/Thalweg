@@ -171,9 +171,13 @@ impl Fraud {
     }
 
     /// Compiles DSL source against the fraud indicator registry and builds a DSL-driven domain.
-    /// This is the runtime rule-loading entry point: hand it rule text read at runtime.
+    /// This is the runtime rule-loading entry point: hand it rule text read at runtime. A pack that
+    /// counts more transactions back than the 50 kept is refused
+    /// ([`tw_lang::CompileDslError::Window`]); [`Self::from_dsl`] leaves that check to the caller.
     pub fn from_dsl_str(cfg: FraudConfig, src: &str) -> Result<Self, tw_lang::CompileDslError> {
         let pack = tw_lang::compile_str(src, &rules::FraudRegistry)?;
+        // Transactions have no cadence, so only what the pack counts in transactions is checked.
+        tw_lang::CompileDslError::check_window(pack.max_ticks(None), WINDOW_CAP)?;
         Ok(Self::from_dsl(cfg, pack))
     }
 
@@ -575,5 +579,25 @@ mod tests {
             });
         }
         assert_eq!(eng.state("c").and_then(|s| s.fraud_label_ts), Some(5_000));
+    }
+
+    /// A rule that looks further back than the snapshots kept could never fire: refused at load.
+    #[test]
+    fn a_pack_that_outreaches_the_window_is_refused() {
+        let load = |span: &str| {
+            let src = format!(
+                "rule r:\n when velocity high over the last {span}\n then add 1 points\n because \"x\"\n"
+            );
+            Fraud::from_dsl_str(FraudConfig::default(), &src)
+        };
+        assert!(load("50 events").is_ok());
+        let err = load("51 events").err().expect("one too many");
+        assert!(matches!(
+            err,
+            tw_lang::CompileDslError::Window {
+                needed: 51,
+                retained: 50
+            }
+        ));
     }
 }
