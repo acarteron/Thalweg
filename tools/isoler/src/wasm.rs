@@ -3,7 +3,7 @@
 //! Le wasm n'impose pas d'ordre aux symboles locaux : le drapeau de liaison de chaque symbole de la sous-section
 //! WASM_SYMBOL_TABLE de la section « linking » se réécrit à la même longueur LEB128, sans rien déplacer.
 
-use crate::octets::R;
+use crate::octets::{R, u8_};
 
 const SOUS_SECTION_SYMBOLES: u8 = 8;
 const UNDEFINED: u32 = 0x10;
@@ -71,16 +71,19 @@ pub fn localiser(b: &mut [u8], gardes: &[Vec<u8>]) -> R<Rapport> {
     let mut table_vue = false;
     let mut p = 8;
     while p < b.len() {
-        let id = b[p];
+        let id = u8_(b, p)?;
         p += 1;
         let (taille, _, _) = leb(b, &mut p)?;
         let fin = p + taille as usize;
+        if fin > b.len() {
+            return Err("section hors du fichier".into());
+        }
         if id == 0 {
             let mut q = p;
             if nom(b, &mut q)? == b"linking" {
                 leb(b, &mut q)?; // version
                 while q < fin {
-                    let ty = b[q];
+                    let ty = u8_(b, q)?;
                     q += 1;
                     let (staille, _, _) = leb(b, &mut q)?;
                     let sfin = q + staille as usize;
@@ -103,7 +106,7 @@ pub fn localiser(b: &mut [u8], gardes: &[Vec<u8>]) -> R<Rapport> {
 fn symboles(b: &mut [u8], mut r: usize, gardes: &[Vec<u8>], rap: &mut Rapport) -> R<()> {
     let (nombre, _, _) = leb(b, &mut r)?;
     for _ in 0..nombre {
-        let genre = b[r];
+        let genre = u8_(b, r)?;
         r += 1;
         let (drapeaux, at, n) = leb(b, &mut r)?;
         let indefini = drapeaux & UNDEFINED != 0;

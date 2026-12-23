@@ -448,6 +448,12 @@ the window's edge. The cost is that a trimmed window must keep all that an edge 
 before it included; `tw-markers` keeps its span as seen from the previous tick, plus one tick, for
 that reason.
 
+A state may also outlast the window. `<event> occurs while <state>` and `no <event> during <state>`
+ask whether the event has fired since the state came on, and that tick may be long gone. The hosts
+of this repository record the answer on each tick (`CompiledPack::fired_in_run`, kept in
+`Snapshot::fired_in_run`), so an event that left the window still counts for the run it fired in. A
+host that does not record it reads the window alone, and forgets such an event.
+
 Nesting is bounded: an expression may nest at most 64 levels deep (`tw_lang::parser::
 MAX_NESTING`), counting each `(` or `{`, each `no` prefix, each temporal operator of an infix chain
 (`a precedes b precedes c` is as deep as it is long) and the leaf itself. Past that, the parser
@@ -710,6 +716,10 @@ just `rule R fired`.
 
 ## Resolution rules (compile time)
 
+- A domain also refuses, at load, a pack it cannot honour (`CompiledPack::check_domain`): one that
+  reaches back over more ticks than it keeps, one written for another `timebase` than the axis it
+  stamps, and a rule on a population quantile when it has no calibrated table. None of the domains
+  shipped here has one: such a rule needs a host that implements `EvalCtx::quantile`.
 - Every marker and group name resolves to an index against the domain's indicator registry.
   An unknown name is a COMPILE ERROR, not a silent miss.
 - A channel's weights must sum to 1.0 (validate, error otherwise), and a channel may weight a

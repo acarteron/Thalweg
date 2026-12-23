@@ -34,6 +34,12 @@ pub struct Snapshot {
     pub markers: Vec<f64>,
     /// Whether the drift detector was signalling at this tick.
     pub drift_rising: bool,
+    /// For each `occurs while` and `no .. during` of the pack, whether its event has fired in the
+    /// state's current run, up to and including this tick ([`CompiledPack::fired_in_run`]). It is
+    /// what a run longer than the retained window needs: the event may have left the window while
+    /// the state it fired in goes on. Empty for a host that does not record it: the evaluator then
+    /// reads the window alone, and forgets such an event.
+    pub fired_in_run: Vec<bool>,
 }
 
 /// What the evaluator reads. Every method names a value the engine already has; the DSL never
@@ -127,6 +133,8 @@ pub struct CompiledPack {
     /// What the pack declares that [`compile`] validated but [`CompiledPack::evaluate`] does not
     /// act on (see [`CompileWarning`]). Empty for a pack whose every statement takes effect.
     pub warnings: Vec<CompileWarning>,
+    /// How many `occurs while` and `no .. during` the compiled rules hold.
+    runs: usize,
 }
 
 /// A statement that compiled clean but has no runtime effect in this build.
@@ -282,6 +290,12 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
     if prog.alert.is_some() {
         warnings.push(CompileWarning::AlertNotEvaluated);
     }
+    let mut runs = 0;
+    for r in &mut compiled {
+        if let Trigger::Event(e) = &mut r.when {
+            number_runs(e, &mut runs);
+        }
+    }
     CompiledPack {
         simple,
         compiled,
@@ -290,6 +304,45 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
         marker_names: prog.marker_names.clone(),
         marker_values: prog.marker_values.clone(),
         warnings,
+        runs,
+    }
+}
+
+/// Numbers the nodes that remember a run ([`Snapshot::fired_in_run`]), an inner one before the one
+/// around it: an outer event is judged from what the inner node remembers of the same tick.
+fn number_runs(e: &mut EventExpr<Resolved>, next: &mut usize) {
+    match e {
+        EventExpr::Occurs { event, run, .. } | EventExpr::Absent { event, run, .. } => {
+            number_runs(event, next);
+            *run = *next;
+            *next += 1;
+        }
+        EventExpr::During { event, .. } => number_runs(event, next),
+        EventExpr::Precedes { first, then, .. } => {
+            number_runs(first, next);
+            number_runs(then, next);
+        }
+        EventExpr::Or(v) | EventExpr::And(v) => v.iter_mut().for_each(|e| number_runs(e, next)),
+        EventExpr::Becomes(_) | EventExpr::OccursState { .. } | EventExpr::Overlapping { .. } => {}
+        EventExpr::BecomesSelected { selector, .. } => match *selector {},
+    }
+}
+
+/// The nodes [`number_runs`] numbered, in the same order.
+fn collect_runs<'a>(e: &'a EventExpr<Resolved>, out: &mut Vec<&'a EventExpr<Resolved>>) {
+    match e {
+        EventExpr::Occurs { event, .. } | EventExpr::Absent { event, .. } => {
+            collect_runs(event, out);
+            out.push(e);
+        }
+        EventExpr::During { event, .. } => collect_runs(event, out),
+        EventExpr::Precedes { first, then, .. } => {
+            collect_runs(first, out);
+            collect_runs(then, out);
+        }
+        EventExpr::Or(v) | EventExpr::And(v) => v.iter().for_each(|e| collect_runs(e, out)),
+        EventExpr::Becomes(_) | EventExpr::OccursState { .. } | EventExpr::Overlapping { .. } => {}
+        EventExpr::BecomesSelected { selector, .. } => match *selector {},
     }
 }
 
@@ -415,6 +468,39 @@ impl CompiledPack {
 }
 
 impl CompiledPack {
+    /// What the last tick of `ctx.window()` must remember of the runs in progress, to store in its
+    /// [`Snapshot::fired_in_run`]. A host calls it once a tick, after pushing the snapshot and
+    /// BEFORE trimming the window (the previous tick carries the memory over), then evaluates.
+    ///
+    /// Empty when the pack has no `occurs while` nor `no .. during`: nothing to store.
+    pub fn fired_in_run(&self, ctx: &dyn EvalCtx) -> Vec<bool> {
+        let w = ctx.window();
+        let (Some(now), true) = (w.len().checked_sub(1), self.runs > 0) else {
+            return Vec::new();
+        };
+        let mut nodes = Vec::with_capacity(self.runs);
+        for r in &self.compiled {
+            if let Trigger::Event(e) = &r.when {
+                collect_runs(e, &mut nodes);
+            }
+        }
+        let mut tl = Timeline::new(w, ctx);
+        for node in nodes {
+            let fired = tl.fired_in_run(node, now);
+            tl.current.push(fired);
+        }
+        tl.current
+    }
+
+    /// The first rule that tests a population quantile. A host without a calibrated table
+    /// ([`EvalCtx::quantile`]) refuses the pack on it: the rule could never fire.
+    pub fn rule_on_population_quantile(&self) -> Option<&str> {
+        self.compiled
+            .iter()
+            .find(|r| crate::refs::reads_population_quantile(&r.when))
+            .map(|r| r.id.as_str())
+    }
+
     /// The flags the pack can raise (`then flag on <name>`), sorted, each once. A host checks
     /// them against the flags it reads, so a misspelt flag fails at load instead of doing
     /// nothing.
@@ -554,11 +640,11 @@ fn event_reach(e: &EventExpr<Resolved>, cost: Cost) -> u64 {
         // An edge is judged against the tick before it.
         EventExpr::Becomes(s) => tick(1) + state_reach(s, cost),
         EventExpr::BecomesSelected { selector, .. } => match *selector {},
-        EventExpr::Occurs { event, state } | EventExpr::During { event, state } => {
+        EventExpr::Occurs { event, state, .. } | EventExpr::During { event, state } => {
             event_reach(event, cost).max(state_reach(state, cost))
         }
         // The event must stay away from the onset of the run on, so it is read as of that onset.
-        EventExpr::Absent { event, state } => {
+        EventExpr::Absent { event, state, .. } => {
             filter_reach(state, cost) + cond_reach(&state.cond, cost).max(event_reach(event, cost))
         }
         // The onset of the overlap, and the tick before it that shows it is one.
@@ -654,7 +740,7 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> Stri
     match e {
         EventExpr::Becomes(s) => format!("becomes {}", render_state(s, voc)),
         EventExpr::BecomesSelected { selector, .. } => match *selector {},
-        EventExpr::Occurs { event, state } => {
+        EventExpr::Occurs { event, state, .. } => {
             format!(
                 "{} occurs while {}",
                 explain_event(event, ctx, voc),
@@ -678,7 +764,7 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> Stri
                 render_state(state, voc)
             )
         }
-        EventExpr::Absent { event, state } => {
+        EventExpr::Absent { event, state, .. } => {
             format!(
                 "no {} during {}",
                 explain_event(event, ctx, voc),
@@ -1002,6 +1088,9 @@ struct Timeline<'a> {
     states: RefCell<Memo<bool>>,
     /// The three-valued reading of the filtered states ([`Timeline::state_known`]).
     known: RefCell<Memo<Option<bool>>>,
+    /// The memory of the last tick while [`CompiledPack::fired_in_run`] builds it, before the
+    /// snapshot holds it.
+    current: Vec<bool>,
 }
 
 /// (node address, tick) -> value. The fixed-key hasher skips seeding a random state per
@@ -1032,6 +1121,7 @@ impl<'a> Timeline<'a> {
             events: RefCell::default(),
             states: RefCell::default(),
             known: RefCell::default(),
+            current: Vec::new(),
         }
     }
 
@@ -1047,14 +1137,14 @@ impl<'a> Timeline<'a> {
         match e {
             EventExpr::Becomes(state) => eval_becomes(state, self, t),
             EventExpr::BecomesSelected { selector, .. } => match *selector {},
-            EventExpr::Occurs { event, state } => eval_occurs(event, state, self, t),
+            EventExpr::Occurs { event, state, run } => eval_occurs(event, state, *run, self, t),
             EventExpr::OccursState {
                 first,
                 second,
                 bound,
             } => eval_occurs_state(first, second, *bound, self, t),
             EventExpr::During { event, state } => eval_during(event, state, self, t),
-            EventExpr::Absent { event, state } => eval_absent(event, state, self, t),
+            EventExpr::Absent { event, state, run } => eval_absent(event, state, *run, self, t),
             EventExpr::Precedes { first, then, bound } => {
                 eval_precedes(first, then, *bound, self, t)
             }
@@ -1066,6 +1156,25 @@ impl<'a> Timeline<'a> {
             EventExpr::Or(items) => items.iter().any(|e| self.event_at(e, t)),
             EventExpr::And(items) => eval_and(items, self, t),
         }
+    }
+
+    /// What tick `t` remembers of node `run` ([`Snapshot::fired_in_run`]), if the host records it.
+    fn remembered(&self, run: usize, t: usize) -> Option<bool> {
+        let own = self.w[t].fired_in_run.get(run);
+        own.or_else(|| self.current.get(run).filter(|_| t + 1 == self.w.len()))
+            .copied()
+    }
+
+    /// The memory of `node` at tick `t`: its event has fired in the state's run in progress, at `t`
+    /// or, as the tick before remembers, earlier in the same run. The run is the one the operator
+    /// inspects: the filtered state for `occurs`, the raw level for `no .. during`.
+    fn fired_in_run(&self, node: &EventExpr<Resolved>, t: usize) -> bool {
+        let (event, run, on) = match node {
+            EventExpr::Occurs { event, state, run } => (event, *run, self.state_at(state, t)),
+            EventExpr::Absent { event, state, run } => (event, *run, self.cond_at(&state.cond, t)),
+            _ => return false,
+        };
+        on && (self.event_at(event, t) || (t > 0 && self.remembered(run, t - 1) == Some(true)))
     }
 
     /// Does the level condition `c` hold as-of tick `t` (see [`PrefixCtx`])?
@@ -1253,11 +1362,16 @@ fn eval_becomes(state: &StateExpr<Resolved>, tl: &Timeline, now: usize) -> bool 
 fn eval_occurs(
     event: &EventExpr<Resolved>,
     state: &StateExpr<Resolved>,
+    run: usize,
     tl: &Timeline,
     now: usize,
 ) -> bool {
     if !tl.state_at(state, now) || !tl.event_at(event, now) {
         return false;
+    }
+    // The tick before remembers whether the event fired in the run, even out of the window.
+    if let Some(fired) = now.checked_sub(1).and_then(|t| tl.remembered(run, t)) {
+        return !fired;
     }
     // Walk back over the maximal run of `state` ending at `now`; if `event` already fired earlier
     // in that run, `now` is not the first occurrence.
@@ -1295,12 +1409,16 @@ fn eval_during(
 fn eval_absent(
     event: &EventExpr<Resolved>,
     state: &StateExpr<Resolved>,
+    run: usize,
     tl: &Timeline,
     now: usize,
 ) -> bool {
     // The (possibly duration-filtered) state gates whether we may fire at all.
     if !tl.state_at(state, now) {
         return false;
+    }
+    if let Some(fired) = tl.remembered(run, now) {
+        return !fired;
     }
     // Inspect the event over the whole raw run of the state's level, from its onset to now.
     let start = tl.cond_run_start(&state.cond, now);
@@ -1690,6 +1808,7 @@ mod tests {
             seconds: 0,
             markers: vec![a, 0.0, 0.0],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         };
         // Only two qualifying ticks: window not satisfied.
         ctx.window = vec![snap(0.1), snap(0.5), snap(0.5)];
@@ -1712,6 +1831,7 @@ mod tests {
             seconds: 0,
             markers: vec![a, 0.0, 0.0],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         };
         // Nothing qualifying in the window.
         ctx.window = vec![snap(0.1), snap(0.2), snap(0.1)];
@@ -1774,6 +1894,7 @@ mod tests {
             seconds: sec,
             markers: vec![a, b, c],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
     fn win(window: Vec<Snapshot>) -> Toy {
@@ -1991,6 +2112,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// With the memory of each run recorded tick by tick, a window that covers the pack's reach
+    /// answers as the whole history does, nested operators included, however long a run lasts.
+    #[test]
+    fn a_run_longer_than_the_window_is_remembered() {
+        for when in [
+            "no becomes b high during a high",
+            "becomes b high occurs while a high",
+            "no (becomes b high occurs while c high) during a high",
+            "{ becomes b high occurs while a high or no becomes c high during a high }",
+        ] {
+            let p = pack(&format!(
+                "rule r:\n when {when}\n then flag on x\n because \"x\"\n"
+            ));
+            let keep = p.max_ticks(None) as usize;
+            let on = |ranges: &[std::ops::Range<i64>], s: i64| {
+                f64::from(u8::from(ranges.iter().any(|r| r.contains(&s))))
+            };
+            let (mut full, mut window) = (Vec::new(), Vec::new());
+            let (mut truth, mut seen) = (Vec::new(), Vec::new());
+            for s in 0..60 {
+                let snap = snap_s(
+                    s,
+                    on(&[3..30, 35..60], s),
+                    on(&[6..7, 12..13, 41..42, 50..51], s),
+                    on(&[10..25, 40..55], s),
+                );
+                full.push(snap.clone());
+                window.push(snap);
+                let ctx = |window: &[Snapshot]| Toy {
+                    window: window.to_vec(),
+                    complete: window.len() == full.len(),
+                    ..Default::default()
+                };
+                let memory = p.fired_in_run(&ctx(&window));
+                window.last_mut().unwrap().fired_in_run = memory;
+                window.drain(..window.len().saturating_sub(keep));
+                if !p.evaluate(&ctx(&window)).fired.is_empty() {
+                    seen.push(s);
+                }
+                if !p.evaluate(&ctx(&full)).fired.is_empty() {
+                    truth.push(s);
+                }
+            }
+            assert!(!truth.is_empty() && truth.len() < 50, "{when}: {truth:?}");
+            assert_eq!(seen, truth, "{when}, {keep} ticks kept");
+        }
+        // Nothing to remember, nothing stored.
+        let plain = pack("rule r:\n when becomes a high\n then flag on x\n because \"x\"\n");
+        assert!(plain.fired_in_run(&win(vec![at(0, 0.9)])).is_empty());
     }
 
     /// A zero-length span covers no tick whatever its unit: the universal reading is true over
@@ -2513,6 +2685,7 @@ mod tests {
             seconds: 0,
             markers: vec![a, b, c],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
 
@@ -2769,6 +2942,7 @@ mod tests {
             seconds,
             markers: vec![a, 0.0, 0.0],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
 

@@ -73,6 +73,7 @@ impl<'a> Run<'a> {
             seconds: self.window.len() as i64 + 1,
             markers,
             drift_rising: false,
+            fired_in_run: Vec::new(),
         });
         let ctx = Ctx {
             window: self.window.clone(),

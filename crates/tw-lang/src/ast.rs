@@ -394,7 +394,7 @@ impl AxisLength {
     /// a count of units on a time axis, is an error: neither has a meaning on the other.
     pub fn in_axis_units(self, tb: Timebase) -> Result<f64, String> {
         match (self, tb.units_per_second()) {
-            (AxisLength::Seconds(s), Some(ups)) => Ok(s * f64::from(ups)),
+            (AxisLength::Seconds(s), Some(ups)) => Ok(without_noise(s * f64::from(ups))),
             (AxisLength::Units(u), None) => Ok(u),
             (AxisLength::Seconds(s), None) => Err(format!(
                 "{s} seconds on a `timebase units` axis: write the length in units"
@@ -403,6 +403,17 @@ impl AxisLength {
                 "{u} units on a time axis: `units` needs `timebase units` in the pack"
             )),
         }
+    }
+}
+
+/// A whole number of units that a decimal length missed by a rounding error or two (16.1 seconds is
+/// 16100.000000000002 ms): the pack's own durations are whole, and the two are compared.
+fn without_noise(units: f64) -> f64 {
+    let whole = units.round();
+    if (units - whole).abs() <= 4.0 * f64::EPSILON * whole.abs() {
+        whole
+    } else {
+        units
     }
 }
 
@@ -439,6 +450,12 @@ pub enum EventExpr<N: Names> {
     Occurs {
         event: Box<EventExpr<N>>,
         state: StateExpr<N>,
+        /// Which entry of [`Snapshot::fired_in_run`] remembers this node. Numbered by
+        /// [`compile`]; 0 before.
+        ///
+        /// [`Snapshot::fired_in_run`]: crate::eval::Snapshot::fired_in_run
+        /// [`compile`]: crate::eval::compile
+        run: usize,
     },
     /// `<state> occurs while <state>` (`Occurs(s, s)`): the FIRST partial superposition of the two
     /// state runs (whichever starts second, during the other). Optional bound on the overlap length.
@@ -462,6 +479,8 @@ pub enum EventExpr<N: Names> {
     Absent {
         event: Box<EventExpr<N>>,
         state: StateExpr<N>,
+        /// As for [`EventExpr::Occurs`].
+        run: usize,
     },
     /// `<event> precedes <event>` (`Precedes`): `first` immediately precedes `then` (no occurrence
     /// of either between them). Optional bound on the gap (`within t` = gap <= t; `by t` = >= t).

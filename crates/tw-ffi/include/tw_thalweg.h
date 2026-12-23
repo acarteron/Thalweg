@@ -314,7 +314,7 @@ int32_t tw_config_add_marker(TwConfig *cfg, const char *name);
  * Declares a SMOOTHED marker: the core keeps an exponential moving average with `alpha` and the
  * rules see the SMOOTHED value. `weight` is its share of the base score - pass 0.0 for a marker
  * that exists only for the rules to reason about. Returns its index, or -1, which includes `alpha`
- * outside (0, 1], a `weight` that is NaN or infinite, and a config built by tw_config_from_domain.
+ * outside (0, 1], a `weight` that is negative, NaN or infinite, and a config built by tw_config_from_domain.
  *
  * Smoothing is what turns a jittery per-event signal into a STATE that an interval operator
  * (`during`, `overlapping`) can reason about. Impulses stay raw; levels and rates get smoothed.
@@ -485,7 +485,8 @@ int32_t tw_engine_directive_item(const TwEngine *handle, const char *subject, in
  * The maintained (post-smoothing) value of marker `index`: what the detector thinks it is now.
  * Returns 0.0 for an unknown subject or an index outside the declared markers, which a real
  * value of 0 cannot be told from: check the subject exists (tw_engine_ingest returned true for
- * it) and the index against tw_config_slot_count before reading, if the difference matters.
+ * it) and that tw_config_slot_name knows the index (computed markers included, which
+ * tw_config_slot_count leaves out) before reading, if the difference matters.
  */
 double tw_engine_marker(const TwEngine *handle, const char *subject, int32_t index);
 

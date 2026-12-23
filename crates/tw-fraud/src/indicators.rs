@@ -121,7 +121,7 @@ pub fn compute(window: &VecDeque<TxRecord>, cur: &TxRecord) -> IndicatorVector {
         + 1.0;
     v.set(Indicator::Velocity, clamp01(recent / 8.0));
 
-    // Geo velocity: most recent prior transaction in a different country, close in time.
+    // Geo velocity: the previous transaction, when it was in another country, close in time.
     let geo = match window.back() {
         Some(prev) if prev.country != cur.country => {
             let dt = (cur.ts - prev.ts).max(0) as f64;

@@ -463,8 +463,10 @@ enum Smoothing {
 /// Singular and plural, as in the rules (`for at least 1 second`, `within 20 seconds`, `3 units`).
 fn axis_length(n: f64, word: &str) -> Option<AxisLength> {
     let seconds = |per: f64| Some(AxisLength::Seconds(n * per));
+    // Divided, not multiplied by 0.001, which is not exact and adds its own error.
+    let milliseconds = Some(AxisLength::Seconds(n / 1000.0));
     match word {
-        "millisecond" | "milliseconds" => seconds(0.001),
+        "millisecond" | "milliseconds" => milliseconds,
         "second" | "seconds" => seconds(1.0),
         "minute" | "minutes" => seconds(60.0),
         "hour" | "hours" => seconds(3600.0),
@@ -2521,6 +2523,7 @@ rule pressed:
             seconds: sec,
             markers,
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
 

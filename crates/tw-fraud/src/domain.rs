@@ -11,7 +11,7 @@ use crate::indicators::{self, Indicator};
 use crate::{messages, rules};
 use std::collections::VecDeque;
 use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
-use tw_lang::{CompiledPack, EvalCtx, Snapshot};
+use tw_lang::{CompiledPack, EvalCtx, Snapshot, Timebase};
 
 const WINDOW_CAP: usize = 50;
 
@@ -173,11 +173,13 @@ impl Fraud {
     /// Compiles DSL source against the fraud indicator registry and builds a DSL-driven domain.
     /// This is the runtime rule-loading entry point: hand it rule text read at runtime. A pack that
     /// counts more transactions back than the 50 kept is refused
-    /// ([`tw_lang::CompileDslError::Window`]); [`Self::from_dsl`] leaves that check to the caller.
+    /// ([`tw_lang::CompileDslError::Window`]), and so are another `timebase` than seconds and a rule
+    /// on a population quantile, which this domain has no table for. [`Self::from_dsl`] leaves
+    /// these checks ([`CompiledPack::check_domain`]) to the caller.
     pub fn from_dsl_str(cfg: FraudConfig, src: &str) -> Result<Self, tw_lang::CompileDslError> {
         let pack = tw_lang::compile_str(src, &rules::FraudRegistry)?;
         // Transactions have no cadence, so only what the pack counts in transactions is checked.
-        tw_lang::CompileDslError::check_window(pack.max_ticks(None), WINDOW_CAP)?;
+        pack.check_domain(Timebase::Seconds, WINDOW_CAP, None)?;
         Ok(Self::from_dsl(cfg, pack))
     }
 
@@ -214,7 +216,18 @@ impl Fraud {
             seconds: ts,
             markers: markers.to_vec(),
             drift_rising,
+            fired_in_run: Vec::new(),
         });
+        let fired = pack.fired_in_run(&DslCtx {
+            markers,
+            drift_rising,
+            window: st.dsl_window.make_contiguous(),
+            seconds: ts,
+            complete: !st.dsl_window_trimmed,
+        });
+        if let Some(now) = st.dsl_window.back_mut() {
+            now.fired_in_run = fired;
+        }
         while st.dsl_window.len() > WINDOW_CAP {
             st.dsl_window.pop_front();
             st.dsl_window_trimmed = true;
@@ -599,5 +612,32 @@ mod tests {
                 retained: 50
             }
         ));
+    }
+
+    /// The snapshots are stamped in seconds and no population table is calibrated: a pack written
+    /// for another axis would mean something else in silence, and a quantile would never fire.
+    #[test]
+    fn a_pack_this_domain_cannot_honour_is_refused() {
+        let load = |head: &str, when: &str| {
+            let src = format!("{head}rule r:\n when {when}\n then add 1 points\n because \"x\"\n");
+            Fraud::from_dsl_str(FraudConfig::default(), &src).map(|_| ())
+        };
+        assert!(
+            load(
+                "timebase seconds\n",
+                "velocity high over the last 2 seconds"
+            )
+            .is_ok()
+        );
+        for (axis, span) in [("milliseconds", "2 seconds"), ("units", "2 units")] {
+            let err = load(
+                &format!("timebase {axis}\n"),
+                &format!("velocity high over the last {span}"),
+            )
+            .expect_err(axis);
+            assert!(err.to_string().contains("timebase"), "{err}");
+        }
+        let err = load("", "velocity above population quantile 0.9").expect_err("quantile");
+        assert!(err.to_string().contains("'r'"), "{err}");
     }
 }

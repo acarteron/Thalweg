@@ -36,8 +36,14 @@ impl PlayerEvent {
     /// session is not split at UTC midnight (Paris summer, cutoff at local midnight: `+7200`; the
     /// same with a 06:00 cutoff: `7200 - 21600`). `div_euclid` keeps pre-epoch days correct.
     pub fn gaming_day(&self, offset_secs: i64) -> i64 {
-        (self.ts + offset_secs).div_euclid(SECONDS_PER_DAY)
+        gaming_day_of(self.ts, offset_secs)
     }
+}
+
+/// [`PlayerEvent::gaming_day`] of a bare timestamp, a watermark included. Saturating: `i64::MAX` is
+/// a natural "close everything" watermark.
+pub(crate) fn gaming_day_of(ts: i64, offset_secs: i64) -> i64 {
+    ts.saturating_add(offset_secs).div_euclid(SECONDS_PER_DAY)
 }
 
 impl Event for PlayerEvent {

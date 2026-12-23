@@ -20,6 +20,8 @@ mod coff;
 mod elf;
 mod macho;
 mod octets;
+#[cfg(test)]
+mod tests;
 mod wasm;
 
 use std::collections::{HashMap, HashSet};

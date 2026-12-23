@@ -5,14 +5,14 @@
 //! engine, level banding) but owns the meaning and the flow.
 
 use crate::assessment::{Assessment, Contribution};
-use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY};
+use crate::event::{EventKind, PlayerEvent, SECONDS_PER_DAY, gaming_day_of};
 use crate::features::DailyFeatures;
 use crate::indicators::{self, Indicator, IndicatorVector};
 use crate::{messages, rules};
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use tw_core::{Domain, Ema, PageHinkley, Part, RulePack, RuleTrigger, fuse, fuse_parts};
-use tw_lang::{CompiledPack, EvalCtx, Snapshot};
+use tw_lang::{CompiledPack, EvalCtx, Snapshot, Timebase};
 
 /// Calendar days of per-day features kept. The history holds ONE entry per calendar day (days
 /// without any event are padded in as zero-activity days, see `Domain::ingest`), so every window
@@ -350,12 +350,14 @@ impl Gambling {
     /// Compiles DSL source against the gambling indicator registry and builds a DSL-driven domain.
     /// This is the runtime rule-loading entry point: hand it rule text read at runtime. A pack that
     /// reaches further back than the 32 days of snapshots kept is refused
-    /// ([`tw_lang::CompileDslError::Window`]); [`Self::from_dsl`] leaves that check to the caller.
+    /// ([`tw_lang::CompileDslError::Window`]), and so are another `timebase` than seconds and a rule
+    /// on a population quantile, which this domain has no table for. [`Self::from_dsl`] leaves
+    /// these checks ([`CompiledPack::check_domain`]) to the caller.
     pub fn from_dsl_str(cfg: GamblingConfig, src: &str) -> Result<Self, tw_lang::CompileDslError> {
         let pack = tw_lang::compile_str(src, &rules::GamblingRegistry)?;
         // One snapshot per calendar day, so a duration counts in days here.
-        let needed = pack.max_ticks(NonZeroU32::new(SECONDS_PER_DAY as u32));
-        tw_lang::CompileDslError::check_window(needed, DSL_WINDOW_CAP)?;
+        let day = NonZeroU32::new(SECONDS_PER_DAY as u32);
+        pack.check_domain(Timebase::Seconds, DSL_WINDOW_CAP, day)?;
         Ok(Self::from_dsl(cfg, pack))
     }
 
@@ -494,7 +496,18 @@ impl Gambling {
                     seconds,
                     markers: markers.to_vec(),
                     drift_rising,
+                    fired_in_run: Vec::new(),
                 });
+                let fired = pack.fired_in_run(&DslCtx {
+                    markers,
+                    drift_rising,
+                    window: st.dsl_window.make_contiguous(),
+                    seconds,
+                    complete: !st.dsl_window_trimmed,
+                });
+                if let Some(today) = st.dsl_window.back_mut() {
+                    today.fired_in_run = fired;
+                }
                 while st.dsl_window.len() > DSL_WINDOW_CAP {
                     st.dsl_window.pop_front();
                     st.dsl_window_trimmed = true;
@@ -535,7 +548,7 @@ impl Gambling {
         let day = st.cur_day.take().unwrap();
         st.closed_through = Some(day);
         let mut feat = std::mem::take(&mut st.acc);
-        let set_products = feat.day_products.len() as u8;
+        let set_products = u8::try_from(feat.day_products.len()).unwrap_or(u8::MAX);
         feat.products = feat.products.max(set_products);
         feat.day_products.clear();
         feat.withdrawals_known = st.withdrawals_known || self.withdrawals_recorded;
@@ -725,7 +738,7 @@ impl Domain for Gambling {
     /// every window advanced, when the next event arrives (see [`Self::ingest`]), so the outcome
     /// is the same; only the moment the decay becomes visible differs.
     fn advance_to(&self, st: &mut GamblingState, ts: i64) -> Option<Assessment> {
-        let watermark_day = (ts + self.day_offset_secs).div_euclid(SECONDS_PER_DAY);
+        let watermark_day = gaming_day_of(ts, self.day_offset_secs);
         match st.cur_day {
             Some(d) if watermark_day > d => Some(self.close_and_assess(st)),
             _ => None,
@@ -1541,5 +1554,70 @@ mod tests {
         // 24 hours are one day; 32 of them reach one day too far back.
         assert!(load("768 hours").is_err());
         assert!(load("744 hours").is_ok());
+    }
+
+    /// The snapshots are stamped in seconds and no population table is calibrated: a pack written
+    /// for another axis would mean something else in silence, and a quantile would never fire.
+    #[test]
+    fn a_pack_this_domain_cannot_honour_is_refused() {
+        let load = |head: &str, when: &str| {
+            let src = format!("{head}rule r:\n when {when}\n then add 1 points\n because \"x\"\n");
+            Gambling::from_dsl_str(GamblingConfig::default(), &src).map(|_| ())
+        };
+        assert!(
+            load(
+                "timebase seconds\n",
+                "frequency high over the last 2 seconds"
+            )
+            .is_ok()
+        );
+        for (axis, span) in [("milliseconds", "2 seconds"), ("units", "2 units")] {
+            let err = load(
+                &format!("timebase {axis}\n"),
+                &format!("frequency high over the last {span}"),
+            )
+            .expect_err(axis);
+            assert!(err.to_string().contains("timebase"), "{err}");
+        }
+        let err = load("", "frequency above population quantile 0.9").expect_err("quantile");
+        assert!(err.to_string().contains("'r'"), "{err}");
+    }
+
+    /// The day's count of distinct products saturates: 256 of them used to count as none.
+    #[test]
+    fn a_day_of_256_products_does_not_count_as_none() {
+        let dom = Gambling::new();
+        let mut st = dom.new_state();
+        for i in 0..256 {
+            let stake = eur(1.0);
+            let mut ev = bet(i, EventKind::BetPlaced { stake });
+            ev.product = Some(format!("game-{i}"));
+            dom.ingest(&mut st, &ev);
+        }
+        dom.flush(&mut st).unwrap();
+        assert_eq!(st.history.back().unwrap().products, u8::MAX);
+    }
+
+    /// `i64::MAX` is a natural "close everything" watermark, and an event may carry any stamp: the
+    /// gaming-day offset must not overflow on either.
+    #[test]
+    fn an_extreme_timestamp_does_not_overflow_the_gaming_day() {
+        for offset in [7200, -7200] {
+            let dom = Gambling::from_config(GamblingConfig {
+                day_offset_secs: offset,
+                ..GamblingConfig::default()
+            });
+            let mut st = dom.new_state();
+            let stake = eur(1.0);
+            dom.ingest(&mut st, &bet(129_600, EventKind::BetPlaced { stake })); // noon
+            assert_eq!(dom.advance_to(&mut st, i64::MAX).map(|a| a.day), Some(1));
+            for ts in [i64::MIN, i64::MAX] {
+                let ev = bet(ts, EventKind::BetPlaced { stake });
+                assert_eq!(
+                    ev.gaming_day(offset),
+                    ev.ts.saturating_add(offset).div_euclid(86_400)
+                );
+            }
+        }
     }
 }

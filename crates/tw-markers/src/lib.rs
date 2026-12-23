@@ -611,6 +611,12 @@ impl MarkerDomain {
                 config.window_cap
             ));
         }
+        if let Some(rule) = pack.rule_on_population_quantile() {
+            return Err(format!(
+                "la regle '{rule}' teste un quantile de population, et ce domaine n'a pas de table \
+                 calibree : elle ne se declencherait jamais"
+            ));
+        }
         let bands = config
             .domain
             .as_ref()
@@ -732,7 +738,18 @@ impl Domain for MarkerDomain {
             seconds: ev.ts,
             markers: st.values.clone(),
             drift_rising: drift,
+            fired_in_run: Vec::new(),
         });
+        // What this tick remembers of the runs in progress, before the previous one can go.
+        let fired_in_run = self.pack.fired_in_run(&Ctx {
+            values: &st.values,
+            drift_rising: drift,
+            window: &st.window,
+            complete: st.window.len() as i64 == st.tick,
+        });
+        if let Some(now) = st.window.last_mut() {
+            now.fired_in_run = fired_in_run;
+        }
         let mut excess = st.window.len().saturating_sub(self.config.window_cap);
         if let Some(span) = self.span {
             // The window covers the span as seen from this tick AND from the previous one, plus one
@@ -826,9 +843,9 @@ impl Domain for MarkerDomain {
         Some(st.last.clone())
     }
 
-    fn flush(&self, st: &mut State) -> Option<Verdict> {
-        // No trailing bucket to close: every tick already produced its verdict.
-        Some(st.last.clone())
+    fn flush(&self, _st: &mut State) -> Option<Verdict> {
+        // No trailing bucket to close: every tick already gave its verdict ([`State::last`]).
+        None
     }
 }
 
@@ -1084,6 +1101,114 @@ rule warm:
             fires("window 20 seconds", &nested).unwrap(),
             (23..60).collect::<Vec<_>>()
         );
+    }
+
+    /// Every tick already gave its verdict, so the end of the stream has nothing to add: a repeated
+    /// verdict would count twice in a backtest. The last one stays readable in the state.
+    #[test]
+    fn the_end_of_the_stream_repeats_no_verdict() {
+        let mut engine = Engine::new(MarkerDomain::new(config(), RULES).unwrap());
+        let raw = vec![0.0; config().pushed_count()];
+        let subject = String::from("s");
+        engine
+            .ingest(Sample {
+                subject,
+                ts: 7,
+                raw,
+            })
+            .unwrap();
+        assert!(engine.flush("s").is_none());
+        assert!(engine.flush_all().is_empty());
+        assert_eq!(engine.state("s").unwrap().last_ts(), Some(7));
+    }
+
+    /// This domain has no calibrated table, so a rule on a population quantile could never fire:
+    /// refused at load, naming the rule.
+    #[test]
+    fn a_rule_on_a_population_quantile_is_refused() {
+        for when in [
+            "a above population quantile 0.9",
+            "becomes not (a above population quantile 0.9)",
+        ] {
+            let err = fires(
+                "",
+                &format!("rule q:\n when {when}\n then add 1 points\n because \"x\"\n"),
+            )
+            .expect_err(when);
+            assert!(err.contains("'q'") && err.contains("quantile"), "{err}");
+        }
+    }
+
+    /// The same length written in the `.domain` and in the pack is the same length, whatever the
+    /// unit: 4007 ms used to come out as 4006.9999999999995 on the domain's side.
+    #[test]
+    fn a_length_reads_the_same_in_the_domain_and_in_the_pack() {
+        let load = |window: &str, span: &str| {
+            fires(
+                &format!("window {window}"),
+                &format!(
+                    "timebase milliseconds\nrule r:\n when a high over the last {span}\n \
+                     then add 1 points\n because \"x\"\n"
+                ),
+            )
+        };
+        for n in 1..=5000 {
+            let ms = format!("{n} milliseconds");
+            assert!(load(&ms, &ms).is_ok(), "{ms}");
+        }
+        for tenths in 1..=1000 {
+            let (window, span) = (
+                format!("{}.{} seconds", tenths / 10, tenths % 10),
+                format!("{} milliseconds", tenths * 100),
+            );
+            assert!(load(&window, &span).is_ok(), "{window}");
+        }
+        // Rounding is for the noise only: a window really shorter is still refused.
+        assert!(load("4006.9 milliseconds", "4007 milliseconds").is_err());
+    }
+
+    /// An event fired during a state is not forgotten when it leaves the window while the state
+    /// goes on: `no .. during` stays broken, and `occurs` does not fire a second time.
+    #[test]
+    fn an_event_older_than_the_window_still_counts_for_the_run_it_fired_in() {
+        // `a` on from 2 to 39 and from 45 on; `b` spikes at 5, 30 and 50.
+        let run = |window: &str, when: &str, then: &str| -> Vec<i64> {
+            let spec =
+                tw_lang::parse_domain(&format!("marker a\nmarker b\nwindow {window}\n")).unwrap();
+            let rule = format!("rule r:\n when {when}\n then {then}\n because \"x\"\n");
+            let domain = MarkerDomain::new(Config::from_domain(spec), &rule).unwrap();
+            let mut engine = Engine::new(domain);
+            (0..60)
+                .filter(|&ts| {
+                    let a = (2..40).contains(&ts) || ts >= 45;
+                    let b = [5, 30, 50].contains(&ts);
+                    let raw = vec![f64::from(u8::from(a)), f64::from(u8::from(b))];
+                    let subject = "s".into();
+                    engine.ingest(Sample { subject, ts, raw }).unwrap().fired > 0
+                })
+                .collect()
+        };
+        for window in ["6 seconds", "7", "1 hour"] {
+            assert_eq!(
+                run(window, "no becomes b high during a high", "add 1 points"),
+                [2, 3, 4, 45, 46, 47, 48, 49],
+                "window {window}"
+            );
+            assert_eq!(
+                run(window, "becomes b high occurs while a high", "add 1 points"),
+                [5, 50],
+                "window {window}"
+            );
+            assert_eq!(
+                run(
+                    window,
+                    "becomes b high occurs while a high",
+                    "add 1 points for 3 seconds"
+                ),
+                [5, 6, 7, 50, 51, 52],
+                "window {window}"
+            );
+        }
     }
 
     /// A window counted in ticks must hold the ticks the pack counts.
