@@ -52,7 +52,7 @@ engine in replay mode, so demo, quantified proof and production run the same log
 | [docs/improvements.md](docs/improvements.md) | Improvement backlog: defects found by *using* the core from a host, each with evidence, cause and the cost of fixing it. |
 | [docs/analysis.md](docs/analysis.md) | Analysis and positioning: principles, current and possible uses, advantages and limits, comparison with gambling, fraud, game AI and CEP tools, and the phased plan. |
 | [docs/entities.md](docs/entities.md) | Design note (implemented): static entities and categorical values in a subject, the `.domain` declaration and its grammar, the template Thalweg ships, and what the game hosts' integrations taught. |
-| [docs/computed-markers.md](docs/computed-markers.md) | Design note (proposed): arithmetic and windowed sums declared in the `.domain`, so counts leave host code without entering the rules. |
+| [docs/computed-markers.md](docs/computed-markers.md) | Design note (implemented): arithmetic and windowed sums declared in the `.domain`, so counts leave host code without entering the rules. |
 | [docs/bench-results.md](docs/bench-results.md) | Evaluator benchmarks: the baseline, each optimisation step and its measured effect. |
 | [docs/unreal-plugin.md](docs/unreal-plugin.md) | Design note (proposed): an Unreal plugin, in its own project, that generates the `.domain` from the artists' Blueprints and validates the pack in the editor. |
 
@@ -97,6 +97,9 @@ thalweg/
     tw-markers/      the marker-driven domain: a host DECLARES markers/smoothing/drift, no Rust
     tw-ffi/          C ABI surface over tw-markers, for native hosts (game engines, C++ services)
       lib.rs         the C ABI (marshalling only), include/tw_thalweg.h is the contract
+  tools/
+    ffi-release.sh   builds the isolated static archives of tw-ffi
+    isoler/          makes the Rust std inside such an archive private
   examples/rules/    default (uncalibrated) DSL packs: gambling.rules, fraud.rules
   examples/domains/  .domain + .rules pairs: the annotated template, and the watch conversion
   web/               dashboard stub (build/run notes + example validation JSON, no live scope yet)
@@ -170,7 +173,8 @@ private and expose only the `tw_*` ABI. It produces Linux, macOS, Windows and WA
 tools/ffi-release.sh
 ```
 
-Set `TARGETS` to build a subset, or `OUT` to choose another output directory. A C smoke test links
+Set `TARGETS` to build a subset, or `OUT` to choose another output directory (a new or empty one, or
+a previous release, which is replaced once the build succeeds). A C smoke test links
 and runs the Linux archive like this:
 
 ```

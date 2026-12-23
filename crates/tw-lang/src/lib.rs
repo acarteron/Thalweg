@@ -88,6 +88,21 @@ pub enum CompileDslError {
     Resolve(CompileError),
     /// The `.domain` text of [`compile_with_domain`] did not parse or validate.
     Domain(DomainError),
+    /// The pack reaches back over more ticks than the domain it is loaded in retains
+    /// ([`CompiledPack::max_ticks`]): one of its rules could never fire.
+    Window {
+        needed: u64,
+        retained: usize,
+    },
+    /// The pack is written for another axis than the one the domain stamps its ticks on.
+    Timebase {
+        pack: ast::Timebase,
+        domain: ast::Timebase,
+    },
+    /// `rule` tests a population quantile and the domain has no calibrated table.
+    PopulationQuantile {
+        rule: String,
+    },
 }
 
 impl core::fmt::Display for CompileDslError {
@@ -96,8 +111,50 @@ impl core::fmt::Display for CompileDslError {
             CompileDslError::Parse(e) => write!(f, "{e}"),
             CompileDslError::Resolve(e) => write!(f, "{e}"),
             CompileDslError::Domain(e) => write!(f, "{e}"),
+            CompileDslError::Window { needed, retained } => write!(
+                f,
+                "the pack needs {needed} ticks of history (its windows and durations add up when \
+                 nested) and the domain keeps {retained}: one of its rules could never fire"
+            ),
+            CompileDslError::Timebase { pack, domain } => write!(
+                f,
+                "the pack's `timebase` is {pack:?} and the domain stamps its ticks in {domain:?}"
+            ),
+            CompileDslError::PopulationQuantile { rule } => write!(
+                f,
+                "rule '{rule}' tests a population quantile and the domain has no calibrated table: \
+                 it could never fire"
+            ),
         }
     }
 }
 
 impl std::error::Error for CompileDslError {}
+
+impl CompiledPack {
+    /// Refuses a pack that a domain with a fixed axis and a fixed window cannot honour: written for
+    /// another `timebase` (its durations would silently mean something else), counting more ticks
+    /// than the `retained` ones ([`CompiledPack::max_ticks`], which `units_per_tick` is for), or
+    /// testing a population quantile, which needs a calibrated table the domain does not have.
+    pub fn check_domain(
+        &self,
+        timebase: ast::Timebase,
+        retained: usize,
+        units_per_tick: Option<core::num::NonZeroU32>,
+    ) -> Result<(), CompileDslError> {
+        if self.timebase != timebase {
+            return Err(CompileDslError::Timebase {
+                pack: self.timebase,
+                domain: timebase,
+            });
+        }
+        let needed = self.max_ticks(units_per_tick);
+        if needed > retained as u64 {
+            return Err(CompileDslError::Window { needed, retained });
+        }
+        match self.rule_on_population_quantile() {
+            Some(rule) => Err(CompileDslError::PopulationQuantile { rule: rule.into() }),
+            None => Ok(()),
+        }
+    }
+}

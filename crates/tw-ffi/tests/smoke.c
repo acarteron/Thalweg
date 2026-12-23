@@ -301,6 +301,7 @@ int main(void)
 	check(tw_config_add_smoothed_marker(bad_cfg, "p", 1.5, 1.0) == -1, "alpha > 1: refuse");
 	check(tw_config_add_smoothed_marker(bad_cfg, "p", 0.0, 1.0) == -1, "alpha 0: refuse");
 	check(tw_config_add_smoothed_marker(bad_cfg, "p", 0.3, NAN) == -1, "poids NaN: refuse");
+	check(tw_config_add_smoothed_marker(bad_cfg, "p", 0.3, -1.0) == -1, "poids negatif: refuse");
 	check(tw_config_add_smoothed_marker(bad_cfg, "p", 0.3, 1.0) == 0, "les refus n'ont pas pris d'indice");
 	check(!tw_config_track_drift(bad_cfg, 0, 0.01, 0.0, true), "lambda 0: refuse");
 	check(!tw_config_track_drift(bad_cfg, 0, -0.01, 0.15, true), "delta negatif: refuse");

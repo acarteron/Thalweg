@@ -966,6 +966,7 @@ impl Parser {
                         Operand::Ev(EventExpr::Occurs {
                             event: Box::new(event),
                             state,
+                            run: 0,
                         })
                     }
                     Operand::St(first) => Operand::Ev(EventExpr::OccursState {
@@ -1001,6 +1002,7 @@ impl Parser {
             return Ok(Operand::Ev(EventExpr::Absent {
                 event: Box::new(event),
                 state,
+                run: 0,
             }));
         }
         if self.peek() == Some(&Tok::LParen) {
@@ -1913,7 +1915,7 @@ mod tests {
         )
         .unwrap();
         match &prog.rules[0].when {
-            Trigger::Event(EventExpr::Occurs { event, state }) => {
+            Trigger::Event(EventExpr::Occurs { event, state, .. }) => {
                 match &**event {
                     EventExpr::Becomes(inner) => {
                         assert!(matches!(
@@ -2090,7 +2092,7 @@ mod tests {
         )
         .unwrap();
         match &prog.rules[0].when {
-            Trigger::Event(EventExpr::Absent { event, state }) => {
+            Trigger::Event(EventExpr::Absent { event, state, .. }) => {
                 assert!(matches!(**event, EventExpr::Becomes(_)));
                 assert_eq!(state.duration, Some(Duration::AtLeast(3)));
             }

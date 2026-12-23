@@ -1,7 +1,7 @@
 //! Generic rule engine. A rule fires when a keyed signal crosses a threshold, producing a
 //! named, justifiable trigger and a bounded bonus. Domain-agnostic: the key `K` is
-//! whatever the domain keys its signals by (its indicator type, a metric id, ...). A
-//! future DSL (Maloya lineage) would compile to a `RulePack`.
+//! whatever the domain keys its signals by (its indicator type, a metric id, ...). The
+//! `.rules` DSL (`tw-lang`) lowers its simple rules to this shape.
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rule<K> {

@@ -437,12 +437,22 @@ the subject's whole history: there it is the first observation, and a state on a
 (undefined -> true). A host that caps or trims its window says so through
 `EvalCtx::window_is_complete` (default `true`: the whole history), and an oldest tick whose
 predecessor was trimmed is then NO edge, since a state on there cannot be told from one that was
-already on before the window. Every operator takes its edges from this one rule, `for <duration>`
+already on before the window. The same goes further in for a state that needs history to be judged:
+`a high for at least 2 seconds` or `a high over the last 2 seconds` cannot be told on the ticks less
+than 2 s from the window's edge, so in a trimmed window an edge fires only where the retained ticks
+settle both the state now and the state at the tick before. Every operator takes its edges from this one rule, `for <duration>`
 holds included. Without it a plateau older than the window "rose" again at the oldest tick on
 every tick: `becomes a high precedes within 1 second becomes b high` fired with a 1 s gap when the
 true gap was 10 s, and `no becomes b high during a high` broke the moment b's old plateau slid to
-the window's edge. The cost is that a trimmed window must keep one tick before any edge a rule
-needs; `tw-markers` keeps the newest tick at or before its horizon for that reason.
+the window's edge. The cost is that a trimmed window must keep all that an edge needs, the tick
+before it included; `tw-markers` keeps its span as seen from the previous tick, plus one tick, for
+that reason.
+
+A state may also outlast the window. `<event> occurs while <state>` and `no <event> during <state>`
+ask whether the event has fired since the state came on, and that tick may be long gone. The hosts
+of this repository record the answer on each tick (`CompiledPack::fired_in_run`, kept in
+`Snapshot::fired_in_run`), so an event that left the window still counts for the run it fired in. A
+host that does not record it reads the window alone, and forgets such an event.
 
 Nesting is bounded: an expression may nest at most 64 levels deep (`tw_lang::parser::
 MAX_NESTING`), counting each `(` or `{`, each `no` prefix, each temporal operator of an infix chain
@@ -450,7 +460,9 @@ MAX_NESTING`), counting each `(` or `{`, each `no` prefix, each temporal operato
 returns a parse error ("expression nested too deeply"). Rule text is untrusted input - hosts hand
 it over at runtime, and the WASM build runs on a small stack - and parsing, resolving, evaluating
 and dropping a rule all recurse along its tree, so bounding the tree once, at parse time, bounds
-every one of them. No hand-written pack comes near the limit.
+every one of them. No hand-written pack comes near the limit. A `.domain` formula is bounded
+likewise: 64 levels of parentheses and 256 operations (`tw_lang::domain_spec::MAX_FORMULA_OPS`),
+since a chain `a + b + c` makes a tree as deep as it is long.
 
 ## AST (Rust, in `tw_lang::ast`)
 
@@ -641,14 +653,19 @@ rule loss_alarm:
 - It is evaluated statelessly, like the rest of the language: each tick, the evaluator looks back
   over the window for the event (`CompiledPack::max_hold` gives the longest hold). An edge at the
   oldest tick of a trimmed window is not one (see "`becomes` at the window's edge"), so a window
-  must cover the hold plus a tick. `tw-markers` keeps that tick when its window is a duration (the newest tick at or before
-  the horizon stays), and refuses a `window <duration>` shorter than the longest hold, or than
-  the furthest back any rule of the pack reaches (`CompiledPack::max_units_span`): its longest
-  `over the last <duration>`, run-length filter (`for at least t`, `less than t`) or lower bound
-  (`precedes by t`, `occurs for t while`, `overlapping for t`). Such a rule could otherwise never
+  must cover the hold plus a tick. `tw-markers` keeps that tick when its window is a duration, and
+  refuses a `window <duration>` shorter than the furthest back any rule of the pack reaches
+  (`CompiledPack::max_units_span`): its `over the last <duration>`, run-length filters (`for at
+  least t`, `less than t`), lower bounds (`precedes by t`, `occurs for t while`, `overlapping for
+  t`) and hold. These ADD UP when one sits behind the other: `(x high over the last 10 seconds)
+  over the last 10 seconds` needs 20 s, `becomes x high for at least 2 seconds` held `for 3
+  seconds` needs 5. Such a rule could otherwise never
   hold: its history would never reach the cutoff, show a run that long, or tell a short run from
-  a trimmed one. An upper bound (`within t`) asks for nothing. A window in ticks cannot be
-  checked without the cadence; the host sizes it.
+  a trimmed one. An upper bound (`within t`) asks for nothing. A window in ticks is
+  checked against what the pack counts in ticks (`CompiledPack::max_ticks`: `over the last 10
+  events` needs 10, an edge needs the tick before it); its durations cannot be without the cadence,
+  so the host sizes it for them. `Gambling::from_dsl_str` (32 days) and `Fraud::from_dsl_str` (50
+  transactions) refuse a pack that outreaches their window too.
 - The provenance names the tick the event fired at, not now, and the hold: `loss_alarm[or#1(becomes
   wing-1.state is lost) held 1s @ 42s]` on the ticks after 42 s that the hold covers.
 
@@ -699,6 +716,10 @@ just `rule R fired`.
 
 ## Resolution rules (compile time)
 
+- A domain also refuses, at load, a pack it cannot honour (`CompiledPack::check_domain`): one that
+  reaches back over more ticks than it keeps, one written for another `timebase` than the axis it
+  stamps, and a rule on a population quantile when it has no calibrated table. None of the domains
+  shipped here has one: such a rule needs a host that implements `EvalCtx::quantile`.
 - Every marker and group name resolves to an index against the domain's indicator registry.
   An unknown name is a COMPILE ERROR, not a silent miss.
 - A channel's weights must sum to 1.0 (validate, error otherwise), and a channel may weight a

@@ -8,12 +8,21 @@
 #
 # Output: <target>/libtw_ffi.a (tw_ffi.lib on Windows), include/tw_thalweg.h, LICENSE, VERSIONS (version, commit,
 # rustc, sha256 of every archive). The build is reproducible: same commit and same rustc, same bytes.
+#
+# OUT is replaced whole, and only once every target is built: a failed build leaves the previous release in place. An OUT
+# that holds anything but a previous release (no VERSIONS of ours in it) is refused, never erased.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TARGETS=${TARGETS:-"x86_64-unknown-linux-gnu wasm32-unknown-unknown x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc"}
 TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
 OUT=${OUT:-$TARGET_DIR/ffi-release}
+OUT=${OUT%/}
+
+if [[ -e $OUT ]] && ! { [[ -d $OUT ]] && [[ -z $(ls -A "$OUT") ]]; } && ! grep -qs '^# tw-ffi ' "$OUT/VERSIONS"; then
+    echo "ffi-release: $OUT exists and is not a previous release (no VERSIONS): nothing touched" >&2
+    exit 1
+fi
 
 cargo build -q --release -p isoler
 isoler=$TARGET_DIR/release/isoler
@@ -24,8 +33,11 @@ remap="--remap-path-prefix=$(rustc --print sysroot)=/rustc-sysroot"
 remap+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 remap+=" --remap-path-prefix=$PWD=/thalweg --remap-path-prefix=$TARGET_DIR=/target"
 
-rm -rf "$OUT"
-mkdir -p "$OUT/include"
+mkdir -p "$(dirname "$OUT")"
+stage=$(mktemp -d "$(dirname "$OUT")/.ffi-release.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+new=$stage/new
+mkdir -p "$new/include"
 for target in $TARGETS; do
     opt=3
     [[ $target == wasm32-* ]] && opt='"z"'
@@ -40,14 +52,18 @@ for target in $TARGETS; do
         --config 'profile.release.panic="abort"' \
         --config 'profile.release.debug=false' \
         --config "profile.release.opt-level=$opt"
-    mkdir -p "$OUT/$target"
-    "$isoler" "$TARGET_DIR/$target/release/$name" "$OUT/$target/$name" --tag Tw --garde tw_
+    mkdir -p "$new/$target"
+    "$isoler" "$TARGET_DIR/$target/release/$name" "$new/$target/$name" --tag Tw --garde tw_
 done
 
-cp crates/tw-ffi/include/tw_thalweg.h "$OUT/include/"
-cp LICENSE "$OUT/LICENSE"
+cp crates/tw-ffi/include/tw_thalweg.h "$new/include/"
+cp LICENSE "$new/LICENSE"
 {
     echo "# tw-ffi $(cargo pkgid -p tw-ffi | sed 's/.*[@#]//'), thalweg $(git rev-parse --short=7 HEAD), $(rustc --version)"
-    (cd "$OUT" && find . \( -name '*.a' -o -name '*.lib' \) | sort | xargs sha256sum)
-} >"$OUT/VERSIONS"
+    (cd "$new" && find . \( -name '*.a' -o -name '*.lib' \) | sort | xargs sha256sum)
+} >"$new/VERSIONS"
+
+# the previous release goes away with the stage, once the new one is in its place
+[[ -e $OUT ]] && mv "$OUT" "$stage/old"
+mv "$new" "$OUT"
 cat "$OUT/VERSIONS"

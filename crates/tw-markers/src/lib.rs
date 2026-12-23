@@ -119,7 +119,9 @@ pub struct Config {
     /// The single drift channel the DSL exposes as `drift_rising`. `None` disables it.
     pub drift: Option<DriftSpec>,
     /// How many ticks of history the windowed and temporal operators can see. Must cover the widest
-    /// window any rule in the pack asks for, or those rules can never match. At least 1:
+    /// window any rule in the pack asks for, or those rules can never match: [`MarkerDomain::new`]
+    /// refuses a pack that COUNTS more ticks than this ([`CompiledPack::max_ticks`]), and cannot
+    /// check its durations without knowing the cadence. At least 1:
     /// [`MarkerDomain::new`] refuses 0, which would trim away the tick just recorded and hand the
     /// pack an empty window every time (the C setter never writes 0, the `.domain` parser refuses
     /// it, and a Rust host gets the same answer here).
@@ -129,11 +131,10 @@ pub struct Config {
     /// The same smoothing on the host's axis: when set, it replaces `score_alpha`.
     pub score_half_life: Option<AxisLength>,
     /// How much of the host's axis the windowed and temporal operators can see: when set, the
-    /// window keeps the ticks younger than the span plus the newest tick at or before the horizon
-    /// (a condition `over the last <span>` needs the history to reach its cutoff, and a hold needs
-    /// the tick before its edge), and `window_cap` only bounds memory (a host pushing far faster
+    /// window keeps the ticks within the span of the PREVIOUS tick plus the one before them (an edge
+    /// compares two ticks, and each must be judged over the whole span), and `window_cap` only bounds memory (a host pushing far faster
     /// than expected cannot grow the window without limit). [`MarkerDomain::new`] refuses a pack
-    /// whose longest duration window or `for` is longer than the span.
+    /// that reaches back further than the span ([`CompiledPack::max_units_span`]).
     pub window_span: Option<AxisLength>,
     /// The `.domain` declaration this config was built from ([`Config::from_domain`]), or `None`
     /// for a config declared marker by marker. When present, `markers` mirrors its slot table one
@@ -581,10 +582,10 @@ impl MarkerDomain {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // A held effect (`then ... for <duration>`) is cut short by a window that does not cover
-        // it, and a condition `over the last <duration>` longer than the window can never hold:
-        // the history never reaches its cutoff. The trim keeps one tick at or before the horizon
-        // (see `ingest`), so a span equal to the hold or to the rule window is enough. A window
-        // counted in ticks cannot be checked without the cadence; a span can.
+        // it, and a rule that reaches further back than the window can never hold: the history never
+        // gets to its cutoff. The trim keeps what the previous tick needed too (see `ingest`), so a
+        // span equal to the hold or to the pack's reach is enough. A duration cannot be checked
+        // against a window counted in ticks without the cadence; ticks can, below.
         let unit = tb.suffix();
         if let (Some(span), Some(hold)) = (span, pack.max_hold())
             && span < f64::from(hold)
@@ -594,11 +595,26 @@ impl MarkerDomain {
             ));
         }
         if let (Some(span), Some(rule_span)) = (span, pack.max_units_span())
-            && span < f64::from(rule_span)
+            && span < rule_span as f64
         {
             return Err(format!(
                 "la fenetre ({span}{unit}) doit couvrir la plus longue portee du pack \
-                 ({rule_span}{unit}) : son plus long `over the last`, filtre ou borne de duree"
+                 ({rule_span}{unit}) : ses `over the last`, filtres, bornes de duree et `for`, \
+                 additionnes quand ils s'emboitent"
+            ));
+        }
+        let ticks = pack.max_ticks(None);
+        if (config.window_cap as u64) < ticks {
+            return Err(format!(
+                "la fenetre ({} ticks) doit couvrir la plus longue portee du pack ({ticks} ticks) : \
+                 ses fenetres en `events` ou `days`, plus le tick qui precede chaque front",
+                config.window_cap
+            ));
+        }
+        if let Some(rule) = pack.rule_on_population_quantile() {
+            return Err(format!(
+                "la regle '{rule}' teste un quantile de population, et ce domaine n'a pas de table \
+                 calibree : elle ne se declencherait jamais"
             ));
         }
         let bands = config
@@ -722,16 +738,28 @@ impl Domain for MarkerDomain {
             seconds: ev.ts,
             markers: st.values.clone(),
             drift_rising: drift,
+            fired_in_run: Vec::new(),
         });
+        // What this tick remembers of the runs in progress, before the previous one can go.
+        let fired_in_run = self.pack.fired_in_run(&Ctx {
+            values: &st.values,
+            drift_rising: drift,
+            window: &st.window,
+            complete: st.window.len() as i64 == st.tick,
+        });
+        if let Some(now) = st.window.last_mut() {
+            now.fired_in_run = fired_in_run;
+        }
         let mut excess = st.window.len().saturating_sub(self.config.window_cap);
         if let Some(span) = self.span {
-            // A tick stays while it is younger than the span, and so does the newest tick at or
-            // before the horizon: the window covers (now - span, now] plus that one tick, which is
-            // what `over the last <span>` needs to see its whole span (the history must reach the
-            // cutoff) and what a hold of `span` needs to tell an edge at the horizon from a state
-            // that was already on.
-            let horizon = ev.ts as f64 - span;
-            let old = st.window.partition_point(|s| (s.seconds as f64) <= horizon);
+            // The window covers the span as seen from this tick AND from the previous one, plus one
+            // tick before it: an edge compares the two, so what the previous tick needed to be
+            // judged must still be there. Trimming at this tick's own horizon left a rule whose
+            // reach equals the span unable to tell a state that just came on (`for at least
+            // <span>`) from one on since before the window.
+            let prev = st.window.len().saturating_sub(2);
+            let horizon = st.window[prev].seconds as f64 - span;
+            let old = st.window.partition_point(|s| (s.seconds as f64) < horizon);
             excess = excess.max(old.saturating_sub(1));
         }
         if excess > 0 {
@@ -815,9 +843,9 @@ impl Domain for MarkerDomain {
         Some(st.last.clone())
     }
 
-    fn flush(&self, st: &mut State) -> Option<Verdict> {
-        // No trailing bucket to close: every tick already produced its verdict.
-        Some(st.last.clone())
+    fn flush(&self, _st: &mut State) -> Option<Verdict> {
+        // No trailing bucket to close: every tick already gave its verdict ([`State::last`]).
+        None
     }
 }
 
@@ -1007,7 +1035,7 @@ rule warm:
         assert!(err.contains("plus longue portee du pack"), "{err}");
 
         let mut engine = Engine::new(load(&windowed("3 seconds")).unwrap());
-        let bonuses: Vec<f64> = (0..=4)
+        let bonuses: Vec<f64> = (0..=6)
             .map(|s| {
                 engine
                     .ingest(Sample {
@@ -1020,13 +1048,186 @@ rule warm:
             })
             .collect();
         // Heat seeds at 1 on the first tick. At 2 s the history is 2 s deep, short of the 3 s
-        // cutoff, so the rule is silent; at 3 s the tick at 0 is the cutoff and the rule holds; at
-        // 4 s the tick at 0 is trimmed but the one at 1 s is kept as the cutoff.
+        // cutoff, so the rule is silent; at 3 s the tick at 0 is the cutoff and the rule holds, and
+        // it still does once the oldest ticks are trimmed.
         assert_eq!(bonuses[2], 0.0, "{bonuses:?}");
-        assert!(bonuses[3] > 0.0, "{bonuses:?}");
-        assert!(bonuses[4] > 0.0, "{bonuses:?}");
+        assert!(bonuses[3..].iter().all(|b| *b > 0.0), "{bonuses:?}");
         let window = &engine.state("s").unwrap().window;
         assert_eq!(window.first().map(|s| s.seconds), Some(1000));
+    }
+
+    /// One marker `a`, pushed once a second and high from 3 s on: the ticks the rule fires on.
+    fn fires(window: &str, rule: &str) -> Result<Vec<i64>, String> {
+        let spec = tw_lang::parse_domain(&format!("marker a\n{window}\n")).unwrap();
+        let mut engine = Engine::new(MarkerDomain::new(Config::from_domain(spec), rule)?);
+        Ok((0..60)
+            .filter(|&ts| {
+                let raw = vec![if ts >= 3 { 1.0 } else { 0.0 }];
+                let subject = "s".into();
+                engine.ingest(Sample { subject, ts, raw }).unwrap().fired > 0
+            })
+            .collect())
+    }
+
+    /// A pack is accepted only with a window that lets its rules fire, and then they fire when they
+    /// should: what a rule reads adds up along its nesting, and a hold ends.
+    #[test]
+    fn an_accepted_window_lets_every_rule_fire_and_every_hold_end() {
+        let rule = |when: &str, then: &str| {
+            format!("rule r:\n when {when}\n then {then}\n because \"x\"\n")
+        };
+        let held = "flag on x for 3 seconds";
+        for when in [
+            "becomes a high for at least 2 seconds",
+            "becomes (a high over the last 2 seconds)",
+        ] {
+            let r = rule(when, held);
+            let err = fires("window 4 seconds", &r).unwrap_err();
+            assert!(err.contains("plus longue portee du pack (5s)"), "{err}");
+            for window in ["window 5 seconds", "window 9 seconds"] {
+                assert_eq!(fires(window, &r).unwrap(), [5, 6, 7], "{when}, {window}");
+            }
+        }
+        // Without a hold, a window equal to the filter is enough: one edge, not none nor many.
+        let edge = rule("becomes a high for at least 5 seconds", "add 1 points");
+        assert_eq!(fires("window 5 seconds", &edge).unwrap(), [8]);
+
+        let nested = rule(
+            "(a high over the last 10 seconds) over the last 10 seconds",
+            "add 1 points",
+        );
+        assert!(fires("window 19 seconds", &nested).is_err());
+        assert_eq!(
+            fires("window 20 seconds", &nested).unwrap(),
+            (23..60).collect::<Vec<_>>()
+        );
+    }
+
+    /// Every tick already gave its verdict, so the end of the stream has nothing to add: a repeated
+    /// verdict would count twice in a backtest. The last one stays readable in the state.
+    #[test]
+    fn the_end_of_the_stream_repeats_no_verdict() {
+        let mut engine = Engine::new(MarkerDomain::new(config(), RULES).unwrap());
+        let raw = vec![0.0; config().pushed_count()];
+        let subject = String::from("s");
+        engine
+            .ingest(Sample {
+                subject,
+                ts: 7,
+                raw,
+            })
+            .unwrap();
+        assert!(engine.flush("s").is_none());
+        assert!(engine.flush_all().is_empty());
+        assert_eq!(engine.state("s").unwrap().last_ts(), Some(7));
+    }
+
+    /// This domain has no calibrated table, so a rule on a population quantile could never fire:
+    /// refused at load, naming the rule.
+    #[test]
+    fn a_rule_on_a_population_quantile_is_refused() {
+        for when in [
+            "a above population quantile 0.9",
+            "becomes not (a above population quantile 0.9)",
+        ] {
+            let err = fires(
+                "",
+                &format!("rule q:\n when {when}\n then add 1 points\n because \"x\"\n"),
+            )
+            .expect_err(when);
+            assert!(err.contains("'q'") && err.contains("quantile"), "{err}");
+        }
+    }
+
+    /// The same length written in the `.domain` and in the pack is the same length, whatever the
+    /// unit: 4007 ms used to come out as 4006.9999999999995 on the domain's side.
+    #[test]
+    fn a_length_reads_the_same_in_the_domain_and_in_the_pack() {
+        let load = |window: &str, span: &str| {
+            fires(
+                &format!("window {window}"),
+                &format!(
+                    "timebase milliseconds\nrule r:\n when a high over the last {span}\n \
+                     then add 1 points\n because \"x\"\n"
+                ),
+            )
+        };
+        for n in 1..=5000 {
+            let ms = format!("{n} milliseconds");
+            assert!(load(&ms, &ms).is_ok(), "{ms}");
+        }
+        for tenths in 1..=1000 {
+            let (window, span) = (
+                format!("{}.{} seconds", tenths / 10, tenths % 10),
+                format!("{} milliseconds", tenths * 100),
+            );
+            assert!(load(&window, &span).is_ok(), "{window}");
+        }
+        // Rounding is for the noise only: a window really shorter is still refused.
+        assert!(load("4006.9 milliseconds", "4007 milliseconds").is_err());
+    }
+
+    /// An event fired during a state is not forgotten when it leaves the window while the state
+    /// goes on: `no .. during` stays broken, and `occurs` does not fire a second time.
+    #[test]
+    fn an_event_older_than_the_window_still_counts_for_the_run_it_fired_in() {
+        // `a` on from 2 to 39 and from 45 on; `b` spikes at 5, 30 and 50.
+        let run = |window: &str, when: &str, then: &str| -> Vec<i64> {
+            let spec =
+                tw_lang::parse_domain(&format!("marker a\nmarker b\nwindow {window}\n")).unwrap();
+            let rule = format!("rule r:\n when {when}\n then {then}\n because \"x\"\n");
+            let domain = MarkerDomain::new(Config::from_domain(spec), &rule).unwrap();
+            let mut engine = Engine::new(domain);
+            (0..60)
+                .filter(|&ts| {
+                    let a = (2..40).contains(&ts) || ts >= 45;
+                    let b = [5, 30, 50].contains(&ts);
+                    let raw = vec![f64::from(u8::from(a)), f64::from(u8::from(b))];
+                    let subject = "s".into();
+                    engine.ingest(Sample { subject, ts, raw }).unwrap().fired > 0
+                })
+                .collect()
+        };
+        for window in ["6 seconds", "7", "1 hour"] {
+            assert_eq!(
+                run(window, "no becomes b high during a high", "add 1 points"),
+                [2, 3, 4, 45, 46, 47, 48, 49],
+                "window {window}"
+            );
+            assert_eq!(
+                run(window, "becomes b high occurs while a high", "add 1 points"),
+                [5, 50],
+                "window {window}"
+            );
+            assert_eq!(
+                run(
+                    window,
+                    "becomes b high occurs while a high",
+                    "add 1 points for 3 seconds"
+                ),
+                [5, 6, 7, 50, 51, 52],
+                "window {window}"
+            );
+        }
+    }
+
+    /// A window counted in ticks must hold the ticks the pack counts.
+    #[test]
+    fn a_window_in_ticks_must_cover_the_ticks_a_pack_counts() {
+        let rule =
+            |when: &str| format!("rule r:\n when {when}\n then add 1 points\n because \"x\"\n");
+        let ten = rule("a high over the last 10 events");
+        let err = fires("window 9", &ten).unwrap_err();
+        assert!(
+            err.contains("(9 ticks)") && err.contains("(10 ticks)"),
+            "{err}"
+        );
+        assert_eq!(fires("window 10", &ten).unwrap()[0], 12);
+        // The default window is 64 ticks.
+        assert!(fires("", &rule("a high over the last 65 events")).is_err());
+        // An edge needs the tick before it.
+        assert!(fires("window 1", &rule("becomes a high")).is_err());
+        assert_eq!(fires("window 2", &rule("becomes a high")).unwrap(), [3]);
     }
 
     /// A domain whose host pushes raw counters and whose impulses, smoothed exposure and windowed
@@ -1289,10 +1490,10 @@ rule worn:
             });
         }
         let window = &engine.state("s").unwrap().window;
-        // Now is 10 000 ms: the window covers (7000, 10000], twelve ticks at 4 Hz, plus the tick
-        // at the horizon.
-        assert_eq!(window.len(), 13);
-        assert_eq!(window[0].seconds, 7000);
+        // Now is 10 000 ms and the previous tick 9750: the window covers [6750, 10000], fourteen
+        // ticks at 4 Hz, plus the tick before.
+        assert_eq!(window.len(), 15);
+        assert_eq!(window[0].seconds, 6500);
     }
 
     const RULES: &str = "\

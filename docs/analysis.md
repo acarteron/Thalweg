@@ -67,7 +67,7 @@ Game direction is the most advanced use: three hosts, two engines, and designer 
 | Responsible gambling | `tw-gambling` and the studies repo | Validated offline on bwin and Mendeley payments; not in production |
 | Payment fraud | `tw-fraud` | Proof of genericity; synthetic data here, Sparkov, PaySim and ULB in the studies repo |
 | Demo and pitch | `tw-demo`; `web/` | `tw-demo` narrates three synthetic trajectories; `web/` is a placeholder page with a placeholder `validation.json`, and the dashboard it points to is not in the repo |
-| Domain template | `examples/domains/` (annotated template, tw-scaphe's watch domain converted) and `cargo run -p tw-markers --example domain_template` | Tested in CI; tw-scaphe runs its patrol domain on it |
+| Domain template | `examples/domains/` (annotated template, tw-scaphe's watch domain converted) and `cargo run -p tw-markers --example domain_template` | Covered by `cargo test`; tw-scaphe runs its patrol domain on it |
 
 What each game host does:
 
@@ -102,8 +102,9 @@ What a reader can check in this repository, as of 2026-10-03.
 - **Tests.** 384 pass, 0 fail, run on this date, plus the C smoke test; clippy is clean with
   warnings as errors. Golden digests guard the evaluator (60 cases) and the engine path;
   `TW_BLESS=1` rewrites them.
-- **CI.** Format, clippy, tests, docs, the C smoke test against `libtw_ffi.a`, and a wasm32 build.
-  No release job, no bench job, no header signature check.
+- **CI.** None since 2026-12-07 (the workflows were removed). Format, clippy, tests (the C smoke
+  test against `libtw_ffi.a` included) and the wasm32 build are run by hand. No header signature
+  check.
 - **Hardening.** Non-finite values are refused at the C ABI and neutralised in the core; a
   timestamp older than the subject's previous one, or outside `[-2^62, 2^62]`, is refused at the
   ABI and every timestamp subtraction in the evaluator saturates (0.7.0); every ABI entry point
@@ -175,7 +176,7 @@ fact.
    with no change to `tw-core`; the entity selectors, filters and held effects were all added as
    compile-time expansion or evaluator-side scans, with no new engine state.
 7. **Hardening with tests.** Non-finite values neutralised, DSL nesting bounded, C ABI hardened
-   (panics caught, inputs refused), CI, 333 tests and golden determinism digests.
+   (panics caught, inputs refused), 333 tests and golden determinism digests.
 8. **Domains declared, not coded.** A `.domain` file, parsed by the core with no added dependency,
    replaces the per-host registries and parsers; `tw_config_from_domain` gives C and C++ hosts the
    same path, and six `tw_config_*_meta` reads give them back their own metadata. Status values are
@@ -260,13 +261,13 @@ Game-side limits:
 - **A held flag re-fires every tick.** `flag on reinforce for 2 seconds` at 4 Hz raises the flag
   eight times; a host that acts on every verdict carrying it acts eight times. Hold a flag only
   where the host reads it as a level ([rules-dsl.md](rules-dsl.md)).
-- **A window in ticks is unchecked.** A `window <duration>` is checked against the pack's longest
-  rule window and hold when the pair compiles (M1, fixed). A window counted in ticks, the default
-  and what `tw_config_set_window` sets, cannot be: the core does not know the cadence, so a hold
-  of 30 seconds at 4 Hz in a 64-tick window is cut short with no error. Hosts on the time axis
-  should declare their window as a duration.
+- **A window in ticks is half checked.** A `window <duration>` is checked against all the pack
+  reaches back over when the pair compiles. A window counted in ticks, the default and what
+  `tw_config_set_window` sets, is checked against what the pack counts in ticks only: the core does
+  not know the cadence, so a hold of 30 seconds at 4 Hz in a 64-tick window is cut short with no
+  error. Hosts on the time axis should declare their window as a duration.
 - **Manual library builds.** Libraries are built on a workstation and committed by hand; with a
-  hand-written ABI header, desync is a real risk. CI links the smoke test against the header, so a
+  hand-written ABI header, desync is a real risk. `cargo test` links the smoke test against the header, so a
   missing symbol or a changed `TwVerdict` layout fails, but a changed parameter list does not.
   tw-ffi is at 0.9.0 while bp-integration's shipped build still vendors 0.3.0 (Thalweg revision
   1e38768, 2026-09-24); its migration branch needs 0.6.0 or later, 0.7.0 for the window check and

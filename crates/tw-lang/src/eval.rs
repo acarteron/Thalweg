@@ -19,6 +19,7 @@
 
 use super::ast::*;
 use core::cell::RefCell;
+use core::num::NonZeroU32;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, DefaultHasher};
 
@@ -33,6 +34,12 @@ pub struct Snapshot {
     pub markers: Vec<f64>,
     /// Whether the drift detector was signalling at this tick.
     pub drift_rising: bool,
+    /// For each `occurs while` and `no .. during` of the pack, whether its event has fired in the
+    /// state's current run, up to and including this tick ([`CompiledPack::fired_in_run`]). It is
+    /// what a run longer than the retained window needs: the event may have left the window while
+    /// the state it fired in goes on. Empty for a host that does not record it: the evaluator then
+    /// reads the window alone, and forgets such an event.
+    pub fired_in_run: Vec<bool>,
 }
 
 /// What the evaluator reads. Every method names a value the engine already has; the DSL never
@@ -126,6 +133,8 @@ pub struct CompiledPack {
     /// What the pack declares that [`compile`] validated but [`CompiledPack::evaluate`] does not
     /// act on (see [`CompileWarning`]). Empty for a pack whose every statement takes effect.
     pub warnings: Vec<CompileWarning>,
+    /// How many `occurs while` and `no .. during` the compiled rules hold.
+    runs: usize,
 }
 
 /// A statement that compiled clean but has no runtime effect in this build.
@@ -281,6 +290,12 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
     if prog.alert.is_some() {
         warnings.push(CompileWarning::AlertNotEvaluated);
     }
+    let mut runs = 0;
+    for r in &mut compiled {
+        if let Trigger::Event(e) = &mut r.when {
+            number_runs(e, &mut runs);
+        }
+    }
     CompiledPack {
         simple,
         compiled,
@@ -289,6 +304,45 @@ pub fn compile(prog: &Program<Resolved>) -> CompiledPack {
         marker_names: prog.marker_names.clone(),
         marker_values: prog.marker_values.clone(),
         warnings,
+        runs,
+    }
+}
+
+/// Numbers the nodes that remember a run ([`Snapshot::fired_in_run`]), an inner one before the one
+/// around it: an outer event is judged from what the inner node remembers of the same tick.
+fn number_runs(e: &mut EventExpr<Resolved>, next: &mut usize) {
+    match e {
+        EventExpr::Occurs { event, run, .. } | EventExpr::Absent { event, run, .. } => {
+            number_runs(event, next);
+            *run = *next;
+            *next += 1;
+        }
+        EventExpr::During { event, .. } => number_runs(event, next),
+        EventExpr::Precedes { first, then, .. } => {
+            number_runs(first, next);
+            number_runs(then, next);
+        }
+        EventExpr::Or(v) | EventExpr::And(v) => v.iter_mut().for_each(|e| number_runs(e, next)),
+        EventExpr::Becomes(_) | EventExpr::OccursState { .. } | EventExpr::Overlapping { .. } => {}
+        EventExpr::BecomesSelected { selector, .. } => match *selector {},
+    }
+}
+
+/// The nodes [`number_runs`] numbered, in the same order.
+fn collect_runs<'a>(e: &'a EventExpr<Resolved>, out: &mut Vec<&'a EventExpr<Resolved>>) {
+    match e {
+        EventExpr::Occurs { event, .. } | EventExpr::Absent { event, .. } => {
+            collect_runs(event, out);
+            out.push(e);
+        }
+        EventExpr::During { event, .. } => collect_runs(event, out),
+        EventExpr::Precedes { first, then, .. } => {
+            collect_runs(first, out);
+            collect_runs(then, out);
+        }
+        EventExpr::Or(v) | EventExpr::And(v) => v.iter().for_each(|e| collect_runs(e, out)),
+        EventExpr::Becomes(_) | EventExpr::OccursState { .. } | EventExpr::Overlapping { .. } => {}
+        EventExpr::BecomesSelected { selector, .. } => match *selector {},
     }
 }
 
@@ -414,6 +468,39 @@ impl CompiledPack {
 }
 
 impl CompiledPack {
+    /// What the last tick of `ctx.window()` must remember of the runs in progress, to store in its
+    /// [`Snapshot::fired_in_run`]. A host calls it once a tick, after pushing the snapshot and
+    /// BEFORE trimming the window (the previous tick carries the memory over), then evaluates.
+    ///
+    /// Empty when the pack has no `occurs while` nor `no .. during`: nothing to store.
+    pub fn fired_in_run(&self, ctx: &dyn EvalCtx) -> Vec<bool> {
+        let w = ctx.window();
+        let (Some(now), true) = (w.len().checked_sub(1), self.runs > 0) else {
+            return Vec::new();
+        };
+        let mut nodes = Vec::with_capacity(self.runs);
+        for r in &self.compiled {
+            if let Trigger::Event(e) = &r.when {
+                collect_runs(e, &mut nodes);
+            }
+        }
+        let mut tl = Timeline::new(w, ctx);
+        for node in nodes {
+            let fired = tl.fired_in_run(node, now);
+            tl.current.push(fired);
+        }
+        tl.current
+    }
+
+    /// The first rule that tests a population quantile. A host without a calibrated table
+    /// ([`EvalCtx::quantile`]) refuses the pack on it: the rule could never fire.
+    pub fn rule_on_population_quantile(&self) -> Option<&str> {
+        self.compiled
+            .iter()
+            .find(|r| crate::refs::reads_population_quantile(&r.when))
+            .map(|r| r.id.as_str())
+    }
+
     /// The flags the pack can raise (`then flag on <name>`), sorted, each once. A host checks
     /// them against the flags it reads, so a misspelt flag fails at load instead of doing
     /// nothing.
@@ -438,86 +525,157 @@ impl CompiledPack {
     }
 
     /// The furthest back in time any rule of the pack needs the history to reach, in timebase
-    /// units: the retained history must cover it (plus the one tick at or before the cutoff) or the
-    /// rule can never hold, or lies. Every duration-bearing construct counts, not only the
-    /// windows: a duration window (`over the last <duration>`, `at least once over the last
-    /// <duration>`), a state's run-length filter (`for at least t` needs a run that long to be
-    /// seen; `less than t` needs it to tell a short run from one the window trimmed) and an
-    /// operator's lower bound (`precedes by t`, `occurs for t while`, `overlapping for t`). An
-    /// upper bound (`within t`) asks for nothing: a gap or overlap the window cannot see fails it,
-    /// which is right. Holds are [`Self::max_hold`]. `None` when nothing reaches back by a
-    /// duration (a window counted in ticks or days does not). The pack's channels are not counted:
-    /// they are not evaluated.
-    pub fn max_units_span(&self) -> Option<u32> {
+    /// units: the retained history must cover it (plus the ticks before the cutoff that
+    /// `tw-markers` keeps) or the rule can never hold, or lies. Every duration-bearing construct
+    /// counts, not only the windows: a duration window (`over the last <duration>`, `at least once
+    /// over the last <duration>`), a state's run-length filter (`for at least t` needs a run that
+    /// long to be seen; `less than t` needs it to tell a short run from one the window trimmed),
+    /// an operator's lower bound (`precedes by t`, `occurs for t while`, `overlapping for t`) and
+    /// the rule's own hold (`then ... for t`).
+    ///
+    /// Constructs that sit one BEHIND the other add up: `(x high over the last 10 seconds) over
+    /// the last 10 seconds` judges the inner window as of a tick 10 s back, so it reads 20 s.
+    /// Constructs side by side (the branches of `and` / `or`) take the longest. An upper bound
+    /// (`within t`) asks for nothing. `None` when nothing reaches back by a duration (a window
+    /// counted in ticks or days does not: see [`Self::max_ticks`]). The pack's channels are not
+    /// counted: they are not evaluated.
+    pub fn max_units_span(&self) -> Option<u64> {
+        let units = |leaf: Leaf| match leaf {
+            Leaf::Ticks(_) => 0,
+            Leaf::Units(u) | Leaf::Hold(u) => u64::from(u),
+        };
+        self.max_reach(&units).filter(|&u| u > 0)
+    }
+
+    /// How many ticks of history, the current one included, the pack needs a host to retain: its
+    /// windows counted in `events` or `days`, and the tick before each edge. At least 1.
+    ///
+    /// Durations count only when the host's cadence is known: `units_per_tick` is then the length
+    /// of one tick on the host's axis (`Some(86_400)` for a host that stamps seconds and closes one
+    /// tick a day). With `None` they are left out, so the figure is a floor.
+    pub fn max_ticks(&self, units_per_tick: Option<NonZeroU32>) -> u64 {
+        let ticks = |leaf: Leaf| match (leaf, units_per_tick) {
+            (Leaf::Ticks(n), _) => u64::from(n),
+            (Leaf::Units(_) | Leaf::Hold(_), None) => 0,
+            (Leaf::Units(u), Some(per)) => u64::from(u.div_ceil(per.get())),
+            // The hold covers the ticks LESS than its length after the edge.
+            (Leaf::Hold(u), Some(per)) => u64::from(u.saturating_sub(1) / per.get()),
+        };
+        1 + self.max_reach(&ticks).unwrap_or(0)
+    }
+
+    fn max_reach(&self, cost: Cost) -> Option<u64> {
         self.compiled
             .iter()
-            .filter_map(|r| match &r.when {
-                Trigger::Level(c) => cond_units_span(c),
-                Trigger::Event(e) => event_units_span(e),
+            .map(|r| {
+                let hold = r.hold.map_or(0, |h| cost(Leaf::Hold(h)));
+                hold + match &r.when {
+                    Trigger::Level(c) => cond_reach(c, cost),
+                    Trigger::Event(e) => event_reach(e, cost),
+                }
             })
             .max()
     }
 }
 
-fn cond_units_span(c: &Condition<Resolved>) -> Option<u32> {
+/// One thing a rule looks back over, as the reach walk meets it.
+#[derive(Clone, Copy)]
+enum Leaf {
+    /// That many ticks before the one evaluated.
+    Ticks(u32),
+    /// A duration, in timebase units.
+    Units(u32),
+    /// A rule's `for <duration>`, in timebase units.
+    Hold(u32),
+}
+
+/// What a [`Leaf`] costs in the quantity being measured (units, or ticks). One walk serves both, so
+/// the two cannot disagree on which constructs add up.
+type Cost<'a> = &'a dyn Fn(Leaf) -> u64;
+
+fn cond_reach(c: &Condition<Resolved>, cost: Cost) -> u64 {
     match c {
-        Condition::All(v) | Condition::Any(v) => v.iter().filter_map(cond_units_span).max(),
-        Condition::Not(inner) => cond_units_span(inner),
+        Condition::All(v) | Condition::Any(v) => {
+            v.iter().map(|c| cond_reach(c, cost)).max().unwrap_or(0)
+        }
+        Condition::Not(inner) => cond_reach(inner, cost),
+        // The inner condition is read as of the oldest tick covered: its own reach adds to the span.
         Condition::Windowed { inner, span, .. } => {
             let own = match span {
-                Span::Units(u) => Some(*u),
-                Span::Events(_) | Span::Days(_) => None,
+                Span::Units(u) => cost(Leaf::Units(*u)),
+                // The current tick is one of the N.
+                Span::Events(n) | Span::Days(n) => cost(Leaf::Ticks(n.saturating_sub(1))),
             };
-            own.max(cond_units_span(inner))
+            own + cond_reach(inner, cost)
         }
-        Condition::Pred(_) => None,
+        Condition::Pred(_) => 0,
     }
 }
 
-/// A state's reach: its run-length filter (either kind measures the run back to its onset), and
-/// whatever its condition reads.
-fn state_units_span(s: &StateExpr<Resolved>) -> Option<u32> {
-    let filter = match s.duration {
-        Some(Duration::AtLeast(t) | Duration::LessThan(t)) => Some(t),
-        None => None,
-    };
-    filter.max(cond_units_span(&s.cond))
+/// A state's run-length filter: either kind measures the run back to its onset.
+fn filter_reach(s: &StateExpr<Resolved>, cost: Cost) -> u64 {
+    match s.duration {
+        Some(Duration::AtLeast(t) | Duration::LessThan(t)) => cost(Leaf::Units(t)),
+        None => 0,
+    }
+}
+
+/// A state's reach: its filter, then whatever its condition reads as of the run's onset.
+fn state_reach(s: &StateExpr<Resolved>, cost: Cost) -> u64 {
+    filter_reach(s, cost) + cond_reach(&s.cond, cost)
 }
 
 /// A bound's reach: a lower bound needs a gap or an overlap that long in view, an upper bound
 /// needs nothing.
-fn bound_units_span(b: Option<Bound>) -> Option<u32> {
+fn bound_reach(b: Option<Bound>, cost: Cost) -> u64 {
     match b {
-        Some(Bound::AtLeast(t)) => Some(t),
-        Some(Bound::Within(_)) | None => None,
+        Some(Bound::AtLeast(t)) => cost(Leaf::Units(t)),
+        Some(Bound::Within(_)) | None => 0,
     }
 }
 
-fn event_units_span(e: &EventExpr<Resolved>) -> Option<u32> {
+fn event_reach(e: &EventExpr<Resolved>, cost: Cost) -> u64 {
+    let tick = |n| cost(Leaf::Ticks(n));
     match e {
-        EventExpr::Becomes(s) => state_units_span(s),
-        EventExpr::BecomesSelected { .. } => None,
-        EventExpr::Occurs { event, state }
-        | EventExpr::During { event, state }
-        | EventExpr::Absent { event, state } => {
-            event_units_span(event).max(state_units_span(state))
+        // An edge is judged against the tick before it.
+        EventExpr::Becomes(s) => tick(1) + state_reach(s, cost),
+        EventExpr::BecomesSelected { selector, .. } => match *selector {},
+        EventExpr::Occurs { event, state, .. } | EventExpr::During { event, state } => {
+            event_reach(event, cost).max(state_reach(state, cost))
         }
+        // The event must stay away from the onset of the run on, so it is read as of that onset.
+        EventExpr::Absent { event, state, .. } => {
+            filter_reach(state, cost) + cond_reach(&state.cond, cost).max(event_reach(event, cost))
+        }
+        // The onset of the overlap, and the tick before it that shows it is one.
         EventExpr::OccursState {
             first,
             second,
             bound,
+        } => {
+            bound_reach(*bound, cost)
+                + tick(1)
+                + state_reach(first, cost).max(state_reach(second, cost))
         }
-        | EventExpr::Overlapping {
+        // As above, the overlap ending one tick before now.
+        EventExpr::Overlapping {
             first,
             second,
             bound,
-        } => state_units_span(first)
-            .max(state_units_span(second))
-            .max(bound_units_span(*bound)),
-        EventExpr::Precedes { first, then, bound } => event_units_span(first)
-            .max(event_units_span(then))
-            .max(bound_units_span(*bound)),
-        EventExpr::Or(v) | EventExpr::And(v) => v.iter().filter_map(event_units_span).max(),
+        } => {
+            bound_reach(*bound, cost)
+                + tick(2)
+                + state_reach(first, cost).max(state_reach(second, cost))
+        }
+        // `first` fired at least one tick, and at least the bound, before `then`; and `then` must be
+        // judged over that whole gap too, since an earlier firing of it breaks the precedence.
+        EventExpr::Precedes { first, then, bound } => {
+            let gap = bound_reach(*bound, cost).max(tick(1));
+            gap + event_reach(first, cost).max(event_reach(then, cost))
+        }
+        EventExpr::Or(v) | EventExpr::And(v) => {
+            v.iter().map(|e| event_reach(e, cost)).max().unwrap_or(0)
+        }
     }
 }
 
@@ -582,7 +740,7 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> Stri
     match e {
         EventExpr::Becomes(s) => format!("becomes {}", render_state(s, voc)),
         EventExpr::BecomesSelected { selector, .. } => match *selector {},
-        EventExpr::Occurs { event, state } => {
+        EventExpr::Occurs { event, state, .. } => {
             format!(
                 "{} occurs while {}",
                 explain_event(event, ctx, voc),
@@ -606,7 +764,7 @@ fn explain_event(e: &EventExpr<Resolved>, ctx: &dyn EvalCtx, voc: Vocab) -> Stri
                 render_state(state, voc)
             )
         }
-        EventExpr::Absent { event, state } => {
+        EventExpr::Absent { event, state, .. } => {
             format!(
                 "no {} during {}",
                 explain_event(event, ctx, voc),
@@ -924,19 +1082,28 @@ struct Timeline<'a> {
     w: &'a [Snapshot],
     root: &'a dyn EvalCtx,
     /// Whether `w` is the whole history ([`EvalCtx::window_is_complete`]), read once: it decides
-    /// the edge at index 0 (see [`eval_becomes`]).
+    /// whether what precedes `w` matters (see [`eval_becomes`]).
     complete: bool,
-    events: RefCell<Memo>,
-    states: RefCell<Memo>,
+    events: RefCell<Memo<bool>>,
+    states: RefCell<Memo<bool>>,
+    /// The three-valued reading of the filtered states ([`Timeline::state_known`]).
+    known: RefCell<Memo<Option<bool>>>,
+    /// The memory of the last tick while [`CompiledPack::fired_in_run`] builds it, before the
+    /// snapshot holds it.
+    current: Vec<bool>,
 }
 
 /// (node address, tick) -> value. The fixed-key hasher skips seeding a random state per
 /// evaluation; the keys are addresses, not attacker-chosen strings.
-type Memo = HashMap<(usize, usize), bool, BuildHasherDefault<DefaultHasher>>;
+type Memo<V> = HashMap<(usize, usize), V, BuildHasherDefault<DefaultHasher>>;
 
 /// Looks `key` up in `memo`, computing and recording it on a miss. The borrow is released before
 /// `compute` runs, since computing a node consults the memo for its children.
-fn memoised(memo: &RefCell<Memo>, key: (usize, usize), compute: impl FnOnce() -> bool) -> bool {
+fn memoised<V: Copy>(
+    memo: &RefCell<Memo<V>>,
+    key: (usize, usize),
+    compute: impl FnOnce() -> V,
+) -> V {
     if let Some(&v) = memo.borrow().get(&key) {
         return v;
     }
@@ -953,6 +1120,8 @@ impl<'a> Timeline<'a> {
             complete: root.window_is_complete(),
             events: RefCell::default(),
             states: RefCell::default(),
+            known: RefCell::default(),
+            current: Vec::new(),
         }
     }
 
@@ -968,14 +1137,14 @@ impl<'a> Timeline<'a> {
         match e {
             EventExpr::Becomes(state) => eval_becomes(state, self, t),
             EventExpr::BecomesSelected { selector, .. } => match *selector {},
-            EventExpr::Occurs { event, state } => eval_occurs(event, state, self, t),
+            EventExpr::Occurs { event, state, run } => eval_occurs(event, state, *run, self, t),
             EventExpr::OccursState {
                 first,
                 second,
                 bound,
             } => eval_occurs_state(first, second, *bound, self, t),
             EventExpr::During { event, state } => eval_during(event, state, self, t),
-            EventExpr::Absent { event, state } => eval_absent(event, state, self, t),
+            EventExpr::Absent { event, state, run } => eval_absent(event, state, *run, self, t),
             EventExpr::Precedes { first, then, bound } => {
                 eval_precedes(first, then, *bound, self, t)
             }
@@ -987,6 +1156,25 @@ impl<'a> Timeline<'a> {
             EventExpr::Or(items) => items.iter().any(|e| self.event_at(e, t)),
             EventExpr::And(items) => eval_and(items, self, t),
         }
+    }
+
+    /// What tick `t` remembers of node `run` ([`Snapshot::fired_in_run`]), if the host records it.
+    fn remembered(&self, run: usize, t: usize) -> Option<bool> {
+        let own = self.w[t].fired_in_run.get(run);
+        own.or_else(|| self.current.get(run).filter(|_| t + 1 == self.w.len()))
+            .copied()
+    }
+
+    /// The memory of `node` at tick `t`: its event has fired in the state's run in progress, at `t`
+    /// or, as the tick before remembers, earlier in the same run. The run is the one the operator
+    /// inspects: the filtered state for `occurs`, the raw level for `no .. during`.
+    fn fired_in_run(&self, node: &EventExpr<Resolved>, t: usize) -> bool {
+        let (event, run, on) = match node {
+            EventExpr::Occurs { event, state, run } => (event, *run, self.state_at(state, t)),
+            EventExpr::Absent { event, state, run } => (event, *run, self.cond_at(&state.cond, t)),
+            _ => return false,
+        };
+        on && (self.event_at(event, t) || (t > 0 && self.remembered(run, t - 1) == Some(true)))
     }
 
     /// Does the level condition `c` hold as-of tick `t` (see [`PrefixCtx`])?
@@ -1037,15 +1225,103 @@ impl<'a> Timeline<'a> {
             .saturating_sub(self.w[self.cond_run_start(cond, t)].seconds)
     }
 
-    /// The start index of the contiguous run of state `s` (with its filter) ending at `t`. Assumes
-    /// `s` holds at `t`.
-    fn state_run_start(&self, s: &StateExpr<Resolved>, t: usize) -> usize {
-        let mut start = t;
-        while start > 0 && self.state_at(s, start - 1) {
-            start -= 1;
+    /// What the window SHOWS of the level condition `c` as-of tick `t`: `Some(v)` when the retained
+    /// ticks settle it, `None` when the answer depends on ticks a trimmed window has lost.
+    ///
+    /// [`Timeline::cond_at`] answers false for a span the history does not fill, which is the right
+    /// reading of a level ("not established") and the wrong one of the tick before an edge: there,
+    /// false means "was off", and a plateau older than the window would seem to rise.
+    fn cond_known(&self, c: &Condition<Resolved>, t: usize) -> Option<bool> {
+        if self.complete {
+            return Some(self.cond_at(c, t));
         }
-        start
+        match c {
+            Condition::Pred(_) => Some(self.cond_at(c, t)),
+            Condition::Not(inner) => self.cond_known(inner, t).map(|v| !v),
+            Condition::All(v) => settle(v.iter().map(|c| self.cond_known(c, t)), false, true),
+            Condition::Any(v) => settle(v.iter().map(|c| self.cond_known(c, t)), true, true),
+            Condition::Windowed {
+                inner,
+                span,
+                quantifier,
+            } => {
+                let each = matches!(quantifier, WindowQuantifier::Each);
+                // The oldest tick the span may cover, the stamp it starts at, and whether the
+                // window reaches that far (the same tests as `eval_windowed`).
+                let (from, cutoff, reached) = match *span {
+                    // No tick covered: true of each, false of one.
+                    Span::Events(0) | Span::Days(0) | Span::Units(0) => return Some(each),
+                    Span::Events(k) | Span::Days(k) => {
+                        let k = k as usize;
+                        ((t + 1).saturating_sub(k), i64::MIN, t + 1 >= k)
+                    }
+                    Span::Units(s) => {
+                        let cutoff = self.w[t].seconds.saturating_sub(i64::from(s));
+                        (0, cutoff, self.w[0].seconds <= cutoff)
+                    }
+                };
+                let covered = (from..=t)
+                    .filter(|&i| self.w[i].seconds >= cutoff)
+                    .map(|i| self.cond_known(inner, i));
+                settle(covered, !each, reached)
+            }
+        }
     }
+
+    /// What the window shows of state `s` as-of tick `t` (see [`Timeline::cond_known`]). A run
+    /// whose onset is out of view lasted AT LEAST what is visible, so it settles a filter only once
+    /// the visible part alone is long enough.
+    fn state_known(&self, s: &StateExpr<Resolved>, t: usize) -> Option<bool> {
+        if self.complete {
+            return Some(self.state_at(s, t));
+        }
+        let Some(filter) = s.duration else {
+            return self.cond_known(&s.cond, t);
+        };
+        memoised(&self.known, (s as *const _ as usize, t), || {
+            if !self.cond_known(&s.cond, t)? {
+                return Some(false);
+            }
+            let (start, onset_seen) = self.known_run(t, |i| self.cond_known(&s.cond, i));
+            let secs = self.w[t].seconds.saturating_sub(self.w[start].seconds);
+            let (Duration::AtLeast(bound) | Duration::LessThan(bound)) = filter;
+            let long = secs >= i64::from(bound);
+            (long || onset_seen).then_some(long == matches!(filter, Duration::AtLeast(_)))
+        })
+    }
+
+    /// The oldest tick of the run of `holds` ending at `t` as far as the window shows it, and
+    /// whether that tick is the run's true onset: the tick before it is known to be off, or there
+    /// is none in the whole history. Assumes `holds` at `t`.
+    fn known_run(&self, t: usize, holds: impl Fn(usize) -> Option<bool>) -> (usize, bool) {
+        let mut start = t;
+        while start > 0 {
+            match holds(start - 1) {
+                Some(true) => start -= 1,
+                before => return (start, before.is_some()),
+            }
+        }
+        (0, self.complete)
+    }
+}
+
+/// Three-valued `any` (`decisive` true) or `all` (`decisive` false): one part equal to `decisive`
+/// settles it whatever the others are; otherwise every part must be known, and `all_seen` says
+/// whether there are parts out of view.
+fn settle(
+    parts: impl Iterator<Item = Option<bool>>,
+    decisive: bool,
+    all_seen: bool,
+) -> Option<bool> {
+    let mut known = all_seen;
+    for part in parts {
+        match part {
+            Some(v) if v == decisive => return Some(decisive),
+            Some(_) => {}
+            None => known = false,
+        }
+    }
+    known.then_some(!decisive)
 }
 
 /// Does `dur_secs` satisfy an optional bound? `Within(t)` = `<= t`; `AtLeast(t)` = `>= t`.
@@ -1061,22 +1337,23 @@ fn bound_ok(bound: Option<Bound>, dur_secs: i64) -> bool {
 /// and did NOT hold at the previous tick. Empty window -> false. The window is most-recent-last, as
 /// the domain builds it (the current tick is its last entry, matching `eval_windowed`).
 ///
-/// THE RULE AT THE OLDEST TICK, stated here because every operator takes its edges from here
+/// THE RULE AT THE WINDOW'S EDGE, stated here because every operator takes its edges from here
 /// (`precedes`, `occurs`, `no .. during`, `{ and }` ask for sub-events at past ticks, and
-/// [`held_since`] scans back for one): a tick with no predecessor in the window is an edge only
-/// when the window holds the whole history ([`EvalCtx::window_is_complete`]), where it is the
-/// first observation (undefined -> true). When the window was trimmed, the predecessor existed and
-/// is gone, so a state on at that tick cannot be told from one that was already on: it is no
-/// edge. Reading it as one made a plateau older than the window "rise" again at index 0 on every
-/// tick, so `precedes` measured its gap from there, `no .. during` broke on it and `occurs` found
-/// it first.
+/// [`held_since`] scans back for one): an edge must be SEEN. When the window holds the whole history
+/// ([`EvalCtx::window_is_complete`]) the first observation is one (undefined -> true) and every
+/// tick is settled. When it was trimmed, both the state now and the state at the tick before must
+/// be settled by the ticks that remain ([`Timeline::state_known`]).
+///
+/// The oldest tick is the plain case: its predecessor is gone. A windowed or duration-filtered
+/// state has the same trouble further in: `a high for at least 2 seconds` cannot be told on the
+/// ticks less than 2 s from the window's edge. Reading "cannot tell" as "off" made a plateau older
+/// than the window rise again on every tick, so a hold never ended, `precedes` measured its gap from
+/// there, `no .. during` broke on it and `occurs` found it first.
 fn eval_becomes(state: &StateExpr<Resolved>, tl: &Timeline, now: usize) -> bool {
-    if now == 0 && !tl.complete {
-        return false;
+    if now == 0 {
+        return tl.complete && tl.state_at(state, now);
     }
-    let holds_now = tl.state_at(state, now);
-    let holds_prev = now > 0 && tl.state_at(state, now - 1);
-    holds_now && !holds_prev
+    tl.state_known(state, now) == Some(true) && tl.state_known(state, now - 1) == Some(false)
 }
 
 /// `event occurs while state`: fires on the FIRST tick, within the current contiguous run of
@@ -1085,11 +1362,16 @@ fn eval_becomes(state: &StateExpr<Resolved>, tl: &Timeline, now: usize) -> bool 
 fn eval_occurs(
     event: &EventExpr<Resolved>,
     state: &StateExpr<Resolved>,
+    run: usize,
     tl: &Timeline,
     now: usize,
 ) -> bool {
     if !tl.state_at(state, now) || !tl.event_at(event, now) {
         return false;
+    }
+    // The tick before remembers whether the event fired in the run, even out of the window.
+    if let Some(fired) = now.checked_sub(1).and_then(|t| tl.remembered(run, t)) {
+        return !fired;
     }
     // Walk back over the maximal run of `state` ending at `now`; if `event` already fired earlier
     // in that run, `now` is not the first occurrence.
@@ -1127,12 +1409,16 @@ fn eval_during(
 fn eval_absent(
     event: &EventExpr<Resolved>,
     state: &StateExpr<Resolved>,
+    run: usize,
     tl: &Timeline,
     now: usize,
 ) -> bool {
     // The (possibly duration-filtered) state gates whether we may fire at all.
     if !tl.state_at(state, now) {
         return false;
+    }
+    if let Some(fired) = tl.remembered(run, now) {
+        return !fired;
     }
     // Inspect the event over the whole raw run of the state's level, from its onset to now.
     let start = tl.cond_run_start(&state.cond, now);
@@ -1150,14 +1436,21 @@ fn eval_occurs_state(
     now: usize,
 ) -> bool {
     let w = tl.w;
-    let both = |i: usize| tl.state_at(first, i) && tl.state_at(second, i);
-    if !both(now) {
+    let both = |i: usize| {
+        settle(
+            [tl.state_known(first, i), tl.state_known(second, i)].into_iter(),
+            false,
+            true,
+        )
+    };
+    if both(now) != Some(true) {
         return false;
     }
-    // Onset of the current mutual-overlap run.
-    let mut start = now;
-    while start > 0 && both(start - 1) {
-        start -= 1;
+    // Onset of the current mutual-overlap run. Out of view, the first tick at which the bound was
+    // met cannot be told: it would seem to be met anew as the window slides.
+    let (start, onset_seen) = tl.known_run(now, both);
+    if !onset_seen {
+        return false;
     }
     let ok_at = |i: usize| bound_ok(bound, w[i].seconds.saturating_sub(w[start].seconds));
     // First tick of the run at which the bound holds.
@@ -1176,19 +1469,22 @@ fn eval_overlapping(
     let w = tl.w;
     // `first` just ended (held at now-1, not at now) and `second` holds now.
     if now == 0
-        || tl.state_at(first, now)
-        || !tl.state_at(first, now - 1)
-        || !tl.state_at(second, now)
+        || tl.state_known(first, now) != Some(false)
+        || tl.state_known(first, now - 1) != Some(true)
+        || tl.state_known(second, now) != Some(true)
     {
         return false;
     }
-    let t1 = tl.state_run_start(first, now - 1); // first ran [t1, now-1]
-    let t2 = tl.state_run_start(second, now); // second runs [t2, now]
-    // `second` must have started strictly AFTER `first` (Allen "overlaps"), and DURING it: the two
-    // co-hold for at least one tick, so `second` started by `now - 1`. A `second` that starts on
-    // the tick `first` ends is Allen "meets", not "overlaps", and its overlap [t2, now-1] would
-    // have a negative length (which an absent or `for` bound reads as satisfied).
-    if t2 <= t1 || t2 == now {
+    let (t2, onset_seen) = tl.known_run(now, |i| tl.state_known(second, i)); // second runs [t2, now]
+    // `second` must have started DURING `first`: the two co-hold for at least one tick, so it
+    // started by `now - 1`. A `second` that starts on the tick `first` ends is Allen "meets", not
+    // "overlaps", and its overlap [t2, now-1] would have a negative length (which an absent or
+    // `for` bound reads as satisfied).
+    if !onset_seen || t2 == 0 || t2 == now {
+        return false;
+    }
+    // And strictly AFTER it (Allen "overlaps"): `first` already held on the tick before.
+    if !(t2 - 1..now - 1).all(|i| tl.state_known(first, i) == Some(true)) {
         return false;
     }
     // Overlap = [t2, now-1]; its length in seconds.
@@ -1512,6 +1808,7 @@ mod tests {
             seconds: 0,
             markers: vec![a, 0.0, 0.0],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         };
         // Only two qualifying ticks: window not satisfied.
         ctx.window = vec![snap(0.1), snap(0.5), snap(0.5)];
@@ -1534,6 +1831,7 @@ mod tests {
             seconds: 0,
             markers: vec![a, 0.0, 0.0],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         };
         // Nothing qualifying in the window.
         ctx.window = vec![snap(0.1), snap(0.2), snap(0.1)];
@@ -1596,6 +1894,7 @@ mod tests {
             seconds: sec,
             markers: vec![a, b, c],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
     fn win(window: Vec<Snapshot>) -> Toy {
@@ -1692,18 +1991,178 @@ mod tests {
         );
         assert_eq!(reach("a high overlapping within 50 seconds b high"), None);
         assert_eq!(reach("a high occurs within 50 seconds while b high"), None);
-        // The longest of all, wherever it sits in the tree.
+        // The longest path of all, wherever it sits: `first` is judged as of the tick it fired,
+        // 3 s back, and its run is 8 s long there.
         assert_eq!(
             reach(
                 "becomes a high for at least 8 seconds precedes by 3 seconds \
                  becomes b high over the last 5 seconds"
             ),
-            Some(8)
+            Some(11)
         );
         assert_eq!(
             reach("{ becomes a high or becomes b high less than 12 seconds }"),
             Some(12)
         );
+    }
+
+    /// Constructs one behind the other add up, in units and in ticks: the inner one is read as of
+    /// the oldest tick the outer one visits. Taking the longest accepted packs whose rules could
+    /// never fire.
+    #[test]
+    fn the_reach_of_nested_constructs_adds_up() {
+        let rule = |when: &str, then: &str| {
+            pack(&format!(
+                "rule r:\n when {when}\n then {then}\n because \"x\"\n"
+            ))
+        };
+        let units = |when: &str| rule(when, "add 1 points").max_units_span();
+        assert_eq!(
+            units("(a high over the last 10 seconds) over the last 10 seconds"),
+            Some(20)
+        );
+        assert_eq!(
+            units("becomes a high over the last 5 seconds for at least 4 seconds"),
+            Some(9)
+        );
+        assert_eq!(
+            units(
+                "no (becomes b high for at least 3 seconds) during a high for at least 5 seconds"
+            ),
+            Some(8)
+        );
+        assert_eq!(
+            units(
+                "becomes a high precedes by 4 seconds \
+                 becomes (b high at least once over the last 6 seconds)"
+            ),
+            Some(10)
+        );
+        let held = rule(
+            "becomes a high for at least 2 seconds",
+            "flag on x for 3 seconds",
+        );
+        assert_eq!((held.max_hold(), held.max_units_span()), (Some(3), Some(5)));
+
+        let ticks = |when: &str| rule(when, "add 1 points").max_ticks(None);
+        assert_eq!(ticks("a high and b high"), 1);
+        assert_eq!(ticks("a high over the last 10 events"), 10);
+        assert_eq!(
+            ticks("(a high over the last 2 events) over the last 3 events"),
+            4
+        );
+        assert_eq!(ticks("becomes a high"), 2);
+        assert_eq!(ticks("becomes a high precedes becomes b high"), 3);
+        // Durations count once the cadence is known: one tick a day here.
+        let day = std::num::NonZeroU32::new(86_400);
+        let two_days = rule("a high over the last 48 hours", "add 1 points");
+        assert_eq!((two_days.max_ticks(None), two_days.max_ticks(day)), (1, 3));
+        let held = rule("becomes a high", "add 1 points for 48 hours");
+        assert_eq!(held.max_ticks(day), 3);
+    }
+
+    /// A state that needs history to be judged (a run-length filter, a window) is not an edge while
+    /// the trimmed window cannot show that it was off before: a plateau older than the window rose
+    /// again on every tick, one filter length from the window's edge, and a hold never ended.
+    #[test]
+    fn a_plateau_older_than_the_window_never_rises_again() {
+        let quiet = [
+            "becomes a high for at least 2 seconds",
+            "becomes (a high over the last 2 seconds)",
+            "becomes (a high over the last 3 events)",
+            "becomes not (a below 0.35 at least once over the last 2 seconds)",
+            "a high occurs for 2 seconds while c high",
+            "a high for at least 2 seconds occurs while c high",
+            "a high occurs while c high",
+        ];
+        for when in quiet {
+            let p = pack(&format!(
+                "rule r:\n when {when}\n then flag on x for 3 seconds\n because \"x\"\n"
+            ));
+            // `a` and `c` rise at 5 s and stay on; the host keeps `keep` ticks.
+            let history: Vec<Snapshot> = (0..60)
+                .map(|s| {
+                    let v = if s >= 5 { 0.9 } else { 0.0 };
+                    snap_s(s, v, 0.0, v)
+                })
+                .collect();
+            let fired = |keep: usize| -> Vec<usize> {
+                (0..history.len())
+                    .filter(|&n| {
+                        let from = (n + 1).saturating_sub(keep);
+                        let ctx = Toy {
+                            window: history[from..=n].to_vec(),
+                            complete: from == 0,
+                            ..Default::default()
+                        };
+                        !p.evaluate(&ctx).fired.is_empty()
+                    })
+                    .collect()
+            };
+            // The truth is what the whole history says; a window that covers the reach agrees with
+            // it, and a shorter one may miss ticks but never invents any.
+            let truth = fired(usize::MAX);
+            assert_eq!(truth.len(), 3, "{when}: {truth:?}");
+            assert_eq!(fired(8), truth, "{when}");
+            for keep in 1..8 {
+                let seen = fired(keep);
+                assert!(
+                    seen.iter().all(|n| truth.contains(n)),
+                    "{when}, {keep} ticks kept: {seen:?} against {truth:?}"
+                );
+            }
+        }
+    }
+
+    /// With the memory of each run recorded tick by tick, a window that covers the pack's reach
+    /// answers as the whole history does, nested operators included, however long a run lasts.
+    #[test]
+    fn a_run_longer_than_the_window_is_remembered() {
+        for when in [
+            "no becomes b high during a high",
+            "becomes b high occurs while a high",
+            "no (becomes b high occurs while c high) during a high",
+            "{ becomes b high occurs while a high or no becomes c high during a high }",
+        ] {
+            let p = pack(&format!(
+                "rule r:\n when {when}\n then flag on x\n because \"x\"\n"
+            ));
+            let keep = p.max_ticks(None) as usize;
+            let on = |ranges: &[std::ops::Range<i64>], s: i64| {
+                f64::from(u8::from(ranges.iter().any(|r| r.contains(&s))))
+            };
+            let (mut full, mut window) = (Vec::new(), Vec::new());
+            let (mut truth, mut seen) = (Vec::new(), Vec::new());
+            for s in 0..60 {
+                let snap = snap_s(
+                    s,
+                    on(&[3..30, 35..60], s),
+                    on(&[6..7, 12..13, 41..42, 50..51], s),
+                    on(&[10..25, 40..55], s),
+                );
+                full.push(snap.clone());
+                window.push(snap);
+                let ctx = |window: &[Snapshot]| Toy {
+                    window: window.to_vec(),
+                    complete: window.len() == full.len(),
+                    ..Default::default()
+                };
+                let memory = p.fired_in_run(&ctx(&window));
+                window.last_mut().unwrap().fired_in_run = memory;
+                window.drain(..window.len().saturating_sub(keep));
+                if !p.evaluate(&ctx(&window)).fired.is_empty() {
+                    seen.push(s);
+                }
+                if !p.evaluate(&ctx(&full)).fired.is_empty() {
+                    truth.push(s);
+                }
+            }
+            assert!(!truth.is_empty() && truth.len() < 50, "{when}: {truth:?}");
+            assert_eq!(seen, truth, "{when}, {keep} ticks kept");
+        }
+        // Nothing to remember, nothing stored.
+        let plain = pack("rule r:\n when becomes a high\n then flag on x\n because \"x\"\n");
+        assert!(plain.fired_in_run(&win(vec![at(0, 0.9)])).is_empty());
     }
 
     /// A zero-length span covers no tick whatever its unit: the universal reading is true over
@@ -2226,6 +2685,7 @@ mod tests {
             seconds: 0,
             markers: vec![a, b, c],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
 
@@ -2482,6 +2942,7 @@ mod tests {
             seconds,
             markers: vec![a, 0.0, 0.0],
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
 

@@ -509,8 +509,8 @@ pub unsafe extern "C" fn tw_config_add_marker(cfg: *mut TwConfig, name: *const c
 
 /// Declares a SMOOTHED marker: the core keeps an `Ema` with `alpha` and the rules see the smoothed
 /// value. `weight` is its share of the base score (0.0 for a marker that only feeds rules).
-/// Returns its index, or -1 on failure, which includes `alpha` outside `(0, 1]` and a non-finite
-/// `weight`: either would poison every score from the first tick on, and a config built by
+/// Returns its index, or -1 on failure, which includes `alpha` outside `(0, 1]` and a `weight`
+/// that is negative or not finite: either would poison every score from the first tick on, and a config built by
 /// [`tw_config_from_domain`].
 ///
 /// # Safety
@@ -522,7 +522,7 @@ pub unsafe extern "C" fn tw_config_add_smoothed_marker(
     alpha: f64,
     weight: f64,
 ) -> i32 {
-    if !valid_alpha(alpha) || !weight.is_finite() {
+    if !valid_alpha(alpha) || !weight.is_finite() || weight < 0.0 {
         return -1;
     }
     unsafe { add_marker(cfg, name, Smoothing::Ema { alpha }, weight) }
@@ -1719,7 +1719,7 @@ mod tests {
                     "alpha {alpha} doit etre refuse"
                 );
             }
-            for weight in [f64::NAN, f64::INFINITY] {
+            for weight in [f64::NAN, f64::INFINITY, -1.0] {
                 assert_eq!(
                     tw_config_add_smoothed_marker(cfg, c"a".as_ptr(), 0.5, weight),
                     -1,

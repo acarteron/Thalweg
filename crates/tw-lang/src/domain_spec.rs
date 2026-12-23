@@ -28,6 +28,7 @@
 use super::ast::AxisLength;
 use super::formula::{Expr, Formula, render_formula};
 use super::lexer::{Tok, Token, lex};
+use super::parser::MAX_NESTING;
 use super::resolve::IndicatorRegistry;
 use std::collections::{HashMap, HashSet};
 
@@ -425,6 +426,8 @@ pub fn parse_domain(src: &str) -> Result<DomainSpec, DomainError> {
         toks,
         pos: 0,
         settings: Settings::default(),
+        formula_depth: 0,
+        formula_ops: 0,
     };
     let decls = p.declarations()?;
     build(decls, p.settings)
@@ -460,8 +463,10 @@ enum Smoothing {
 /// Singular and plural, as in the rules (`for at least 1 second`, `within 20 seconds`, `3 units`).
 fn axis_length(n: f64, word: &str) -> Option<AxisLength> {
     let seconds = |per: f64| Some(AxisLength::Seconds(n * per));
+    // Divided, not multiplied by 0.001, which is not exact and adds its own error.
+    let milliseconds = Some(AxisLength::Seconds(n / 1000.0));
     match word {
-        "millisecond" | "milliseconds" => seconds(0.001),
+        "millisecond" | "milliseconds" => milliseconds,
         "second" | "seconds" => seconds(1.0),
         "minute" | "minutes" => seconds(60.0),
         "hour" | "hours" => seconds(3600.0),
@@ -482,10 +487,21 @@ enum Decl {
     Marker(MarkerDecl),
 }
 
+/// The most operations one formula may hold: each `+`, `-`, `*`, `/`, `>`, `min` and `max`.
+///
+/// A `.domain` is untrusted text, like a pack ([`MAX_NESTING`]), and a formula is parsed, resolved,
+/// evaluated on every tick, rendered and dropped by recursion along its tree. A chain (`a + b + c`)
+/// makes a tree as deep as it is long, so bounding the parentheses alone would not do: past the end
+/// of the stack the process aborts, which no `catch_unwind` at the C boundary can stop.
+pub const MAX_FORMULA_OPS: usize = 256;
+
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
     settings: Settings,
+    /// Open `(` of the formula being read, and its operations so far.
+    formula_depth: usize,
+    formula_ops: usize,
 }
 
 impl Parser {
@@ -1110,7 +1126,35 @@ impl Parser {
             }
             return Ok(Formula::Sum { operand, over });
         }
+        self.formula_depth = 0;
+        self.formula_ops = 0;
         Ok(Formula::Expr(self.comparison(marker)?))
+    }
+
+    /// Counts one operation of the formula, refusing past [`MAX_FORMULA_OPS`].
+    fn formula_op(&mut self, marker: &str) -> Result<(), DomainError> {
+        self.formula_ops += 1;
+        if self.formula_ops > MAX_FORMULA_OPS {
+            return self.err(format!(
+                "marker '{marker}': its formula is too long (more than {MAX_FORMULA_OPS} \
+                 operations)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The expression after a `(`, one nesting level down, refusing past [`MAX_NESTING`].
+    fn nested_comparison(&mut self, marker: &str) -> Result<Expr<String>, DomainError> {
+        if self.formula_depth >= MAX_NESTING {
+            return self.err(format!(
+                "marker '{marker}': its formula is nested too deeply (more than {MAX_NESTING} \
+                 levels)"
+            ));
+        }
+        self.formula_depth += 1;
+        let e = self.comparison(marker)?;
+        self.formula_depth -= 1;
+        Ok(e)
     }
 
     /// `expr [ > expr ]`: at most one comparison, the loosest operator.
@@ -1119,6 +1163,7 @@ impl Parser {
         if !self.eat(&Tok::Gt) {
             return Ok(left);
         }
+        self.formula_op(marker)?;
         let right = self.sum_expr(marker)?;
         if self.peek() == Some(&Tok::Gt) {
             return self.err(format!(
@@ -1133,8 +1178,10 @@ impl Parser {
         let mut e = self.term(marker)?;
         loop {
             if self.eat(&Tok::Plus) {
+                self.formula_op(marker)?;
                 e = Expr::Add(Box::new(e), Box::new(self.term(marker)?));
             } else if self.eat(&Tok::Minus) {
+                self.formula_op(marker)?;
                 e = Expr::Sub(Box::new(e), Box::new(self.term(marker)?));
             } else {
                 return Ok(e);
@@ -1147,8 +1194,10 @@ impl Parser {
         let mut e = self.factor(marker)?;
         loop {
             if self.eat(&Tok::Star) {
+                self.formula_op(marker)?;
                 e = Expr::Mul(Box::new(e), Box::new(self.factor(marker)?));
             } else if self.eat(&Tok::Slash) {
+                self.formula_op(marker)?;
                 e = Expr::Div(Box::new(e), Box::new(self.factor(marker)?));
             } else {
                 return Ok(e);
@@ -1166,7 +1215,7 @@ impl Parser {
             }
             Some(Tok::LParen) => {
                 self.pos += 1;
-                let e = self.comparison(marker)?;
+                let e = self.nested_comparison(marker)?;
                 self.expect(Tok::RParen, ")")?;
                 Ok(e)
             }
@@ -1176,9 +1225,10 @@ impl Parser {
             {
                 let is_min = w == "min";
                 self.pos += 2;
-                let a = self.comparison(marker)?;
+                self.formula_op(marker)?;
+                let a = self.nested_comparison(marker)?;
                 self.expect(Tok::Comma, ",")?;
-                let b = self.comparison(marker)?;
+                let b = self.nested_comparison(marker)?;
                 self.expect(Tok::RParen, ")")?;
                 Ok(if is_min {
                     Expr::Min(Box::new(a), Box::new(b))
@@ -2473,6 +2523,7 @@ rule pressed:
             seconds: sec,
             markers,
             drift_rising: false,
+            fired_in_run: Vec::new(),
         }
     }
 
@@ -2585,5 +2636,41 @@ rule pressed:
             2,
             "'bands' is declared twice",
         );
+    }
+
+    /// A formula's tree is bounded, in parentheses and in length: a deeper one is an error, not a
+    /// stack overflow (which aborts the host, through any `catch_unwind`).
+    #[test]
+    fn a_formula_is_bounded_in_depth_and_length() {
+        let formula = |f: &str| parse_domain(&format!("marker a\nmarker x = {f}\n"));
+        let paren = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        let chain = |op: &str, n: usize| format!("a{}", format!(" {op} a").repeat(n));
+        let min = |n: usize| format!("{}a{}", "min(1, ".repeat(n), ")".repeat(n));
+
+        assert!(formula(&paren(MAX_NESTING)).is_ok());
+        assert!(formula(&min(MAX_NESTING)).is_ok());
+        for deep in [
+            paren(MAX_NESTING + 1),
+            min(MAX_NESTING + 1),
+            paren(200_000),
+            min(200_000),
+        ] {
+            let e = formula(&deep).unwrap_err();
+            assert_eq!(e.line, 2);
+            assert!(e.msg.contains("nested too deeply"), "{}", e.msg);
+        }
+        for op in ["+", "-", "*", "/"] {
+            assert!(formula(&chain(op, MAX_FORMULA_OPS)).is_ok());
+            for n in [MAX_FORMULA_OPS + 1, 200_000] {
+                let e = formula(&chain(op, n)).unwrap_err();
+                assert!(e.msg.contains("too long"), "{}", e.msg);
+            }
+        }
+        // Each formula has its own budget.
+        let two = format!(
+            "marker a\nmarker x = {0}\nmarker y = {0}\n",
+            chain("+", MAX_FORMULA_OPS)
+        );
+        assert!(parse_domain(&two).is_ok());
     }
 }

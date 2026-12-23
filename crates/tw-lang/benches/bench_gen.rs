@@ -222,6 +222,7 @@ pub fn gen_stream(k: usize, l: usize, dist: Dist, seed: u64) -> Vec<Snapshot> {
             seconds: tick as i64,
             markers,
             drift_rising: false,
+            fired_in_run: Vec::new(),
         });
     }
     out

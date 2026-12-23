@@ -1154,9 +1154,10 @@ fn resolve_event(
                 }),
             }
         }
-        EventExpr::Occurs { event, state } => EventExpr::Occurs {
+        EventExpr::Occurs { event, state, run } => EventExpr::Occurs {
             event: Box::new(ev(event)?),
             state: st(state)?,
+            run: *run,
         },
         EventExpr::OccursState {
             first,
@@ -1171,9 +1172,10 @@ fn resolve_event(
             event: Box::new(ev(event)?),
             state: st(state)?,
         },
-        EventExpr::Absent { event, state } => EventExpr::Absent {
+        EventExpr::Absent { event, state, run } => EventExpr::Absent {
             event: Box::new(ev(event)?),
             state: st(state)?,
+            run: *run,
         },
         EventExpr::Precedes { first, then, bound } => EventExpr::Precedes {
             first: Box::new(ev(first)?),
