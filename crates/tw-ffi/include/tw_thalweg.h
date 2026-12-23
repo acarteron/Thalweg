@@ -122,9 +122,22 @@ TW_STATIC_ASSERT(offsetof(TwVerdict, flags) == 40, "TwVerdict.flags a bouge");
  */
 double tw_selftest(uint32_t ticks);
 
-/* Version of this ABI, which is the tw-ffi crate version ("0.9.0"): one number for both, bumped
- * (minor, in 0.x) whenever the C surface or the .domain / .rules it accepts grows, and (patch)
+/* Version of this ABI, which is the tw-ffi crate version ("0.10.0"): one number for both, bumped
+ * (minor, in 0.x) whenever the C surface or the .domain / .rules it accepts changes, and (patch)
  * when only what a pack fires changes. Static C string, never freed. Log it at startup.
+ *
+ * 0.10.0 adds no entry point, and refuses at load what used to be accepted and then misbehave.
+ * RELOAD EVERY PACK before you ship it; `err` says what to change.
+ *   - tw_engine_create refuses a pack that reaches back further than its window. What a rule reads
+ *     adds up when nested, its `for` included, and a window in ticks is checked against the ticks
+ *     the pack counts: widen the window. It also refuses `above population quantile`, which never
+ *     fired here.
+ *   - tw_config_from_domain refuses a formula nested over 64 levels or longer than 256 operations,
+ *     which could overflow the stack and abort the host.
+ *   - tw_config_add_smoothed_marker returns -1 on a negative weight (tw_engine_create refused it).
+ * What a pack fires changes too: a held effect on a windowed or duration-filtered `becomes` now
+ * ends when it should, and `occurs while` / `no ... during` remember an event that left the window
+ * while its state goes on.
  *
  * 0.9.0 adds four entry points and changes nothing else: tw_engine_flag_count / _item and
  * tw_engine_directive_count / _item list the flags and directives of a subject's last tick.

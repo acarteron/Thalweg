@@ -182,7 +182,7 @@ There is no CI: run these commands before you push.
 Depend on `tw-markers` for a domain declared in text, as in the example above, or implement the
 `Domain` trait of `tw-core` for your own. [docs/domains.md](docs/domains.md) sketches several.
 
-### C and C++ (`tw-ffi` 0.9.0)
+### C and C++ (`tw-ffi` 0.10.0)
 
 The contract is the header, [tw_thalweg.h](crates/tw-ffi/include/tw_thalweg.h): declare a domain from
 text or call by call, compile a pack, push ticks, read the verdict, its flags and its directives.
